@@ -13,6 +13,8 @@ export interface SourceOffsetStore extends OffsetReader {
   commit(partition: SourcePartition, offset: SourceOffset): Promise<void>;
   commitBatch(entries: readonly { readonly partition: SourcePartition; readonly offset: SourceOffset }[]): Promise<void>;
   commitIfDue?(): Promise<void>;
+  /** Persists pending offsets before an upstream source acknowledges its position. */
+  flush?(): Promise<void>;
   getOffsets(): Promise<readonly SourceOffsetEntry[]>;
   replaceOffsets(entries: readonly SourceOffsetEntry[]): Promise<void>;
   close(): Promise<void>;

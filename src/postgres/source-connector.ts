@@ -1,6 +1,7 @@
 import { ConnectDataError } from '../connect/data.js';
 import type { ConnectorConfig, SourceConnector, SourceConnectorContext, SourceTask, SourceTaskContext } from '../connect/connector.js';
 import type { SourceOffset } from '../connect/connector.js';
+import type { SourceOffsetEntry } from '../connect/offset-store.js';
 import { SourceRecord } from '../connect/record.js';
 import type { ChangeEventBatchMetadata, ChangeEventSink } from '../core/sink.js';
 import type { ChangeRecord, JsonObject } from '../core/types.js';
@@ -10,6 +11,7 @@ import { PostgresConnector } from './connector.js';
 import type { PostgresConnectorLogger } from './logging.js';
 import { normalizePostgresOptions, type PostgresConnectorOptions } from './config.js';
 import { PostgresConnectRecordBuilder } from './connect-record.js';
+import { ConnectPostgresOffsetStore } from './connect-offset-store.js';
 import { ColumnMappers } from '../relational/column-mappers.js';
 import { CustomConverterFactoryRegistry, CustomConverterRegistry } from '../relational/custom-converters.js';
 
@@ -21,6 +23,7 @@ export class PostgresSourceConnector implements SourceConnector {
   private columnMappers: ColumnMappers;
   private readonly explicitColumnMappers: ColumnMappers | undefined;
   private readonly customConverterFactoryRegistry: CustomConverterFactoryRegistry;
+  private readonly connectOffsets: ConnectPostgresOffsetStore | undefined;
   private task: PostgresSourceTask | null = null;
   private started = false;
 
@@ -30,12 +33,17 @@ export class PostgresSourceConnector implements SourceConnector {
     private readonly logger?: PostgresConnectorLogger,
   ) {
     this.options = normalizePostgresOptions(options);
+    this.connectOffsets = offsetStore instanceof ConnectPostgresOffsetStore ? offsetStore : undefined;
     this.customConverters = new CustomConverterRegistry(options.customConverters ?? []);
     this.explicitColumnMappers = options.columnMappers;
     this.columnMappers = options.columnMappers ?? new ColumnMappers();
     this.customConverterFactoryRegistry = options.customConverterFactoryRegistry ?? new CustomConverterFactoryRegistry();
     this.records = new PostgresSourceRecordQueue(this.options);
-    this.postgres = new PostgresConnector(this.options, offsetStore, this.records);
+    this.postgres = new PostgresConnector({
+      ...options,
+      snapshotter: this.options.snapshotter,
+      topicNamingStrategy: this.options.topicNamingStrategy,
+    }, offsetStore, this.records);
   }
 
   static async open(
@@ -60,7 +68,7 @@ export class PostgresSourceConnector implements SourceConnector {
     return {
       create: () => {
         if (this.task !== null) throw new ConnectDataError('PostgreSQL source connector creates one task');
-        this.task = new PostgresSourceTask(this.postgres, this.records, this.logger);
+        this.task = new PostgresSourceTask(this.postgres, this.records, this.logger, this.connectOffsets);
         return this.task;
       },
     };
@@ -95,12 +103,16 @@ class PostgresSourceTask implements SourceTask {
   private runOperation: Promise<void> | null = null;
   private finished = false;
   private started = false;
+  readonly commitOffsets?: (entries: readonly SourceOffsetEntry[]) => void;
 
   constructor(
     private readonly connector: PostgresConnector,
     private readonly records: PostgresSourceRecordQueue,
     private readonly logger: PostgresConnectorLogger | undefined,
-  ) {}
+    offsets: ConnectPostgresOffsetStore | undefined,
+  ) {
+    if (offsets !== undefined) this.commitOffsets = (entries) => offsets.stage(entries);
+  }
 
   async start(_config: ConnectorConfig, context: SourceTaskContext): Promise<void> {
     if (this.started) throw new ConnectDataError('PostgreSQL source task can only start once');

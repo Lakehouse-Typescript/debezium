@@ -11,7 +11,7 @@ import {
   type PgoutputOrigin,
   type PgoutputDataFormat,
 } from './config.js';
-import { normalizeLsn, quoteIdentifier, quoteLiteral } from './protocol.js';
+import { normalizeLsn, quoteIdentifier, quoteReplicationLiteral } from './protocol.js';
 import {
   postgresGeometryBinaryValue,
   postgresGeometryTextValue,
@@ -240,12 +240,12 @@ export class DebeziumPgoutputPlugin extends PgoutputPlugin {
     await configurePgClientSession(client);
     const options = [
       `proto_version '${this.options.protoVersion}'`,
-      `publication_names ${quoteLiteral(this.options.publicationNames.join(','))}`,
+      `publication_names ${quoteReplicationLiteral(this.options.publicationNames.join(','))}`,
       ...(this.includeMessagesOption ? [`messages '${this.options.messages ?? false}'`] : []),
       ...(this.pgoutputDataFormat === 'binary' ? ["binary 'true'"] : []),
       ...(this.pgoutputOrigin === 'none' ? ["origin 'none'"] : []),
       ...parsePostgresStreamParams(this.slotStreamParams).options.map(
-        ([name, value]) => `${quoteIdentifier(name)} ${quoteLiteral(value)}`,
+        ([name, value]) => `${quoteIdentifier(name)} ${quoteReplicationLiteral(value)}`,
       ),
     ];
     const sql = `START_REPLICATION SLOT ${quoteIdentifier(slotName)} LOGICAL ${lastLsn} (${options.join(', ')})`;

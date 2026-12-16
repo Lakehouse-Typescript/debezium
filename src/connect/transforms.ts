@@ -48,6 +48,7 @@ export class PredicateTransformation<R extends ConnectRecord<R>> implements Tran
 export class TransformationChain<R extends ConnectRecord<R>> {
   readonly transformations: readonly Transformation<R>[];
   private closed = false;
+  private closeOperation: Promise<void> | null = null;
 
   constructor(transformations: readonly Transformation<R>[]) {
     if (!Array.isArray(transformations)) throw new ConnectDataError('Transformation chain requires an array');
@@ -76,9 +77,14 @@ export class TransformationChain<R extends ConnectRecord<R>> {
     return current;
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
+  close(): Promise<void> {
+    if (this.closeOperation !== null) return this.closeOperation;
     this.closed = true;
+    this.closeOperation = this.closeOnce();
+    return this.closeOperation;
+  }
+
+  private async closeOnce(): Promise<void> {
     const errors: unknown[] = [];
     for (const transformation of [...this.transformations].reverse()) {
       await Promise.resolve().then(() => transformation.close()).catch((error: unknown) => errors.push(error));

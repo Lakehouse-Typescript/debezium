@@ -258,8 +258,9 @@ export class DebeziumEngine<R = SourceRecord> {
     record: SourceRecord;
     sourceOffset: SourceOffset;
   }[]> {
-    if (this.recordHandler !== undefined && this.recordProcessingOrder === 'UNORDERED') {
-      return this.handleUnorderedRecordBatch(sourceRecords);
+    if (this.recordHandler !== undefined && (this.recordProcessingOrder === 'UNORDERED' ||
+      this.shutdownPolicy?.before != null || this.shutdownPolicy?.after != null)) {
+      return this.handleRecordBatch(sourceRecords, this.recordProcessingOrder === 'UNORDERED');
     }
 
     const records: R[] = [];
@@ -298,20 +299,12 @@ export class DebeziumEngine<R = SourceRecord> {
     const commits = new Map<SourceRecord, SourceOffset>();
     for (const sourceRecord of automaticallyProcessed) commits.set(sourceRecord, sourceRecord.sourceOffset);
     if (records.length > 0) {
-      let stoppedBeforeConsumer = false;
-      for (const record of records) {
-        if (this.evaluateShutdown(this.shutdownPolicy?.before, record)) {
-          const sourceRecord = sourceByRecord.get(record)!;
-          commits.set(sourceRecord, sourceRecord.sourceOffset);
-          this.requestShutdown();
-          stoppedBeforeConsumer = true;
-          break;
-        }
-      }
-      if (!stoppedBeforeConsumer) {
-        const committer = createCommitter(records, sourceByRecord, commits);
+      const stopIndex = records.findIndex((record) => this.evaluateShutdown(this.shutdownPolicy?.before, record));
+      const delivered = stopIndex < 0 ? records : records.slice(0, stopIndex);
+      if (delivered.length > 0) {
+        const committer = createCommitter(delivered, sourceByRecord, commits);
         try {
-          await this.consumer.handleBatch(Object.freeze(records), committer);
+          await this.consumer.handleBatch(Object.freeze(delivered), committer);
           committer.finish();
         } catch (error) {
           if (commits.size === 0) throw error;
@@ -322,7 +315,11 @@ export class DebeziumEngine<R = SourceRecord> {
           }
           throw new SourceRecordWriterError(partialCommits, error);
         }
-        for (const record of records) {
+      }
+      if (stopIndex >= 0) {
+        this.requestShutdown();
+      } else {
+        for (const record of delivered) {
           if (this.evaluateShutdown(this.shutdownPolicy?.after, record)) {
             this.requestShutdown();
             break;
@@ -336,7 +333,7 @@ export class DebeziumEngine<R = SourceRecord> {
       .map((record) => ({ record, sourceOffset: commits.get(record)! }));
   }
 
-  private async handleUnorderedRecordBatch(sourceRecords: readonly SourceRecord[]): Promise<readonly {
+  private async handleRecordBatch(sourceRecords: readonly SourceRecord[], unordered: boolean): Promise<readonly {
     record: SourceRecord;
     sourceOffset: SourceOffset;
   }[]> {
@@ -344,15 +341,18 @@ export class DebeziumEngine<R = SourceRecord> {
     const formattedRecords = new Set<R>();
     const supportsTombstones = this.consumer.supportsTombstoneEvents?.() ?? true;
     try {
-      await mapWithConcurrency(sourceRecords, this.recordProcessingThreads, async (sourceRecord) => {
+      const processRecord = async (sourceRecord: SourceRecord): Promise<void> => {
+        if (this.shutdownRequested) return;
         const transformed = this.transformations === undefined
           ? sourceRecord
           : await this.transformations.applyAsync(sourceRecord);
+        if (this.shutdownRequested) return;
         if (transformed === null) {
           commits.set(sourceRecord, sourceRecord.sourceOffset);
           return;
         }
         const record = await this.formatRecord(transformed);
+        if (this.shutdownRequested) return;
         if (record === null || (!supportsTombstones && isTombstone(record))) {
           commits.set(sourceRecord, sourceRecord.sourceOffset);
           return;
@@ -362,14 +362,18 @@ export class DebeziumEngine<R = SourceRecord> {
         }
         formattedRecords.add(record);
         if (this.evaluateShutdown(this.shutdownPolicy?.before, record)) {
-          commits.set(sourceRecord, sourceRecord.sourceOffset);
           this.requestShutdown();
           return;
         }
         await this.recordHandler!(record);
         commits.set(sourceRecord, sourceRecord.sourceOffset);
         if (this.evaluateShutdown(this.shutdownPolicy?.after, record)) this.requestShutdown();
-      });
+      };
+      if (unordered) {
+        await mapWithConcurrency(sourceRecords, this.recordProcessingThreads, processRecord);
+      } else {
+        for (const record of sourceRecords) await processRecord(record);
+      }
     } catch (error) {
       const partialCommits = sourceRecords.flatMap((record): { record: SourceRecord; sourceOffset: SourceOffset }[] => {
         const sourceOffset = commits.get(record);
@@ -399,9 +403,7 @@ export class DebeziumEngine<R = SourceRecord> {
   private requestShutdown(): void {
     if (this.shutdownRequested) return;
     this.shutdownRequested = true;
-    setTimeout(() => {
-      void this.worker.stop().catch(() => undefined);
-    }, 0);
+    void this.worker.stop().catch(() => undefined);
   }
 }
 

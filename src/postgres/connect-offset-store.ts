@@ -1,7 +1,7 @@
 import type { Checkpoint, OffsetStore, SourceIdentity } from '../core/offset-store.js';
 import { CheckpointError } from '../core/errors.js';
-import type { SourcePartition } from '../connect/connector.js';
-import type { SourceOffsetStore } from '../connect/offset-store.js';
+import type { SourceOffset, SourcePartition } from '../connect/connector.js';
+import { canonicalSourcePartition, type SourceOffsetEntry, type SourceOffsetStore } from '../connect/offset-store.js';
 import type { NormalizedPostgresConnectorOptions } from './config.js';
 import { lsnToBigInt, normalizeLsn } from './protocol.js';
 
@@ -17,6 +17,8 @@ interface OffsetCheckpointMetadata {
 export class ConnectPostgresOffsetStore implements OffsetStore {
   private readonly partition: SourcePartition;
   private readonly fallbackIdentity: SourceIdentity;
+  private readonly staged = new Map<bigint, SourceOffset>();
+  private pendingSave = Promise.resolve();
 
   constructor(
     private readonly offsets: SourceOffsetStore,
@@ -31,6 +33,7 @@ export class ConnectPostgresOffsetStore implements OffsetStore {
   }
 
   async load(): Promise<Checkpoint | null> {
+    await this.pendingSave;
     const offset = await this.offsets.getOffset(this.partition);
     if (offset === null) return null;
 
@@ -57,10 +60,33 @@ export class ConnectPostgresOffsetStore implements OffsetStore {
     });
   }
 
-  async save(checkpoint: Checkpoint): Promise<void> {
-    const previous = await this.offsets.getOffset(this.partition) ?? {};
+  stage(entries: readonly SourceOffsetEntry[]): void {
+    // Keep record offsets in memory until the connector completes the transaction.
+    for (const { partition, offset } of entries) {
+      if (canonicalSourcePartition(partition) !== canonicalSourcePartition(this.partition)) {
+        throw new CheckpointError('PostgreSQL source offset belongs to a different partition');
+      }
+      if (offset.lsn !== undefined) {
+        this.staged.set(lsnToBigInt(lsnFromOffset(offset.lsn)), offset);
+      }
+    }
+  }
+
+  save(checkpoint: Checkpoint): Promise<void> {
+    const operation = this.pendingSave.then(() => this.saveCheckpoint(checkpoint));
+    this.pendingSave = operation.catch(() => undefined);
+    return operation;
+  }
+
+  private async saveCheckpoint(checkpoint: Checkpoint): Promise<void> {
     const lsn = normalizeLsn(checkpoint.lsn);
     const lsnValue = lsnToBigInt(lsn);
+    const completed = [...this.staged].filter(([position]) => position <= lsnValue);
+    const latest = completed.reduce<readonly [bigint, SourceOffset] | undefined>(
+      (current, entry) => current === undefined || entry[0] >= current[0] ? entry : current,
+      undefined,
+    );
+    const previous = latest?.[1] ?? await this.offsets.getOffset(this.partition) ?? {};
     const snapshot = checkpoint.snapshotCompleted
       ? previous.snapshot === 'incremental' ? 'incremental' : 'false'
       : (previous.snapshot === 'true' || previous.snapshot === true ? previous.snapshot : 'true');
@@ -81,9 +107,17 @@ export class ConnectPostgresOffsetStore implements OffsetStore {
       [OFFSET_METADATA_KEY]: metadata,
     });
     await this.offsets.commit(this.partition, offset);
+    // The replication slot can advance only after the checkpoint is durable.
+    await this.offsets.flush?.();
+    for (const [position, value] of completed) {
+      if (this.staged.get(position) === value) this.staged.delete(position);
+    }
   }
 
-  async close(): Promise<void> {}
+  async close(): Promise<void> {
+    await this.pendingSave;
+    this.staged.clear();
+  }
 }
 
 function parseCheckpointMetadata(value: unknown): OffsetCheckpointMetadata {

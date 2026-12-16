@@ -1,6 +1,6 @@
 import type { SourceRecord } from './record.js';
 import type { ConfigDefinition } from '../config/configuration.js';
-import type { SourceOffsetStore } from './offset-store.js';
+import type { SourceOffsetEntry, SourceOffsetStore } from './offset-store.js';
 import type { DebeziumSignal, InProcessSignalChannel, StandardSignalCommand } from './signals.js';
 
 export type ConnectorConfig = Readonly<Record<string, string>>;
@@ -28,6 +28,8 @@ export interface SourceTask {
   handleSignal?(signal: DebeziumSignal, command?: StandardSignalCommand): Promise<void> | void;
   isFinished?(): boolean;
   commitRecord?(record: SourceRecord): Promise<void> | void;
+  /** Coordinates offset persistence with a source that owns its checkpoints. */
+  commitOffsets?(entries: readonly SourceOffsetEntry[]): Promise<void> | void;
   commit?(): Promise<void> | void;
   stop(): Promise<void> | void;
 }

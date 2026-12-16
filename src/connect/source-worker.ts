@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type {
   ConnectorConfig,
   SourceConnector,
@@ -227,8 +228,11 @@ export class SourceWorker {
     this.shutdown.abort(new Error('Source worker stopped'));
     this.signalChannel.close();
     if (this.runOperation === null) {
-      await this.stopConnector();
-      await this.closeWriter();
+      const errors: unknown[] = [];
+      await this.stopConnector().catch((error: unknown) => errors.push(error));
+      await this.closeWriter().catch((error: unknown) => errors.push(error));
+      await this.transformations?.close().catch((error: unknown) => errors.push(error));
+      if (errors.length > 0) throw new AggregateError(errors, 'Could not stop source worker resources');
     } else {
       await this.runOperation.catch(() => undefined);
     }
@@ -247,7 +251,10 @@ export class SourceWorker {
   private async runOnce(signal: AbortSignal): Promise<void> {
     if (signal.aborted) {
       this.signalChannel.close();
-      await this.closeWriter();
+      const errors: unknown[] = [];
+      await this.closeWriter().catch((error: unknown) => errors.push(error));
+      await this.transformations?.close().catch((error: unknown) => errors.push(error));
+      if (errors.length > 0) throw new AggregateError(errors, 'Could not stop source worker resources');
       return;
     }
     const tasks: SourceTask[] = [];
@@ -267,7 +274,8 @@ export class SourceWorker {
     const completedTaskStarts = new Set<SourceTask>();
     let connectorStarted = false;
     let connectorStartCompleted = false;
-    let writerStarted = false;
+    let pollingStarted = false;
+    let pollingOperations: Promise<void>[] = [];
     let primaryError: unknown;
     let hasPrimaryError = false;
     let connectorError: Error | null = null;
@@ -283,7 +291,6 @@ export class SourceWorker {
     try {
       await validateConnectorConfig(this.connector, this.config);
       if (signal.aborted) throw signal.reason;
-      writerStarted = true;
       await this.writer.start?.();
       if (signal.aborted) throw signal.reason;
       if (this.startConnector) {
@@ -344,24 +351,29 @@ export class SourceWorker {
       }
       if (this.startConnector) await this.onTasksStarted?.(taskConfigs);
       await this.onPollingStarted?.();
+      pollingStarted = true;
       if (startedTasks.length === 0) {
         await waitForAbort(signal);
       } else {
-        await Promise.all(startedTasks.map(async (task) => {
+        pollingOperations = startedTasks.map(async (task) => {
           const taskId = taskIds.get(task)!;
           try {
             await this.pollTask(task, signal, taskId);
             setTaskState(taskId, 'STOPPED');
           } catch (error) {
+            if (signal.aborted && Object.is(error, signal.reason)) {
+              setTaskState(taskId, 'STOPPED');
+              return;
+            }
             setTaskState(taskId, 'FAILED', error);
             throw error;
           } finally {
             taskContexts.get(task)?.signalChannel?.close();
           }
-        }));
+        });
+        await Promise.all(pollingOperations);
       }
       if (connectorError !== null) throw connectorError;
-      await this.onPollingStopped?.();
     } catch (error) {
       if (connectorError !== null) {
         primaryError = connectorError;
@@ -385,7 +397,14 @@ export class SourceWorker {
     }))) {
       if (result.status === 'rejected') stopErrors.push(result.reason);
     }
-    for (const task of startedTasks) setTaskState(taskIds.get(task)!, 'STOPPED');
+    await Promise.allSettled(pollingOperations);
+    if (pollingStarted) {
+      await Promise.resolve().then(() => this.onPollingStopped?.()).catch((error: unknown) => stopErrors.push(error));
+    }
+    for (const task of startedTasks) {
+      const taskId = taskIds.get(task)!;
+      if (taskStates.get(taskId) !== 'FAILED') setTaskState(taskId, 'STOPPED');
+    }
     this.signalChannel.close();
     if (connectorStarted) {
       try {
@@ -400,7 +419,7 @@ export class SourceWorker {
     } catch (error) {
       stopErrors.push(error);
     }
-    if (writerStarted) await this.closeWriter().catch((error: unknown) => stopErrors.push(error));
+    await this.closeWriter().catch((error: unknown) => stopErrors.push(error));
     if (hasPrimaryError && stopErrors.length > 0) {
       throw new AggregateError([primaryError, ...stopErrors], 'Source worker run and shutdown both failed');
     }
@@ -441,6 +460,7 @@ export class SourceWorker {
   private async pollTask(task: SourceTask, signal: AbortSignal, taskId: number): Promise<void> {
     let pendingRecords: readonly SourceRecord[] = Object.freeze([]);
     let outputRecordsForPolledBatch = new Set<SourceRecord>();
+    let pendingCommits: SourceRecordCommit[] = [];
     while (!signal.aborted) {
       await this.pauseGate.wait(signal);
       if (signal.aborted) return;
@@ -461,6 +481,7 @@ export class SourceWorker {
         }
         pendingRecords = Object.freeze([...polledRecords]);
         outputRecordsForPolledBatch = new Set<SourceRecord>();
+        pendingCommits = [];
       }
       const records = pendingRecords.slice(0, this.maxBatchSize);
       pendingRecords = pendingRecords.slice(records.length);
@@ -523,12 +544,14 @@ export class SourceWorker {
         }))];
       if (topics.length > 0) this.onTopicsUsed?.(Object.freeze(topics), taskId);
 
-      if (writerFailure === null && committedRecords.size !== outputRecords.length) {
+      const interruptedWrite = writerFailure !== null ||
+        (signal.aborted && (committedRecords.size !== outputRecords.length || pendingRecords.length > 0));
+      if (!interruptedWrite && committedRecords.size !== outputRecords.length) {
         throw new ConnectDataError(`Source record writer acknowledged ${committedRecords.size} of ${outputRecords.length} records`);
       }
 
       let recordsToCommit: readonly SourceRecord[] = records;
-      if (writerFailure !== null) {
+      if (interruptedWrite) {
         const blockedPartitions = new Set<string>();
         const safePrefix: SourceRecord[] = [];
         for (const record of records) {
@@ -548,13 +571,37 @@ export class SourceWorker {
         for (const record of recordsToCommit) {
           await task.commitRecord?.(record);
         }
-        if (orderedCommits.length > 0) {
-          await this.offsets.commitBatch(orderedCommits.map((commit) => ({
+        for (const commit of orderedCommits) pendingCommits.push(commit);
+        if (interruptedWrite) {
+          const processed = new Set(pendingCommits.map(({ record }) => record));
+          const unprocessed = [...records, ...pendingRecords].filter((record) => !processed.has(record));
+          const firstUnprocessed = new Map<string, SourceRecord>();
+          for (const record of unprocessed) {
+            const partition = canonicalSourcePartition(record.sourcePartition);
+            if (!firstUnprocessed.has(partition)) firstUnprocessed.set(partition, record);
+          }
+          const blocked = new Set<string>();
+          pendingCommits = pendingCommits.filter(({ record }) => {
+            const partition = canonicalSourcePartition(record.sourcePartition);
+            if (blocked.has(partition)) return false;
+            const next = firstUnprocessed.get(partition);
+            // Several records can share one source position, such as a delete and its tombstone.
+            if (next !== undefined && isDeepStrictEqual(record.sourceOffset, next.sourceOffset)) {
+              blocked.add(partition);
+              return false;
+            }
+            return true;
+          });
+        }
+        if ((interruptedWrite || pendingRecords.length === 0) && pendingCommits.length > 0) {
+          const offsets = pendingCommits.map((commit) => ({
             partition: commit.record.sourcePartition,
             offset: commit.sourceOffset ?? commit.record.sourceOffset,
-          })));
+          }));
+          if (task.commitOffsets === undefined) await this.offsets.commitBatch(offsets);
+          else await task.commitOffsets(offsets);
         }
-        if (writerFailure === null) await task.commit?.();
+        if (!interruptedWrite && pendingRecords.length === 0) await task.commit?.();
       } catch (commitError) {
         if (writerFailure !== null) {
           throw new AggregateError([writerFailure.originalError, commitError], 'Sink write and partial source commit both failed');

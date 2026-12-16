@@ -198,12 +198,12 @@ const SNAPSHOT_RAW_TEXT_TYPE_OIDS = [
 ];
 
 function publicationTablesWithMetadataSql(): string {
-  return `(SELECT publication_table.*, to_json(publication_table) AS metadata
+  return `(SELECT publication_table.*, to_jsonb(publication_table) AS metadata
             FROM pg_catalog.pg_publication_tables AS publication_table)`;
 }
 
 function publicationRelationsWithMetadataSql(): string {
-  return `(SELECT publication_relation.*, to_json(publication_relation) AS metadata
+  return `(SELECT publication_relation.*, to_jsonb(publication_relation) AS metadata
             FROM pg_catalog.pg_publication_rel AS publication_relation)`;
 }
 
@@ -304,7 +304,7 @@ export async function preparePublication(options: NormalizedPostgresConnectorOpt
       `SELECT p.schemaname, p.tablename,
               ${publicationAttnamesExpression('p')} AS attnames,
               ${publicationRowFilterExpression('p')} AS rowfilter,
-              ${publicationHasColumnListExpression('pr')} AS has_column_list
+              ${publicationHasColumnListExpression('pr')} AS "hasColumnList"
          FROM ${publicationTablesWithMetadataSql()} AS p
          JOIN pg_catalog.pg_publication AS pub ON pub.pubname = p.pubname
          JOIN pg_catalog.pg_namespace AS n ON n.nspname = p.schemaname
@@ -649,11 +649,13 @@ export async function snapshotPublication(
       throwIfAborted(signal);
       await configurePgClientSession(client);
       throwIfAborted(signal);
-      await client.query(`BEGIN ISOLATION LEVEL ${snapshotIsolationSql(options.snapshotIsolationMode)} READ ONLY`);
-      transactionOpen = true;
-      throwIfAborted(signal);
       const importsSnapshot = options.snapshotIsolationMode === 'serializable' ||
         options.snapshotIsolationMode === 'repeatable-read';
+      // Replication-slot snapshots can be imported at repeatable read isolation.
+      const isolationMode = importsSnapshot ? 'repeatable-read' : options.snapshotIsolationMode;
+      await client.query(`BEGIN ISOLATION LEVEL ${snapshotIsolationSql(isolationMode)} READ ONLY`);
+      transactionOpen = true;
+      throwIfAborted(signal);
       if (importsSnapshot) {
         if (slot.snapshotName === null) throw new SourceError('The replication slot has no exported snapshot');
         await client.query(`SET TRANSACTION SNAPSHOT ${quoteLiteral(slot.snapshotName)}`);
@@ -664,15 +666,15 @@ export async function snapshotPublication(
 
     throwIfAborted(signal);
     const publicationRows = options.pluginName === 'decoderbufs'
-      ? (await client.query<PublicationTable>(
-        `SELECT n.nspname AS schemaname, c.relname AS tablename,
+      ? (await client.query<PublicationTable>({
+        text: `SELECT n.nspname AS schemaname, c.relname AS tablename,
                 NULL::text[] AS attnames,
                 ARRAY(
                   SELECT a.attname::text
                     FROM pg_catalog.pg_attribute AS a
                    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
                    ORDER BY a.attnum
-                ) AS snapshot_columns,
+                ) AS "snapshotColumns",
                 NULL::text AS rowfilter, c.relkind
            FROM pg_catalog.pg_class AS c
            JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
@@ -680,19 +682,21 @@ export async function snapshotPublication(
             AND n.nspname NOT IN ('pg_catalog', 'information_schema')
             AND n.nspname !~ '^pg_(toast|temp)(_|$)'
           ORDER BY n.nspname, c.relname`,
-      )).rows
-      : (await client.query<PublicationTable>(
-        `SELECT p.schemaname, p.tablename,
+        types: pgTypes,
+      })).rows
+      : (await client.query<PublicationTable>({
+        text: `SELECT p.schemaname, p.tablename,
                 ${publicationAttnamesExpression('p')} AS attnames,
-                ${publicationSnapshotColumnsExpression('p', 'c')} AS snapshot_columns,
+                ${publicationSnapshotColumnsExpression('p', 'c')} AS "snapshotColumns",
                 ${publicationRowFilterExpression('p')} AS rowfilter, c.relkind
            FROM ${publicationTablesWithMetadataSql()} AS p
            JOIN pg_catalog.pg_class AS c ON c.relname = p.tablename
            JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace AND n.nspname = p.schemaname
           WHERE p.pubname = $1
           ORDER BY p.schemaname, p.tablename`,
-        [options.publicationName],
-      )).rows;
+        values: [options.publicationName],
+        types: pgTypes,
+      })).rows;
     if (options.pluginName === 'pgoutput' && publicationRows.length === 0) {
       await assertPublicationExists(client, options.publicationName);
     }
@@ -1359,33 +1363,35 @@ export async function loadIncrementalSnapshotTable(
   table: string,
 ): Promise<PublicationTable | null> {
   const result = options.pluginName === 'decoderbufs'
-    ? await client.query<PublicationTable>(
-      `SELECT n.nspname AS schemaname, c.relname AS tablename,
+    ? await client.query<PublicationTable>({
+      text: `SELECT n.nspname AS schemaname, c.relname AS tablename,
               NULL::text[] AS attnames,
               ARRAY(
                 SELECT a.attname::text
                   FROM pg_catalog.pg_attribute AS a
                  WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
                  ORDER BY a.attnum
-              ) AS snapshot_columns,
+              ) AS "snapshotColumns",
               NULL::text AS rowfilter, c.relkind
          FROM pg_catalog.pg_class AS c
          JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
         WHERE n.nspname = $1 AND c.relname = $2
           AND c.relkind IN ('r', 'p') AND c.relpersistence = 'p'`,
-      [schema, table],
-    )
-    : await client.query<PublicationTable>(
-      `SELECT p.schemaname, p.tablename,
+      values: [schema, table],
+      types: pgTypes,
+    })
+    : await client.query<PublicationTable>({
+      text: `SELECT p.schemaname, p.tablename,
               ${publicationAttnamesExpression('p')} AS attnames,
-              ${publicationSnapshotColumnsExpression('p', 'c')} AS snapshot_columns,
+              ${publicationSnapshotColumnsExpression('p', 'c')} AS "snapshotColumns",
               ${publicationRowFilterExpression('p')} AS rowfilter, c.relkind
          FROM ${publicationTablesWithMetadataSql()} AS p
          JOIN pg_catalog.pg_class AS c ON c.relname = p.tablename
          JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace AND n.nspname = p.schemaname
         WHERE p.pubname = $1 AND p.schemaname = $2 AND p.tablename = $3`,
-      [options.publicationName, schema, table],
-    );
+      values: [options.publicationName, schema, table],
+      types: pgTypes,
+    });
   return result.rows[0] ?? null;
 }
 

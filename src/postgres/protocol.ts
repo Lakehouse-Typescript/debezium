@@ -71,6 +71,11 @@ export function quoteLiteral(value: string): string {
   return `E'${value.replaceAll('\\', '\\\\').replaceAll("'", "''")}'`;
 }
 
+export function quoteReplicationLiteral(value: string): string {
+  if (value.includes('\0')) throw new ConfigurationError('PostgreSQL replication options cannot contain null bytes');
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
 export function collectionName(schema: string, table: string): string {
   return `${schema}.${table}`;
 }

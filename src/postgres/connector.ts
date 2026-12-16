@@ -47,7 +47,7 @@ import {
   createPostgresSnapshotTypeOverrides,
   type PublicationTable,
 } from './snapshot.js';
-import { compareLsns, lsnToBigInt, processingTimestamp, quoteIdentifier, quoteLiteral } from './protocol.js';
+import { compareLsns, lsnToBigInt, processingTimestamp, quoteIdentifier, quoteReplicationLiteral } from './protocol.js';
 import { createPostgresColumnMatcher } from './column-filter.js';
 import { createPostgresTableMatcher } from './table-filter.js';
 import type { PostgresConnectorLogger } from './logging.js';
@@ -113,7 +113,7 @@ class DebeziumProtocolBuffersPlugin extends ProtocolBuffersPlugin {
   override async start(client: Client, slotName: string, lastLsn: string): Promise<any> {
     await configurePgClientSession(client);
     const options = parsePostgresStreamParams(this.slotStreamParams).options.map(
-      ([name, value]) => `${quoteIdentifier(name)} ${quoteLiteral(value)}`,
+      ([name, value]) => `${quoteIdentifier(name)} ${quoteReplicationLiteral(value)}`,
     );
     const slotOptions = options.length === 0 ? '' : ` (${options.join(', ')})`;
     return await client.query(
