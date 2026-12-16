@@ -1,8 +1,8 @@
 # Changelog
 
-- Added the JDBC sink connector with PostgreSQL, MySQL/MariaDB, SQL Server, and Oracle providers, key modes, field filters, transactional sink batches, and insert, upsert, update, delete, and truncate handling.
+## 0.2.0
 
-## Unreleased
+- Added the JDBC sink connector with PostgreSQL, MySQL/MariaDB, SQL Server, and Oracle providers, key modes, field filters, transactional sink batches, and insert, upsert, update, delete, and truncate handling.
 
 - Added the Java-compatible Debezium tracing Kafka producer interceptor with header context propagation, producer spans, and an extensible TypeScript interceptor registry.
 - Added the Debezium scripting WebAssembly engines `wasm.chicory` and `wasm.chicory-interpreter` with file-URI loading and the Connect record host bindings.
@@ -190,6 +190,14 @@
 - Added a PostgreSQL source task adapter that waits for engine acknowledgements before persisting and acknowledging WAL progress.
 - Added a standalone server lifecycle that starts a source engine, delivers sink batches, and closes both components together.
 - Added a KafkaJS server sink with Connect JSON conversion and broker-acknowledged batch writes.
+
+- Fixed offset handling so PostgreSQL transaction checkpoints advance after complete batches are safely delivered.
+- Made source-worker and Engine shutdown wait for in-flight work and close resources reliably.
+- Corrected PostgreSQL replication-option quoting, publication metadata parsing, and imported-snapshot isolation.
+- Added tests for PostgreSQL replay and publication preservation, SQLite snapshot and change capture, and lifecycle shutdown.
+- Reworked the README and guides with a quick start and task-based documentation.
+
+## Unreleased
 
 ## 0.1.0
 

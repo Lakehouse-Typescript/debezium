@@ -1,14 +1,14 @@
 {
   "name": "debezium",
-  "version": "0.1.0",
-  "description": "A standalone TypeScript implementation of Debezium connectors and change data capture APIs.",
+  "version": "0.2.0",
+  "description": "TypeScript database change data capture with Debezium-compatible records and connectors.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/iceberg-capybara/debezium.git"
+    "url": "git+https://github.com/Lakehouse-Typescript/debezium.git"
   },
-  "homepage": "https://github.com/iceberg-capybara/debezium#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/debezium#readme",
   "bugs": {
-    "url": "https://github.com/iceberg-capybara/debezium/issues"
+    "url": "https://github.com/Lakehouse-Typescript/debezium/issues"
   },
   "license": "Apache-2.0",
   "type": "module",
