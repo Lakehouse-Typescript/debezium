@@ -1,0 +1,152 @@
+# Sink connectors
+
+Sinks write captured records to another system. The Connect worker and Debezium Server acknowledge records after the destination accepts them, so source progress follows completed writes.
+
+## MongoDB sink connector
+
+MongoDbSinkConnector applies Debezium change records to MongoDB collections through ordered bulk writes. It converts schema-aware Connect values and BSON payloads, resolves collection names from Kafka topics, and uses record keys, values, headers, or Kafka coordinates for document identity.
+
+Configure mongodb.connection.string and sink.database for the target. Set primary.key.mode to choose record keys, values, headers, Kafka coordinates, or generated identifiers. Set delete.enabled and truncate.enabled to apply matching delete and truncate events.
+
+The collection.name.format setting defaults to a topic placeholder with periods replaced by underscores, and supports source fields from Debezium envelopes. Configure primary.key.fields to select key fields, field.include.list or field.exclude.list to filter document fields, and batch.size to control bulk write groups. buffer.mode accepts deduplication and passthrough.
+
+Applications can provide collectionNamingStrategy and columnNamingStrategy callbacks to MongoDbSinkConnector when they use application-specific naming rules.
+
+## JDBC sink connector
+
+`JdbcSinkConnector` writes decoded Kafka Connect records to relational tables through PostgreSQL, MySQL/MariaDB, SQL Server, or Oracle Node drivers. The connector resolves Debezium envelopes, flattened records, keys, and tombstones, buffers up to `batch.size` records, and commits database writes before the worker advances Kafka offsets.
+
+```ts
+import { JdbcSinkConnector } from 'debezium';
+
+const connector = new JdbcSinkConnector();
+const sinkConfig = {
+  'connection.url': process.env.SINK_DATABASE_URL!,
+  'connection.username': process.env.SINK_DATABASE_USER!,
+  'connection.password': process.env.SINK_DATABASE_PASSWORD!,
+  'insert.mode': 'upsert',
+  'primary.key.mode': 'record_key',
+  'delete.enabled': 'true',
+  topics: 'inventory.public.customers',
+};
+
+const errors = connector.validate(sinkConfig);
+if (errors.length > 0) throw new Error(errors.map((error) => error.message).join('; '));
+```
+
+`insert.mode` accepts `insert`, `upsert`, and `update`. `primary.key.mode` accepts `none`, `kafka`, `record_key`, `record_value`, and `record_header`; `primary.key.fields` selects specific key fields. `field.include.list` and `field.exclude.list` filter payload fields by name or `topic:field` selector. `delete.enabled` applies deletes and key-based tombstones, and `truncate.enabled` applies truncate events. Set `collection.table.format` to choose target names using `${topic}`, `${schema}`, and `${table}`. Additional target databases can register a `JdbcSinkClientProvider` with their dialect and client implementation.
+
+## Elasticsearch sink connector
+
+`ElasticsearchSinkConnector` applies Debezium envelopes, flattened records, or plain structured records through the official Elasticsearch JavaScript client. The shared bulk writer supports document IDs from record keys, values, headers, or Kafka coordinates; upserts and deletes; topic and source based resource naming; field filters; projected Kafka metadata; index and data stream creation; and transient item retries.
+
+```ts
+import { ElasticsearchSinkConnector } from 'debezium/elasticsearch';
+
+const connector = new ElasticsearchSinkConnector();
+const sinkConfig = {
+  'connection.url': 'http://localhost:9200',
+  'primary.key.mode': 'record_key',
+  'write.method': 'upsert',
+  'collection.name.format': '${source.schema}_${source.table}',
+  'event.format': 'auto',
+  'batch.size': '500',
+};
+
+const errors = connector.validate(sinkConfig);
+if (errors.length > 0) throw new Error(errors.map((error) => error.message).join('; '));
+```
+
+Configure `connection.cloud.id` instead of `connection.url` for Elastic Cloud. Basic authentication, API keys, bearer tokens, and CA certificate verification are available under `connection.*`. `primary.key.mode` accepts `none`, `kafka`, `record_key`, `record_value`, and `record_header`; use `primary.key.fields` for composite IDs derived from values or headers. Value and header IDs require `document.id.non.key.ordering=last_write_wins` to make the cross-partition ordering choice explicit. `event.format` accepts `auto`, `debezium`, or `plain`; `tombstone.mode` accepts `auto`, `ignore`, `delete`, or `fail`. `write.method` accepts `upsert`, `index`, `create`, or `update`, with optional per-operation overrides. Truncate handling is configured with `truncate.mode` and an explicit `truncate.allowed.resources` list for destructive modes. `DebeziumServer` can select the same sink with `debezium.sink.type=elasticsearch` and connector settings under `debezium.sink.elasticsearch.*`.
+
+## Debezium Server sinks
+
+`DebeziumServer` selects a sink with `debezium.sink.type`. Built-in choices include Kafka, JDBC, HTTP, Kinesis, SQS, SNS, Pub/Sub, Pulsar, Qdrant, Redis, NATS JetStream, RabbitMQ, RabbitMQ Streams, Infinispan, and Azure Event Hubs. Applications can register additional sinks.
+
+### Kafka
+
+The KafkaJS Server sink and source writer accept producer interceptors through `KafkaProducerInterceptorRegistry`. Configure `debezium.sink.kafka.producer.interceptor.classes=io.debezium.tracing.DebeziumTracingProducerInterceptor` to read trace context from Kafka headers and publish traced records.
+
+### Redis Streams
+
+The Redis sink writes events to Redis Streams. Set `debezium.sink.type` to `redis` and configure `debezium.sink.redis.address` as a `host:port` pair. `debezium.sink.redis.message.format` selects `compact` entries (the serialized key as the field name and value as the field value) or `extended` entries with `key`, `value`, and uppercase header fields. It supports Redis Cluster mode, TLS, replica acknowledgement with `wait.enabled`, heartbeat filtering, bounded batch retries, and memory-aware backpressure using Redis `INFO MEMORY`.
+
+### NATS JetStream
+
+The NATS JetStream sink publishes each serialized event to its mapped destination subject and includes serialized source headers. Configure `debezium.sink.nats-jetstream.url`; optional settings provide JWT/seed, username/password, stream creation, subject lists, memory or file storage, asynchronous publish acknowledgements, and synchronous retry backoff.
+
+### RabbitMQ
+
+The RabbitMQ sink publishes each serialized event to the configured exchange, or to the mapped source destination when `debezium.sink.rabbitmq.exchange` is empty. Set `debezium.sink.type` to `rabbitmq`; `debezium.sink.rabbitmq.routingKey.source` selects `static` (default), `topic`, or `key`. Source headers and delivery mode are sent with each message, null values use `debezium.sink.rabbitmq.null.value`, and source records are acknowledged after publisher confirms. Connection settings use `debezium.sink.rabbitmq.connection.*`; TLS accepts CA, certificate/key, or PKCS#12 file paths.
+
+### RabbitMQ Streams
+
+The RabbitMQ Stream sink publishes to native streams or super streams, maps each event's serialized source headers to application properties, and acknowledges records after broker confirmations. Set `debezium.sink.type` to `rabbitmqstream`; `debezium.sink.rabbitmqstream.stream` selects a fixed destination, while an omitted stream maps from the source destination. Stream retention, super-stream partitions, producer batching, filtering, and PEM, PKCS#12, or JKS TLS stores are configurable under `debezium.sink.rabbitmqstream.*`.
+
+### JDBC
+
+The JDBC Server sink delegates to the JDBC sink connector task for PostgreSQL, MySQL/MariaDB, SQL Server, and Oracle writes. Set `debezium.sink.type` to `jdbc` and provide JDBC connector settings under `debezium.sink.jdbc.*`; each Server batch is committed to the target database before its source records are acknowledged.
+
+### Infinispan
+
+The Infinispan sink writes non-null event values to a Hot Rod cache by their serialized keys and acknowledges each batch after `putAll` completes. Set `debezium.sink.type` to `infinispan` and configure `debezium.sink.infinispan.server.host`, `debezium.sink.infinispan.cache`, and optional server port and credentials.
+
+### Azure Event Hubs
+
+The Azure Event Hubs sink sends serialized values with source headers as application properties and acknowledges records after every batch is accepted. Set `debezium.sink.type` to `eventhubs` and configure `debezium.sink.eventhubs.connectionstring` and `debezium.sink.eventhubs.hubname`; optional settings select a partition, a partition key, dynamic routing, and a maximum batch size.
+
+### Amazon SQS
+
+The SQS sink sends serialized event values to one queue in source order and represents null values with an empty message body. Configure it with `debezium.sink.type: 'sqs'`, `debezium.sink.sqs.region`, and `debezium.sink.sqs.queue.url`. It also accepts `debezium.sink.sqs.endpoint` for local AWS-compatible services, `debezium.sink.sqs.credentials.profile` for a named AWS profile, and `debezium.sink.sqs.fifo.message.group.id` for FIFO queues (default `cdc-group`). The AWS SDK uses its Node.js credential provider chain when a profile is not set.
+
+### Amazon SNS
+
+The SNS sink resolves a destination as a topic ARN, or composes it from `debezium.sink.sns.topic.arn.prefix` and the destination, with `debezium.sink.sns.topic.arn` as the default topic. It publishes batches of up to ten, forwards source headers as string message attributes, and retries failed batch entries. FIFO topics read the message group from the configured header, then the record key, then `default`; an optional deduplication ID header is supported. Configure `debezium.sink.sns.region` and choose a topic mapping setting to enable SNS delivery.
+
+### Google Cloud Pub/Sub
+
+The Google Cloud Pub/Sub sink maps each source destination to a Pub/Sub topic, publishes serialized values with event headers as attributes, and waits for publish confirmations before acknowledging a Server batch. Ordering uses `debezium.sink.pubsub.ordering.key` when configured, otherwise the serialized record key or `debezium.sink.pubsub.null.key`. Configure `debezium.sink.type: 'pubsub'`; optional settings select the project, regional endpoint, emulator address, publisher batching thresholds, flow control, and retry timeouts.
+
+### Apache Pulsar
+
+Install the optional native Pulsar client when using this sink:
+
+```sh
+npm install pulsar-client
+```
+
+The Apache Pulsar sink maps each source destination to a topic under the configured tenant and namespace, publishes serialized values with record keys and headers, and acknowledges Server batches after message sends and producer flushes complete. Set `debezium.sink.type: 'pulsar'` and `debezium.sink.pulsar.client.serviceUrl`; client and producer options pass through under `debezium.sink.pulsar.client.*` and `debezium.sink.pulsar.producer.*`. The sink also accepts `tenant`, `namespace`, `null.key`, `timeout`, and `producer.batcherBuilder` settings under `debezium.sink.pulsar.*`.
+
+### Qdrant
+
+The Qdrant sink maps each source destination to a collection, uses UUID or 64-bit primary keys as point IDs, reads FloatVector or DoubleVector fields as vectors, and maps selected scalar fields to payloads. Envelope create, update, and snapshot events upsert points; deletes and tombstones remove them. Set `debezium.sink.type: 'qdrant'`; `debezium.sink.qdrant.vector.field.names` selects vector fields when a collection has more than one, and `debezium.sink.qdrant.field.include.list.<collection>` selects payload fields. Qdrant uses the Connect schema to map each field type.
+
+### HTTP
+
+The HTTP sink sends serialized events to a webhook with configurable retries, headers, batching, OAuth2, JWT, or Standard Webhooks authentication. Its `format` option supplies the matching Engine value format; `withFormat` can select key and header formats independently:
+
+```ts
+import {
+  DebeziumServer,
+  EngineChangeEvent,
+  HttpServerSink,
+  MemorySourceOffsetStore,
+  PostgresSourceConnector,
+} from 'debezium';
+
+const server = DebeziumServer.builder<EngineChangeEvent<null, string, string>>({
+  connector: await PostgresSourceConnector.open({
+    connection: { database: 'app' },
+    slotName: 'app_slot',
+    publicationName: 'app_publication',
+    topicPrefix: 'app',
+  }, './postgres-checkpoint.json'),
+  config: {},
+  offsets: new MemorySourceOffsetStore(),
+  sink: new HttpServerSink({ url: 'https://events.example.com', format: 'json', batchEnabled: true }),
+})
+  .withFormat({ value: 'json', header: 'json' })
+  .build();
+```
+
+`HttpServerSink` reads `K_SINK` when `url` is omitted. `HttpServerSink.fromConfig()` maps Java-compatible `debezium.sink.http.*` and `debezium.format.value` properties, and the Server maps `debezium.format.*` into Engine converters. Batch values are sent as a JSON array and use the first event's headers. `format` selects `application/json`, `application/cloudevents+json`, or `avro/bytes`; other formats use JSON content type unless `contentType` is provided.
