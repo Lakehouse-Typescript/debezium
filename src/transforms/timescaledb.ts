@@ -1,8 +1,11 @@
-import { Client, type ClientConfig, type QueryResultRow } from 'pg';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { Client, ClientConfig, QueryResultRow } from 'pg';
 import { ConnectDataError, Schema, Struct } from '../connect/data.js';
 import type { ConnectRecord, RecordHeader } from '../connect/record.js';
 import type { Transformation } from '../connect/transforms.js';
 import { Envelope } from '../connect/envelope.js';
+
+const optionalPg = optionalDependency<typeof import('pg')>('pg');
 
 export const TimescaleDbHeader = Object.freeze({
   CHUNK_TABLE: '__debezium_timescaledb_chunk_table',
@@ -205,7 +208,7 @@ export class TimescaleDb<R extends ConnectRecord<R>> implements Transformation<R
 
   private async databaseClient(): Promise<Client> {
     if (this.client !== null) return this.client;
-    const client = new Client(this.clientConfig ?? {});
+    const client = new optionalPg.Client(this.clientConfig ?? {});
     await client.connect();
     this.client = client;
     return client;

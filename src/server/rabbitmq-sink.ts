@@ -1,10 +1,13 @@
 import { readFileSync } from 'node:fs';
-import { connect, type ChannelModel, type ConfirmChannel, type Options, type RecoveryOptions, type RecoveringChannelModel, type SocketOptions } from 'amqplib';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { ChannelModel, ConfirmChannel, Options, RecoveryOptions, RecoveringChannelModel, SocketOptions } from 'amqplib';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
 import { EngineChangeEvent, engineFormatSelectionFromConfig, type EngineFormatSelection, type EngineSerializationFormat } from '../engine/record-format.js';
 import { SourceRecord, type RecordHeader } from '../connect/record.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
+
+const optionalAmqplib = optionalDependency<typeof import('amqplib')>('amqplib');
 
 export type RabbitMqServerRecord = SourceRecord | EngineChangeEvent;
 export type RabbitMqRoutingKeySource = 'static' | 'topic' | 'key';
@@ -273,13 +276,13 @@ function createRabbitMqServerClient(options: RabbitMqServerSinkOptions): RabbitM
   return {
     async connect(): Promise<void> {
       if (automaticRecoveryEnabled) {
-        const recoveringConnection = await connect(connectOptions, socketOptions as SocketOptions & { recovery: RecoveryOptions });
+        const recoveringConnection = await optionalAmqplib.connect(connectOptions, socketOptions as SocketOptions & { recovery: RecoveryOptions });
         recoveringConnection.on('error', () => {});
         recoveringConnection.on('handler-error', () => {});
         connection = recoveringConnection;
         await recoveringConnection.waitForConnect();
       } else {
-        const directConnection = await connect(connectOptions, socketOptions);
+        const directConnection = await optionalAmqplib.connect(connectOptions, socketOptions);
         directConnection.on('error', () => {});
         directConnection.on('handler-error', () => {});
         const connectedChannel = await directConnection.createConfirmChannel();

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, open } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { Struct } from '../connect/data.js';
 import { SinkError } from './errors.js';
 import { acquireFileLock, releaseFileLock, type FileLockHandle } from './file-lock.js';
 import { canonicalizeStoragePath, syncDirectory } from './file-system.js';
@@ -132,10 +133,18 @@ function normalizeValue(value: unknown, encodeBigInt: (value: bigint) => unknown
   if (value instanceof Date) return value.toISOString();
   if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
   if (Array.isArray(value)) return value.map((member) => normalizeValue(member, encodeBigInt));
+  if (value instanceof Map) {
+    const entries = [...value.entries()];
+    if (entries.some(([key]) => typeof key !== 'string')) {
+      return entries.map(([key, member]) => [normalizeValue(key, encodeBigInt), normalizeValue(member, encodeBigInt)]);
+    }
+    return normalizeValue(Object.fromEntries(entries), encodeBigInt);
+  }
   if (typeof value !== 'object' || value === null) return value;
 
   const normalized = Object.create(null) as Record<string, unknown>;
-  for (const [key, member] of Object.entries(value)) {
+  const entries = value instanceof Struct ? value.entries() : Object.entries(value);
+  for (const [key, member] of entries) {
     if (member !== undefined) normalized[key] = normalizeValue(member, encodeBigInt);
   }
   return normalized;

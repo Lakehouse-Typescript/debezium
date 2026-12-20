@@ -1,5 +1,6 @@
-import { PgoutputPlugin, type Pgoutput } from 'pg-logical-replication';
-import { types as pgTypes, type Client } from 'pg';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { PgoutputPlugin, Pgoutput } from 'pg-logical-replication';
+import type { Client } from 'pg';
 import { parse as parsePostgresArray } from 'postgres-array';
 import {
   DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER,
@@ -27,6 +28,9 @@ import {
   type PgVectorKind,
 } from './vector.js';
 import type { PreciseDecimal } from '../core/types.js';
+
+const optionalPgLogicalReplication = optionalDependency<typeof import('pg-logical-replication')>('pg-logical-replication');
+const optionalPg = optionalDependency<typeof import('pg')>('pg');
 
 const POSTGRES_EPOCH_UNIX_US = 946_684_800_000_000n;
 const POSTGRES_EPOCH_DAYS = 10_957;
@@ -190,103 +194,123 @@ export const EMPTY_POSTGRES_TYPE_MAPPINGS: PostgresTypeMappings = {
   enumTypeOids: new Set(),
 };
 
-export class DebeziumPgoutputPlugin extends PgoutputPlugin {
-  private readonly unavailableValuePlaceholder: string | Buffer;
-  private readonly onParseError: ((error: unknown) => void) | undefined;
-  private readonly hstoreHandlingMode: HstoreHandlingMode;
-  private readonly binaryHandlingMode: BinaryHandlingMode;
-  private readonly intervalHandlingMode: IntervalHandlingMode;
-  private readonly decimalHandlingMode: DecimalHandlingMode;
-  private readonly moneyFractionDigits: number;
-  private readonly pgoutputDataFormat: PgoutputDataFormat;
-  private readonly pgoutputOrigin: PgoutputOrigin;
-  private readonly includeMessagesOption: boolean;
-  private readonly slotStreamParams: string;
+export function createDebeziumPgoutputPlugin(
+  options: Pgoutput.Options,
+  unavailableValuePlaceholder?: string,
+  onParseError?: (error: unknown) => void,
+  hstoreHandlingMode?: HstoreHandlingMode,
+  binaryHandlingMode?: BinaryHandlingMode,
+  intervalHandlingMode?: IntervalHandlingMode,
+  decimalHandlingMode?: DecimalHandlingMode,
+  moneyFractionDigits?: number,
+  pgoutputDataFormat?: PgoutputDataFormat,
+  pgoutputOrigin?: PgoutputOrigin,
+  includeMessagesOption?: boolean,
+  slotStreamParams?: string,
+): PgoutputPlugin & { reparseBinaryValues(message: Pgoutput.Message, mappings: PostgresTypeMappings): void } {
+  class DebeziumPgoutputPlugin extends optionalPgLogicalReplication.PgoutputPlugin {
+    private readonly unavailableValuePlaceholder: string | Buffer;
+    private readonly onParseError: ((error: unknown) => void) | undefined;
+    private readonly hstoreHandlingMode: HstoreHandlingMode;
+    private readonly binaryHandlingMode: BinaryHandlingMode;
+    private readonly intervalHandlingMode: IntervalHandlingMode;
+    private readonly decimalHandlingMode: DecimalHandlingMode;
+    private readonly moneyFractionDigits: number;
+    private readonly pgoutputDataFormat: PgoutputDataFormat;
+    private readonly pgoutputOrigin: PgoutputOrigin;
+    private readonly includeMessagesOption: boolean;
+    private readonly slotStreamParams: string;
 
-  constructor(
-    options: Pgoutput.Options,
-    unavailableValuePlaceholder: string = DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER,
-    onParseError?: (error: unknown) => void,
-    hstoreHandlingMode: HstoreHandlingMode = 'json',
-    binaryHandlingMode: BinaryHandlingMode = 'bytes',
-    intervalHandlingMode: IntervalHandlingMode = 'numeric',
-    decimalHandlingMode: DecimalHandlingMode = 'precise',
-    moneyFractionDigits: number = 2,
-    pgoutputDataFormat: PgoutputDataFormat = 'text',
-    pgoutputOrigin: PgoutputOrigin = 'any',
-    includeMessagesOption: boolean = true,
-    slotStreamParams: string = '',
-  ) {
-    super({
-      ...options,
-      publicationNames: options.publicationNames.map(quoteIdentifier),
-    });
-    this.onParseError = onParseError;
-    this.hstoreHandlingMode = hstoreHandlingMode;
-    this.binaryHandlingMode = binaryHandlingMode;
-    this.intervalHandlingMode = intervalHandlingMode;
-    this.decimalHandlingMode = decimalHandlingMode;
-    this.moneyFractionDigits = moneyFractionDigits;
-    this.pgoutputDataFormat = pgoutputDataFormat;
-    this.pgoutputOrigin = pgoutputOrigin;
-    this.includeMessagesOption = includeMessagesOption;
-    this.slotStreamParams = slotStreamParams;
-    this.unavailableValuePlaceholder = unavailableValuePlaceholder.startsWith('hex:')
-      ? Buffer.from(unavailableValuePlaceholder.slice(4), 'hex')
-      : unavailableValuePlaceholder;
-  }
-
-  override async start(client: Client, slotName: string, lastLsn: string): Promise<any> {
-    await configurePgClientSession(client);
-    const options = [
-      `proto_version '${this.options.protoVersion}'`,
-      `publication_names ${quoteReplicationLiteral(this.options.publicationNames.join(','))}`,
-      ...(this.includeMessagesOption ? [`messages '${this.options.messages ?? false}'`] : []),
-      ...(this.pgoutputDataFormat === 'binary' ? ["binary 'true'"] : []),
-      ...(this.pgoutputOrigin === 'none' ? ["origin 'none'"] : []),
-      ...parsePostgresStreamParams(this.slotStreamParams).options.map(
-        ([name, value]) => `${quoteIdentifier(name)} ${quoteReplicationLiteral(value)}`,
-      ),
-    ];
-    const sql = `START_REPLICATION SLOT ${quoteIdentifier(slotName)} LOGICAL ${lastLsn} (${options.join(', ')})`;
-    return await client.query(sql);
-  }
-
-  override parse(buffer: Buffer): Pgoutput.Message {
-    try {
-      return this.parseMessage(buffer);
-    } catch (error) {
-      if (this.onParseError === undefined) throw error;
-      this.onParseError(error);
-      return { tag: 'type', typeOid: 0, typeSchema: '', typeName: '' };
+    constructor(
+      options: Pgoutput.Options,
+      unavailableValuePlaceholder: string = DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER,
+      onParseError?: (error: unknown) => void,
+      hstoreHandlingMode: HstoreHandlingMode = 'json',
+      binaryHandlingMode: BinaryHandlingMode = 'bytes',
+      intervalHandlingMode: IntervalHandlingMode = 'numeric',
+      decimalHandlingMode: DecimalHandlingMode = 'precise',
+      moneyFractionDigits: number = 2,
+      pgoutputDataFormat: PgoutputDataFormat = 'text',
+      pgoutputOrigin: PgoutputOrigin = 'any',
+      includeMessagesOption: boolean = true,
+      slotStreamParams: string = '',
+    ) {
+      super({
+        ...options,
+        publicationNames: options.publicationNames.map(quoteIdentifier),
+      });
+      this.onParseError = onParseError;
+      this.hstoreHandlingMode = hstoreHandlingMode;
+      this.binaryHandlingMode = binaryHandlingMode;
+      this.intervalHandlingMode = intervalHandlingMode;
+      this.decimalHandlingMode = decimalHandlingMode;
+      this.moneyFractionDigits = moneyFractionDigits;
+      this.pgoutputDataFormat = pgoutputDataFormat;
+      this.pgoutputOrigin = pgoutputOrigin;
+      this.includeMessagesOption = includeMessagesOption;
+      this.slotStreamParams = slotStreamParams;
+      this.unavailableValuePlaceholder = unavailableValuePlaceholder.startsWith('hex:')
+        ? Buffer.from(unavailableValuePlaceholder.slice(4), 'hex')
+        : unavailableValuePlaceholder;
     }
-  }
 
-  reparseBinaryValues(message: Pgoutput.Message, mappings: PostgresTypeMappings): void {
-    if (this.pgoutputDataFormat !== 'binary') return;
-    convertBinaryValues(
-      message,
-      mappings,
-      this.hstoreHandlingMode,
-      this.binaryHandlingMode,
-      this.intervalHandlingMode,
-      this.decimalHandlingMode,
-      this.moneyFractionDigits,
-    );
-  }
+    override async start(client: Client, slotName: string, lastLsn: string): Promise<any> {
+      await configurePgClientSession(client);
+      const options = [
+        `proto_version '${this.options.protoVersion}'`,
+        `publication_names ${quoteReplicationLiteral(this.options.publicationNames.join(','))}`,
+        ...(this.includeMessagesOption ? [`messages '${this.options.messages ?? false}'`] : []),
+        ...(this.pgoutputDataFormat === 'binary' ? ["binary 'true'"] : []),
+        ...(this.pgoutputOrigin === 'none' ? ["origin 'none'"] : []),
+        ...parsePostgresStreamParams(this.slotStreamParams).options.map(
+          ([name, value]) => `${quoteIdentifier(name)} ${quoteReplicationLiteral(value)}`,
+        ),
+      ];
+      const sql = `START_REPLICATION SLOT ${quoteIdentifier(slotName)} LOGICAL ${lastLsn} (${options.join(', ')})`;
+      return await client.query(sql);
+    }
 
-  private parseMessage(buffer: Buffer): Pgoutput.Message {
-    const message = super.parse(buffer);
-    if (message.tag === 'relation') {
-      for (const column of message.columns) column.parser = rawTextValue;
-    } else {
-      if (message.tag === 'begin') message.xid >>>= 0;
-      if (message.tag === 'update') {
-        fillUnavailableToastValues(message, this.unavailableValuePlaceholder);
+    override parse(buffer: Buffer): Pgoutput.Message {
+      try {
+        return this.parseMessage(buffer);
+      } catch (error) {
+        if (this.onParseError === undefined) throw error;
+        this.onParseError(error);
+        return { tag: 'type', typeOid: 0, typeSchema: '', typeName: '' };
       }
     }
-    return message;
+
+    reparseBinaryValues(message: Pgoutput.Message, mappings: PostgresTypeMappings): void {
+      if (this.pgoutputDataFormat !== 'binary') return;
+      convertBinaryValues(
+        message,
+        mappings,
+        this.hstoreHandlingMode,
+        this.binaryHandlingMode,
+        this.intervalHandlingMode,
+        this.decimalHandlingMode,
+        this.moneyFractionDigits,
+      );
+    }
+
+    private parseMessage(buffer: Buffer): Pgoutput.Message {
+      const message = super.parse(buffer);
+      if (message.tag === 'relation') {
+        for (const column of message.columns) column.parser = rawTextValue;
+      } else {
+        if (message.tag === 'begin') message.xid >>>= 0;
+        if (message.tag === 'update') {
+          fillUnavailableToastValues(message, this.unavailableValuePlaceholder);
+        }
+      }
+      return message;
+    }
   }
+  return new DebeziumPgoutputPlugin(
+    options, unavailableValuePlaceholder, onParseError, hstoreHandlingMode, binaryHandlingMode,
+    intervalHandlingMode, decimalHandlingMode, moneyFractionDigits, pgoutputDataFormat, pgoutputOrigin,
+    includeMessagesOption, slotStreamParams,
+  );
 }
 
 function fillUnavailableToastValues(
@@ -400,7 +424,7 @@ export function configureRelationTextParsers(
 ): void {
   const parsers = new Map<string, (value: string) => unknown>();
   for (const column of relation.columns) {
-    const fallback = pgTypes.getTypeParser(column.typeOid, 'text');
+    const fallback = optionalPg.types.getTypeParser(column.typeOid, 'text');
     parsers.set(column.name, textParser(
       column.typeOid,
       column.typeMod,
@@ -448,7 +472,7 @@ function parseTupleTextValues(
   for (const column of relation.columns) {
     const value = tuple[column.name];
     if (typeof value === 'string' && !unchangedColumns?.has(column.name)) {
-      const parser = parsers?.get(column.name) ?? pgTypes.getTypeParser(column.typeOid, 'text');
+      const parser = parsers?.get(column.name) ?? optionalPg.types.getTypeParser(column.typeOid, 'text');
       tuple[column.name] = parser(value);
     }
   }
@@ -471,7 +495,7 @@ function textParser(
     return textParser(
       domainBaseTypeOid,
       domainTypeMod !== undefined && domainTypeMod >= 0 ? domainTypeMod : typeMod,
-      pgTypes.getTypeParser(domainBaseTypeOid, 'text'),
+      optionalPg.types.getTypeParser(domainBaseTypeOid, 'text'),
       mappings,
       hstoreHandlingMode,
       binaryHandlingMode,
@@ -502,7 +526,7 @@ function textParser(
 
   const elementTypeOid = mappings.arrayElementTypeOids.get(typeOid) ?? ARRAY_ELEMENT_TYPE_OIDS.get(typeOid);
   if (elementTypeOid !== undefined) {
-    const elementFallback = pgTypes.getTypeParser(elementTypeOid, 'text');
+    const elementFallback = optionalPg.types.getTypeParser(elementTypeOid, 'text');
     const delimiter = mappings.typeDelimiters.get(elementTypeOid) ?? ',';
     return (value) => parsePostgresArrayValue(
       value,

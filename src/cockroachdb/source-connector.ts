@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { readFileSync } from 'node:fs';
-import { Client, Query, types as pgTypes, type ClientConfig } from 'pg';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { Client, ClientConfig } from 'pg';
 import { Kafka, type Consumer } from 'kafkajs';
 import { ConnectDataError } from '../connect/data.js';
 import type { ConnectorConfig, SourceConnector, SourceConnectorContext, SourceTask, SourceTaskContext } from '../connect/connector.js';
@@ -31,6 +32,8 @@ import {
   type CockroachTableDefinition,
   type CockroachTableSchemas,
 } from './records.js';
+
+const optionalPg = optionalDependency<typeof import('pg')>('pg');
 
 interface TableColumnRow {
   readonly table_schema: string;
@@ -188,10 +191,10 @@ class CockroachDbSourceTask implements SourceTask {
 
   private async openDatabase(): Promise<void> {
     const config = toClientConfig(this.options.connection, this.options.connectionTimeoutMs);
-    const client = new Client(config);
+    const client = new optionalPg.Client(config);
     this.client = client;
     await client.connect();
-    const metadataClient = new Client(config);
+    const metadataClient = new optionalPg.Client(config);
     this.metadataClient = metadataClient;
     await metadataClient.connect();
   }
@@ -397,7 +400,7 @@ class CockroachDbSourceTask implements SourceTask {
   }
 
   private consumeSinklessChangefeed(cursor: string | null, snapshotCompleted: boolean): Promise<void> {
-    const query = new Query(buildCockroachChangefeedQuery(
+    const query = new optionalPg.Query(buildCockroachChangefeedQuery(
       this.options,
       [...this.tables.values()].map(({ table }) => table),
       cursor,
@@ -752,7 +755,7 @@ function toClientConfig(connection: CockroachDbConnectionOptions, timeoutMs: num
     types: {
       getTypeParser: (oid, format) => oid === 114 || oid === 3802
         ? (value: string) => value
-        : pgTypes.getTypeParser(oid, format),
+        : optionalPg.types.getTypeParser(oid, format),
     },
   };
 }

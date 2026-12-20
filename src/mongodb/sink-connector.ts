@@ -1,5 +1,6 @@
 import { deserialize, serialize } from 'bson';
-import { Decimal128, Long, MongoClient, ObjectId, type AnyBulkWriteOperation, type Document } from 'mongodb';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { MongoClient, AnyBulkWriteOperation, Document } from 'mongodb';
 import { ConfigDefinition, ConfigValidators, ConfigValidationError, type ConfigFieldError } from '../config/configuration.js';
 import { ConnectDataError, RetriableConnectError, Schema, Struct } from '../connect/data.js';
 import type {
@@ -12,6 +13,8 @@ import type {
 } from '../connect/index.js';
 import type { SinkRecord } from '../connect/sink-record.js';
 import { ConfigurationError } from '../core/errors.js';
+
+const optionalMongodb = optionalDependency<typeof import('mongodb')>('mongodb');
 
 type MongoPrimaryKeyMode = 'none' | 'kafka' | 'record_key' | 'record_value' | 'record_header';
 
@@ -162,7 +165,7 @@ export class MongoDbSinkConnector implements SinkConnector {
 
   constructor(options: MongoDbSinkConnectorOptions = {}) {
     this.constructionOptions = options;
-    this.clientFactory = options.createClient ?? ((connectionString) => new MongoClient(connectionString));
+    this.clientFactory = options.createClient ?? ((connectionString) => new optionalMongodb.MongoClient(connectionString));
   }
 
   version(): string {
@@ -454,7 +457,7 @@ function idFromFields(
   resolveColumnName?: (fieldName: string) => string,
 ): unknown {
   const names = Object.keys(fields);
-  if (names.length === 0) return fallback ?? new ObjectId();
+  if (names.length === 0) return fallback ?? new optionalMongodb.ObjectId();
   if (names.length === 1 && names[0] === '_id') return fields['_id'];
   const id: Document = {};
   for (const name of names) id[resolveColumnName?.(name) ?? name] = fields[name];
@@ -503,7 +506,7 @@ function asDocument(value: unknown, schema?: Schema, allowedFields: readonly str
 
 function convertValue(value: unknown, schema?: Schema): unknown {
   if (value === null || value === undefined || schema === undefined) {
-    if (typeof value === 'bigint') return Long.fromBigInt(value);
+    if (typeof value === 'bigint') return optionalMongodb.Long.fromBigInt(value);
     if (value instanceof Struct) return asDocument(value);
     if (value instanceof Map) return asDocument(value);
     if (Array.isArray(value)) return value.map((member) => convertValue(member));
@@ -512,7 +515,7 @@ function convertValue(value: unknown, schema?: Schema): unknown {
   }
   if (schema.name === 'org.apache.kafka.connect.data.Decimal' && value instanceof Uint8Array) {
     const scale = Number(schema.parameters['scale'] ?? '0');
-    return Decimal128.fromString(decimalBytesToString(value, scale));
+    return optionalMongodb.Decimal128.fromString(decimalBytesToString(value, scale));
   }
   if (schema.name === 'org.apache.kafka.connect.data.Date' && typeof value === 'number') {
     return new Date(value * 86_400_000);
@@ -530,7 +533,7 @@ function convertValue(value: unknown, schema?: Schema): unknown {
       return value;
     }
   }
-  if (schema.type === 'int64' && typeof value === 'bigint') return Long.fromBigInt(value);
+  if (schema.type === 'int64' && typeof value === 'bigint') return optionalMongodb.Long.fromBigInt(value);
   if (value instanceof Struct) {
     const result: Document = {};
     for (const [name, member] of value.entries()) {
@@ -624,7 +627,7 @@ function normalizeMongoSinkOptions(
   if (connectionString === undefined || database === undefined) {
     throw new ConfigurationError('mongodb.connection.string and sink.database are required');
   }
-  new MongoClient(connectionString);
+  new optionalMongodb.MongoClient(connectionString);
   const collectionNamingStrategy = parsed.getString('collection.naming.strategy') ??
     'io.debezium.sink.naming.DefaultCollectionNamingStrategy';
   const columnNamingStrategy = parsed.getString('column.naming.strategy') ??

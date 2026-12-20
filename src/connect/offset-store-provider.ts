@@ -1,5 +1,5 @@
+import { optionalDependency } from '../core/optional-dependency.js';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import type { ConnectionOptions as TlsConnectionOptions } from 'node:tls';
 import type { KafkaConfig } from 'kafkajs';
 import type { ConnectorConfig } from './connector.js';
@@ -12,8 +12,7 @@ import {
   type SourceOffsetStore,
 } from './offset-store.js';
 
-const require = createRequire(import.meta.url);
-const javaKeyStore = require('jks-js') as typeof import('jks-js');
+const javaKeyStore = optionalDependency<typeof import('jks-js')>('jks-js');
 const DEFAULT_KAFKA_OFFSET_STORE = 'org.apache.kafka.connect.storage.KafkaOffsetBackingStore';
 const REDIS_OFFSET_STORES = new Set([
   'redis',

@@ -14,6 +14,8 @@ export interface OffsetReader {
 export interface SourceTaskContext {
   readonly config: ConnectorConfig;
   readonly offsets: OffsetReader;
+  /** Offset store used when a source must flush before releasing retained data. */
+  readonly sourceOffsets?: SourceOffsetStore;
   readonly signal: AbortSignal;
   /** Per-task signal reader populated by the worker's in-process signal channel. */
   readonly signalChannel?: InProcessSignalChannel;

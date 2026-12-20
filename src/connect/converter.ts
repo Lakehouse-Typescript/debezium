@@ -339,6 +339,9 @@ export class JsonConverter implements Converter, HeaderConverter {
     if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
     if (value instanceof Date) return value.toISOString();
     if (Array.isArray(value)) return value.map((member) => this.toJsonWithoutSchema(member));
+    if (value instanceof Struct) {
+      return Object.fromEntries(value.entries().map(([key, member]) => [key, this.toJsonWithoutSchema(member)]));
+    }
     if (value instanceof Map) {
       const entries = [...value.entries()];
       if (entries.every(([key]) => typeof key === 'string')) {
@@ -617,6 +620,9 @@ function normalizeJsonValue(value: unknown, encodeNumber: (number: string) => un
   if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
   if (value instanceof Date) return value.toISOString();
   if (Array.isArray(value)) return value.map((member) => normalizeJsonValue(member, encodeNumber));
+  if (value instanceof Struct) {
+    return Object.fromEntries(value.entries().map(([key, member]) => [key, normalizeJsonValue(member, encodeNumber)]));
+  }
   if (value instanceof Map) {
     return [...value.entries()].map(([key, member]) => [
       normalizeJsonValue(key, encodeNumber), normalizeJsonValue(member, encodeNumber),

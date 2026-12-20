@@ -1,10 +1,14 @@
-import { SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
-import { fromIni } from '@aws-sdk/credential-providers';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { SendMessageCommand } from '@aws-sdk/client-sqs';
+
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
 import { SourceRecord } from '../connect/record.js';
 import { EngineChangeEvent, engineFormatSelectionFromConfig, type EngineFormatSelection, type EngineSerializationFormat } from '../engine/record-format.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
+
+const optionalAwsSdkClientSqs = optionalDependency<typeof import('@aws-sdk/client-sqs')>('@aws-sdk/client-sqs');
+const optionalAwsSdkCredentialProviders = optionalDependency<typeof import('@aws-sdk/credential-providers')>('@aws-sdk/credential-providers');
 
 export type SqsServerRecord = SourceRecord | EngineChangeEvent;
 
@@ -66,10 +70,10 @@ export class SqsServerSink implements DebeziumServerSink<SqsServerRecord> {
     this.maxAttempts = positiveInteger(options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS, 'maxAttempts');
     this.retryIntervalMs = nonNegativeInteger(options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS, 'retryIntervalMs');
     this.format = options.format ?? 'json';
-    this.client = options.client ?? new SQSClient({
+    this.client = options.client ?? new optionalAwsSdkClientSqs.SQSClient({
       region: options.region,
       ...(options.endpoint === undefined ? {} : { endpoint: options.endpoint }),
-      ...(options.credentialsProfile === undefined ? {} : { credentials: fromIni({ profile: options.credentialsProfile }) }),
+      ...(options.credentialsProfile === undefined ? {} : { credentials: optionalAwsSdkCredentialProviders.fromIni({ profile: options.credentialsProfile }) }),
     });
   }
 
@@ -110,7 +114,7 @@ export class SqsServerSink implements DebeziumServerSink<SqsServerRecord> {
     let lastFailure: unknown;
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
       try {
-        await this.client.send(new SendMessageCommand({
+        await this.client.send(new optionalAwsSdkClientSqs.SendMessageCommand({
           QueueUrl: this.queueUrl,
           MessageBody: messageBody(record),
           ...(this.queueUrl.endsWith('.fifo') ? { MessageGroupId: this.fifoMessageGroupId } : {}),

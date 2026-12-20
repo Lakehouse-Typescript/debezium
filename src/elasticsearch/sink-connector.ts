@@ -1,4 +1,5 @@
-import { Client, type ClientOptions } from '@elastic/elasticsearch';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { ClientOptions } from '@elastic/elasticsearch';
 import { ConfigValidationError } from '../config/configuration.js';
 import { ConnectDataError } from '../connect/data.js';
 import type {
@@ -20,6 +21,8 @@ import {
   type ElasticsearchBulkClient,
   type ElasticsearchClientFactory,
 } from './client.js';
+
+const optionalElasticElasticsearch = optionalDependency<typeof import('@elastic/elasticsearch')>('@elastic/elasticsearch');
 
 export interface ElasticsearchSinkConnectorConstructionOptions {
   readonly createClient?: ElasticsearchClientFactory;
@@ -160,7 +163,7 @@ class ElasticsearchSinkTask implements SinkTask {
 }
 
 function createElasticsearchClientFromOptions(options: ClientOptions): ElasticsearchBulkClient {
-  return new Client(options) as unknown as ElasticsearchBulkClient;
+  return new optionalElasticElasticsearch.Client(options) as unknown as ElasticsearchBulkClient;
 }
 
 function asStringConfig(config: ConnectorConfig): Readonly<Record<string, string>> {

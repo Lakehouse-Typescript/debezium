@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import type { ConnectionOptions as TlsConnectionOptions } from 'node:tls';
-import { createClient, createCluster, type RedisClusterOptions, type RedisClientOptions } from 'redis';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { RedisClusterOptions, RedisClientOptions } from 'redis';
 import type { JksResult } from 'jks-js';
 import type { ConnectorConfig, SourcePartition } from './connector.js';
 import { ConnectDataError } from './data.js';
@@ -12,8 +12,9 @@ import {
 } from './offset-store.js';
 import { JsonConverter } from './converter.js';
 
-const require = createRequire(import.meta.url);
-const javaKeyStore = require('jks-js') as typeof import('jks-js');
+const optionalRedis = optionalDependency<typeof import('redis')>('redis');
+
+const javaKeyStore = optionalDependency<typeof import('jks-js')>('jks-js');
 const DEFAULT_KEY = 'metadata:debezium:offsets';
 const DEFAULT_RETRY_INITIAL_DELAY_MS = 300;
 const DEFAULT_RETRY_MAX_DELAY_MS = 10_000;
@@ -280,7 +281,7 @@ export function createRedisOffsetStoreClient(options: RedisSourceOffsetStoreOpti
         ...(options.sslEnabled ? { tls: true as const, ...tlsOptions } : {}),
       },
     } satisfies NonNullable<RedisClusterOptions['defaults']>;
-    const client = createCluster({
+    const client = optionalRedis.createCluster({
       rootNodes: addresses.map(({ host, port }) => ({
         url: (options.sslEnabled ? 'rediss://' : 'redis://') + formatHost(host) + ':' + port,
       })),
@@ -308,7 +309,7 @@ export function createRedisOffsetStoreClient(options: RedisSourceOffsetStoreOpti
     reconnectStrategy,
     ...(options.sslEnabled ? { tls: true as const, ...tlsOptions } : {}),
   } satisfies NonNullable<RedisClientOptions['socket']>;
-  const client = createClient({
+  const client = optionalRedis.createClient({
     name: options.clientName ?? 'debezium:offsets',
     ...(options.username === undefined ? {} : { username: options.username }),
     ...(options.password === undefined ? {} : { password: options.password }),

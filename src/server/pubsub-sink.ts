@@ -1,4 +1,5 @@
-import { PubSub, type PublishOptions } from '@google-cloud/pubsub';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { PublishOptions } from '@google-cloud/pubsub';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
 import { SourceRecord } from '../connect/record.js';
@@ -9,6 +10,8 @@ import {
   type EngineSerializationFormat,
 } from '../engine/record-format.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
+
+const optionalGoogleCloudPubsub = optionalDependency<typeof import('@google-cloud/pubsub')>('@google-cloud/pubsub');
 
 export type PubSubServerRecord = SourceRecord | EngineChangeEvent;
 
@@ -258,7 +261,7 @@ export class PubSubServerSink implements DebeziumServerSink<PubSubServerRecord> 
 
 function createPubSubClient(options: PubSubServerSinkOptions): PubSubServerClient {
   const endpoint = options.address ?? (options.region === undefined ? undefined : `${options.region}-pubsub.googleapis.com`);
-  return new PubSub({
+  return new optionalGoogleCloudPubsub.PubSub({
     ...(options.projectId === undefined ? {} : { projectId: options.projectId }),
     ...(endpoint === undefined ? {} : { apiEndpoint: endpoint }),
     ...(options.address === undefined ? {} : { emulatorMode: true }),

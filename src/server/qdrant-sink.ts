@@ -1,24 +1,14 @@
 import { create } from '@bufbuild/protobuf';
-import {
-  QdrantClient,
-  DeletePointsSchema,
-  DenseVectorSchema,
-  NullValue,
-  PointIdSchema,
-  PointsIdsListSchema,
-  PointsSelectorSchema,
-  PointStructSchema,
-  UpsertPointsSchema,
-  ValueSchema,
-  VectorSchema,
-  VectorsSchema,
-} from '@qdrant/js-client-grpc';
+import { optionalDependency } from '../core/optional-dependency.js';
+
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError, type Schema, type SchemaField, Struct } from '../connect/data.js';
 import { Envelope, Operation } from '../connect/envelope.js';
 import { SourceRecord } from '../connect/record.js';
 import { EngineChangeEvent, type EngineFormatSelection } from '../engine/record-format.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
+
+const optionalQdrantJsClientGrpc = optionalDependency<typeof import('@qdrant/js-client-grpc')>('@qdrant/js-client-grpc');
 
 export type QdrantServerRecord = SourceRecord | EngineChangeEvent;
 
@@ -286,7 +276,7 @@ function createQdrantClient(options: {
   readonly https?: boolean;
   readonly timeoutMs: number;
 }): QdrantServerClient {
-  const grpcClient = new QdrantClient({
+  const grpcClient = new optionalQdrantJsClientGrpc.QdrantClient({
     host: options.host,
     port: options.port,
     timeout: options.timeoutMs,
@@ -297,20 +287,20 @@ function createQdrantClient(options: {
   const pointsApi = grpcClient.api('points');
   return {
     async upsert(collection, point) {
-      await pointsApi.upsert(create(UpsertPointsSchema, {
+      await pointsApi.upsert(create(optionalQdrantJsClientGrpc.UpsertPointsSchema, {
         collectionName: collection,
         wait: true,
         points: [toProtoPoint(point)],
       }));
     },
     async delete(collection, pointId) {
-      await pointsApi.delete(create(DeletePointsSchema, {
+      await pointsApi.delete(create(optionalQdrantJsClientGrpc.DeletePointsSchema, {
         collectionName: collection,
         wait: true,
-        points: create(PointsSelectorSchema, {
+        points: create(optionalQdrantJsClientGrpc.PointsSelectorSchema, {
           pointsSelectorOneOf: {
             case: 'points',
-            value: create(PointsIdsListSchema, { ids: [toProtoPointId(pointId)] }),
+            value: create(optionalQdrantJsClientGrpc.PointsIdsListSchema, { ids: [toProtoPointId(pointId)] }),
           },
         }),
       }));
@@ -320,16 +310,16 @@ function createQdrantClient(options: {
 
 function toProtoPoint(point: QdrantServerPoint) {
   const vector = [...point.vector];
-  return create(PointStructSchema, {
+  return create(optionalQdrantJsClientGrpc.PointStructSchema, {
     id: toProtoPointId(point.id),
     payload: Object.fromEntries(Object.entries(point.payload).map(([name, value]) => [name, toProtoValue(value)])),
-    vectors: create(VectorsSchema, {
+    vectors: create(optionalQdrantJsClientGrpc.VectorsSchema, {
       vectorsOptions: {
         case: 'vector',
-        value: create(VectorSchema, {
+        value: create(optionalQdrantJsClientGrpc.VectorSchema, {
           vector: {
             case: 'dense',
-            value: create(DenseVectorSchema, { data: vector }),
+            value: create(optionalQdrantJsClientGrpc.DenseVectorSchema, { data: vector }),
           },
         }),
       },
@@ -338,7 +328,7 @@ function toProtoPoint(point: QdrantServerPoint) {
 }
 
 function toProtoPointId(pointId: QdrantServerPointId) {
-  return create(PointIdSchema, {
+  return create(optionalQdrantJsClientGrpc.PointIdSchema, {
     pointIdOptions: pointId.kind === 'int64'
       ? { case: 'num', value: pointId.value }
       : { case: 'uuid', value: pointId.value },
@@ -346,11 +336,11 @@ function toProtoPointId(pointId: QdrantServerPointId) {
 }
 
 function toProtoValue(value: QdrantServerPayloadValue) {
-  if (value === null) return create(ValueSchema, { kind: { case: 'nullValue', value: NullValue.NULL_VALUE } });
-  if (typeof value === 'string') return create(ValueSchema, { kind: { case: 'stringValue', value } });
-  if (typeof value === 'boolean') return create(ValueSchema, { kind: { case: 'boolValue', value } });
-  if (typeof value === 'bigint') return create(ValueSchema, { kind: { case: 'integerValue', value } });
-  return create(ValueSchema, { kind: { case: 'doubleValue', value } });
+  if (value === null) return create(optionalQdrantJsClientGrpc.ValueSchema, { kind: { case: 'nullValue', value: optionalQdrantJsClientGrpc.NullValue.NULL_VALUE } });
+  if (typeof value === 'string') return create(optionalQdrantJsClientGrpc.ValueSchema, { kind: { case: 'stringValue', value } });
+  if (typeof value === 'boolean') return create(optionalQdrantJsClientGrpc.ValueSchema, { kind: { case: 'boolValue', value } });
+  if (typeof value === 'bigint') return create(optionalQdrantJsClientGrpc.ValueSchema, { kind: { case: 'integerValue', value } });
+  return create(optionalQdrantJsClientGrpc.ValueSchema, { kind: { case: 'doubleValue', value } });
 }
 
 function pointId(collection: string, field: SchemaField, value: unknown): QdrantServerPointId {

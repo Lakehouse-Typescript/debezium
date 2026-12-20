@@ -1,10 +1,14 @@
-import { PublishBatchCommand, SNSClient, type PublishBatchCommandOutput, type PublishBatchRequestEntry } from '@aws-sdk/client-sns';
-import { fromIni } from '@aws-sdk/credential-providers';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { PublishBatchCommand, PublishBatchCommandOutput, PublishBatchRequestEntry } from '@aws-sdk/client-sns';
+
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
 import { SourceRecord } from '../connect/record.js';
 import { EngineChangeEvent, engineFormatSelectionFromConfig, type EngineFormatSelection, type EngineSerializationFormat } from '../engine/record-format.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
+
+const optionalAwsSdkClientSns = optionalDependency<typeof import('@aws-sdk/client-sns')>('@aws-sdk/client-sns');
+const optionalAwsSdkCredentialProviders = optionalDependency<typeof import('@aws-sdk/credential-providers')>('@aws-sdk/credential-providers');
 
 export type SnsServerRecord = SourceRecord | EngineChangeEvent;
 
@@ -101,10 +105,10 @@ export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
     this.messageGroupIdEnabled = options.messageGroupIdEnabled ?? false;
     this.format = options.format ?? 'json';
     this.topicNameMapper = options.topicNameMapper ?? ((destination) => destination);
-    this.client = options.client ?? new SNSClient({
+    this.client = options.client ?? new optionalAwsSdkClientSns.SNSClient({
       region: options.region,
       ...(options.endpoint === undefined ? {} : { endpoint: options.endpoint }),
-      ...(options.credentialsProfile === undefined ? {} : { credentials: fromIni({ profile: options.credentialsProfile }) }),
+      ...(options.credentialsProfile === undefined ? {} : { credentials: optionalAwsSdkCredentialProviders.fromIni({ profile: options.credentialsProfile }) }),
     });
   }
 
@@ -206,7 +210,7 @@ export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
         throw new ConnectDataError(`Exceeded maximum of ${this.maxRetries} attempts to publish SNS batch to ${topicArn}`);
       }
       try {
-        const response = await this.client.send(new PublishBatchCommand({
+        const response = await this.client.send(new optionalAwsSdkClientSns.PublishBatchCommand({
           TopicArn: topicArn,
           PublishBatchRequestEntries: pending.map(({ entry }) => entry),
         }));

@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { ConnectDataError } from '../connect/data.js';
+import { acquireFileLock, releaseFileLock, type FileLockHandle } from '../core/file-lock.js';
+import { canonicalizeStoragePath } from '../core/file-system.js';
 import type {
   ConnectorConfig,
   SourceConnector,
@@ -12,6 +14,7 @@ import type {
   SourceTask,
   SourceTaskContext,
 } from '../connect/connector.js';
+import type { SourceOffsetStore } from '../connect/offset-store.js';
 import { SourceRecord } from '../connect/record.js';
 import type { SqliteColumn, SqliteTable } from './records.js';
 import { SqliteRecordBuilder, sqliteQuoteIdentifier } from './records.js';
@@ -20,6 +23,7 @@ import { normalizeSqliteOptions, type NormalizedSqliteConnectorOptions, type Sql
 export type SqliteConnectorLogger = (entry: { readonly level: 'warn' | 'info'; readonly message: string }) => void;
 
 const INTERNAL_LOG_TABLE = '_debezium_cdc_log';
+const CAPTURE_STATE_TABLE = '_debezium_cdc_capture_state';
 const TRIGGER_PREFIX = '__debezium_cdc_';
 
 export class SqliteSourceConnector implements SourceConnector {
@@ -102,6 +106,10 @@ class SqliteSourceTask implements SourceTask {
   private readonly queue = new SqliteRecordQueue();
   private readonly shutdown = new AbortController();
   private readonly recordBuilder: SqliteRecordBuilder;
+  private readonly captureKey: string;
+  private readonly captureSuffix: string;
+  private logTable: string;
+  private captureLock: { path: string; handle: FileLockHandle } | undefined;
   private database: DatabaseSync | null = null;
   private signal: AbortSignal | null = null;
   private runOperation: Promise<void> | null = null;
@@ -111,6 +119,7 @@ class SqliteSourceTask implements SourceTask {
   private schemaVersion = -1;
   private lastEmittedChangeId = 0n;
   private lastCommittedChangeId: bigint | null = null;
+  private sourceOffsets: SourceOffsetStore | undefined;
   private started = false;
   private finished = false;
 
@@ -118,13 +127,20 @@ class SqliteSourceTask implements SourceTask {
     private readonly options: NormalizedSqliteConnectorOptions,
     private readonly logger?: SqliteConnectorLogger,
   ) {
-    this.partition = Object.freeze({ server: options.topicPrefix });
+    this.partition = Object.freeze({
+      server: options.topicPrefix,
+      ...(options.captureId === null ? {} : { capture: options.captureId }),
+    });
+    this.captureKey = createHash('sha256').update(JSON.stringify(this.partition)).digest('hex');
+    this.captureSuffix = this.captureKey.slice(0, 24);
+    this.logTable = INTERNAL_LOG_TABLE + '_' + this.captureSuffix;
     this.recordBuilder = new SqliteRecordBuilder(options, this.partition);
   }
 
   async start(_config: ConnectorConfig, context: SourceTaskContext): Promise<void> {
     if (this.started) throw new ConnectDataError('SQLite source task can only start once');
     this.started = true;
+    this.sourceOffsets = context.sourceOffsets;
     this.signal = AbortSignal.any([context.signal, this.shutdown.signal]);
     if (this.signal.aborted) {
       this.finish();
@@ -132,16 +148,19 @@ class SqliteSourceTask implements SourceTask {
     }
 
     try {
-      this.database = new DatabaseSync(this.options.databaseFilePath);
+      const databasePath = await canonicalizeStoragePath(this.options.databaseFilePath);
+      const lockPath = databasePath + '.debezium-' + this.captureSuffix + '.lock';
+      this.captureLock = { path: lockPath, handle: await acquireFileLock(lockPath) };
+      this.database = new DatabaseSync(databasePath);
       this.database.exec('PRAGMA busy_timeout = 5000');
       this.database.exec('PRAGMA journal_mode = WAL');
-      this.createLogTable();
       const previousOffset = await context.offsets.getOffset(this.partition);
       const offsetExists = hasOffset(previousOffset);
       this.lastCommittedChangeId = offsetExists ? offsetChangeId(previousOffset) : null;
       if (offsetExists && this.lastCommittedChangeId === null) {
         throw new ConnectDataError('The saved SQLite offset does not contain a valid change_id');
       }
+      this.initializeCaptureLog(offsetExists && this.options.snapshotMode !== 'always');
       this.lastEmittedChangeId = this.lastCommittedChangeId ?? 0n;
       this.runOperation = this.run(previousOffset, this.signal).then(
         () => this.finish(),
@@ -159,6 +178,7 @@ class SqliteSourceTask implements SourceTask {
     } catch (error) {
       this.database?.close();
       this.database = null;
+      await this.releaseCaptureLock();
       throw error;
     }
   }
@@ -181,7 +201,7 @@ class SqliteSourceTask implements SourceTask {
     const committed = this.queue.commitActiveBatch();
     if (committed !== null) {
       this.lastCommittedChangeId = committed;
-      this.compactCommittedLog();
+      await this.compactCommittedLog();
     }
   }
 
@@ -190,12 +210,15 @@ class SqliteSourceTask implements SourceTask {
     this.queue.abort(this.signal?.reason ?? new Error('SQLite source task stopped'));
     await this.runOperation?.catch(() => undefined);
     this.closeDatabase();
+    await this.releaseCaptureLock();
     this.finished = true;
   }
 
   private async run(previousOffset: SourceOffset | null, signal: AbortSignal): Promise<void> {
     const offsetExists = hasOffset(previousOffset);
-    const { tables: initialTables } = this.reconcileCaptureTriggers();
+    const { tables: initialTables } = this.reconcileCaptureTriggers(
+      offsetExists && this.options.snapshotMode !== 'always',
+    );
     this.replaceTables(initialTables);
     this.replaceKnownTables(initialTables);
     this.schemaVersion = this.readSchemaVersion();
@@ -316,7 +339,7 @@ class SqliteSourceTask implements SourceTask {
       await this.refreshSchema(signal);
       const rows = database.prepare(
         'SELECT change_id, table_name, operation, old_row_data, new_row_data, committed_at ' +
-        'FROM ' + sqliteQuoteIdentifier(INTERNAL_LOG_TABLE) +
+        'FROM ' + sqliteQuoteIdentifier(this.logTable) +
         ' WHERE change_id > ? ORDER BY change_id LIMIT ?',
       );
       rows.setReadBigInts(true);
@@ -363,7 +386,7 @@ class SqliteSourceTask implements SourceTask {
     const observedVersion = this.readSchemaVersion();
     if (observedVersion === this.schemaVersion) return;
     const previous = new Map(this.knownTables);
-    const { tables: current, boundary } = this.reconcileCaptureTriggers();
+    const { tables: current, boundary } = this.reconcileCaptureTriggers(false, true);
     const currentByName = new Map(current.map((table) => [table.name, table]));
     const changes: { readonly type: 'CREATE' | 'ALTER' | 'DROP'; readonly table: SqliteTable | null; readonly name: string }[] = [];
     for (const [name, oldTable] of previous) {
@@ -467,9 +490,55 @@ class SqliteSourceTask implements SourceTask {
     return Object.freeze(tables);
   }
 
+  private initializeCaptureLog(resuming: boolean): void {
+    const database = this.requireDatabase();
+    database.exec('BEGIN IMMEDIATE');
+    try {
+      database.exec(
+        'CREATE TABLE IF NOT EXISTS ' + sqliteQuoteIdentifier(CAPTURE_STATE_TABLE) +
+        ' (capture_key TEXT PRIMARY KEY, log_table TEXT NOT NULL UNIQUE, schema_signature TEXT)',
+      );
+      const state = database.prepare(
+        'SELECT log_table FROM ' + sqliteQuoteIdentifier(CAPTURE_STATE_TABLE) + ' WHERE capture_key = ?',
+      ).get(this.captureKey);
+      const tableExists = (name: string) => database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+      ).get(name) !== undefined;
+      if (state !== undefined) {
+        if (state.log_table !== this.logTable && state.log_table !== INTERNAL_LOG_TABLE) {
+          throw new ConnectDataError('SQLite capture state contains an unexpected log table');
+        }
+        this.logTable = state.log_table as string;
+        if (!tableExists(this.logTable)) throw new ConnectDataError('SQLite capture log is missing');
+      } else {
+        if (resuming) {
+          if (!this.options.adoptLegacyLog || !tableExists(INTERNAL_LOG_TABLE)) {
+            throw new ConnectDataError(
+              'SQLite capture state is missing. Use snapshotMode=always for a fresh snapshot, ' +
+              'or enable adoptLegacyLog to resume the old shared log',
+            );
+          }
+          const owner = database.prepare(
+            'SELECT capture_key FROM ' + sqliteQuoteIdentifier(CAPTURE_STATE_TABLE) + ' WHERE log_table = ?',
+          ).get(INTERNAL_LOG_TABLE);
+          if (owner !== undefined) throw new ConnectDataError('The legacy SQLite log already belongs to another capture');
+          this.logTable = INTERNAL_LOG_TABLE;
+        }
+        database.prepare(
+          'INSERT INTO ' + sqliteQuoteIdentifier(CAPTURE_STATE_TABLE) + ' (capture_key, log_table) VALUES (?, ?)',
+        ).run(this.captureKey, this.logTable);
+        this.createLogTable();
+      }
+      database.exec('COMMIT');
+    } catch (error) {
+      database.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   private createLogTable(): void {
     this.requireDatabase().exec(
-      'CREATE TABLE IF NOT EXISTS ' + sqliteQuoteIdentifier(INTERNAL_LOG_TABLE) + ' (' +
+      'CREATE TABLE IF NOT EXISTS ' + sqliteQuoteIdentifier(this.logTable) + ' (' +
       'change_id INTEGER PRIMARY KEY AUTOINCREMENT, ' +
       'table_name TEXT NOT NULL, ' +
       'operation TEXT NOT NULL, ' +
@@ -480,19 +549,54 @@ class SqliteSourceTask implements SourceTask {
     this.requireDatabase().prepare('SELECT json_object(?, ?) AS json').get('ok', 1);
   }
 
-  private reconcileCaptureTriggers(): { readonly tables: readonly SqliteTable[]; readonly boundary: bigint } {
+  private reconcileCaptureTriggers(
+    resuming = false,
+    live = false,
+  ): { readonly tables: readonly SqliteTable[]; readonly boundary: bigint } {
     const database = this.requireDatabase();
     database.exec('BEGIN IMMEDIATE');
     let transactionOpen = true;
     try {
       const boundary = this.latestChangeId();
       const tables = this.readCapturedTables();
+      const signature = JSON.stringify({
+        tables: tables.map(({ name, signature }) => [name, signature]),
+        includedColumns: this.options.columnInclude?.map(String) ?? null,
+        excludedColumns: this.options.columnExclude?.map(String) ?? null,
+      });
+      const state = database.prepare(
+        'SELECT schema_signature FROM ' + sqliteQuoteIdentifier(CAPTURE_STATE_TABLE) + ' WHERE capture_key = ?',
+      ).get(this.captureKey);
+      if (resuming && state?.schema_signature !== signature &&
+        !(state?.schema_signature === null && this.logTable === INTERNAL_LOG_TABLE && this.options.adoptLegacyLog)) {
+        throw new ConnectDataError(
+          'SQLite capture schema changed while stopped. Use snapshotMode=always to establish a new snapshot',
+        );
+      }
+      if (live) {
+        const changed = tables.some(table => this.knownTables.get(table.name)?.signature !== table.signature) ||
+          [...this.knownTables.keys()].some(name => !tables.some(table => table.name === name));
+        const newTable = tables.some(table => !this.knownTables.has(table.name));
+        if (newTable || (changed && boundary > this.lastEmittedChangeId)) {
+          throw new ConnectDataError(
+            'SQLite capture schema changed before its changes could be captured. ' +
+            'Restart with snapshotMode=always to establish a new snapshot',
+          );
+        }
+      }
+      database.prepare(
+        'UPDATE ' + sqliteQuoteIdentifier(CAPTURE_STATE_TABLE) + ' SET schema_signature = ? WHERE capture_key = ?',
+      ).run(signature, this.captureKey);
       const existing = new Map<string, string>();
       for (const trigger of database.prepare(
         "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
       ).all()) {
-        if (typeof trigger.name === 'string' && trigger.name.startsWith(TRIGGER_PREFIX) && typeof trigger.sql === 'string') {
-          existing.set(trigger.name, trigger.sql);
+        if (typeof trigger.name === 'string' && typeof trigger.sql === 'string') {
+          if (trigger.name.startsWith(TRIGGER_PREFIX + this.captureSuffix + '_')) {
+            existing.set(trigger.name, trigger.sql);
+          } else if (this.logTable === INTERNAL_LOG_TABLE && /^__debezium_cdc_[0-9a-f]{24}_(ai|au|ad)$/.test(trigger.name)) {
+            database.exec('DROP TRIGGER ' + sqliteQuoteIdentifier(trigger.name));
+          }
         }
       }
 
@@ -521,7 +625,7 @@ class SqliteSourceTask implements SourceTask {
 
   private tableTriggers(table: SqliteTable): readonly { readonly name: string; readonly sql: string }[] {
     const tableId = sqliteQuoteIdentifier(table.name);
-    const triggerBase = TRIGGER_PREFIX + createHash('sha256').update(table.name).digest('hex').slice(0, 24);
+    const triggerBase = TRIGGER_PREFIX + this.captureSuffix + '_' + createHash('sha256').update(table.name).digest('hex').slice(0, 24);
     const committedAt = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
     const fields = table.columns.map((column) => column.name);
     const oldRow = jsonObjectExpression('OLD', fields);
@@ -532,7 +636,7 @@ class SqliteSourceTask implements SourceTask {
     const insertId = sqliteQuoteIdentifier(insertName);
     const updateId = sqliteQuoteIdentifier(updateName);
     const deleteId = sqliteQuoteIdentifier(deleteName);
-    const logTable = sqliteQuoteIdentifier(INTERNAL_LOG_TABLE);
+    const logTable = sqliteQuoteIdentifier(this.logTable);
     return Object.freeze([
       Object.freeze({ name: insertName, sql: 'CREATE TRIGGER ' + insertId + ' AFTER INSERT ON ' + tableId + ' BEGIN ' +
         'INSERT INTO ' + logTable + ' (table_name, operation, old_row_data, new_row_data, committed_at) VALUES (' +
@@ -593,7 +697,7 @@ class SqliteSourceTask implements SourceTask {
 
   private latestChangeId(): bigint {
     const statement = this.requireDatabase().prepare(
-      'SELECT COALESCE(MAX(change_id), 0) AS change_id FROM ' + sqliteQuoteIdentifier(INTERNAL_LOG_TABLE),
+      'SELECT COALESCE(MAX(change_id), 0) AS change_id FROM ' + sqliteQuoteIdentifier(this.logTable),
     );
     statement.setReadBigInts(true);
     return requiredBigInt(statement.get()?.change_id, 'change_id');
@@ -607,17 +711,20 @@ class SqliteSourceTask implements SourceTask {
     return requiredBigInt(statement.get()?.row_count, 'row_count');
   }
 
-  private compactCommittedLog(): void {
+  private async compactCommittedLog(): Promise<void> {
     const committed = this.lastCommittedChangeId;
     if (committed === null) return;
     const count = this.requireDatabase().prepare(
-      'SELECT COUNT(*) AS row_count FROM ' + sqliteQuoteIdentifier(INTERNAL_LOG_TABLE) + ' WHERE change_id <= ?',
+      'SELECT COUNT(*) AS row_count FROM ' + sqliteQuoteIdentifier(this.logTable) + ' WHERE change_id <= ?',
     );
     count.setReadBigInts(true);
     const depth = requiredBigInt(count.get(committed)?.row_count, 'row_count');
-    if (depth < BigInt(this.options.logCompactionThreshold)) return;
+    if (depth < BigInt(this.options.logCompactionThreshold) || this.sourceOffsets === undefined) return;
+    // A periodic Engine may still have the acknowledged offset in memory.
+    // Keep the log until its checkpoint has reached the backing store.
+    await this.sourceOffsets.flush?.();
     this.requireDatabase().prepare(
-      'DELETE FROM ' + sqliteQuoteIdentifier(INTERNAL_LOG_TABLE) + ' WHERE change_id <= ?',
+      'DELETE FROM ' + sqliteQuoteIdentifier(this.logTable) + ' WHERE change_id <= ?',
     ).run(committed);
   }
 
@@ -647,6 +754,13 @@ class SqliteSourceTask implements SourceTask {
     if (this.database === null) return;
     this.database.close();
     this.database = null;
+  }
+
+  private async releaseCaptureLock(): Promise<void> {
+    if (this.captureLock === undefined) return;
+    const { path, handle } = this.captureLock;
+    this.captureLock = undefined;
+    await releaseFileLock(path, handle);
   }
 
   private log(level: 'warn' | 'info', message: string): void {

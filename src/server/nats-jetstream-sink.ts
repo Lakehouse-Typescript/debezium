@@ -1,12 +1,17 @@
 import { readFileSync } from 'node:fs';
-import { jwtAuthenticator, headers, type NatsConnection, type TlsOptions } from '@nats-io/nats-core';
-import { JetStreamApiError, StorageType, jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from '@nats-io/jetstream';
-import { connect, type NodeConnectionOptions } from '@nats-io/transport-node';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { NatsConnection, TlsOptions } from '@nats-io/nats-core';
+import type { JetStreamClient, JetStreamManager } from '@nats-io/jetstream';
+import type { NodeConnectionOptions } from '@nats-io/transport-node';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
 import { EngineChangeEvent, engineFormatSelectionFromConfig, type EngineFormatSelection, type EngineSerializationFormat } from '../engine/record-format.js';
 import { SourceRecord, type RecordHeader } from '../connect/record.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
+
+const optionalNatsIoNatsCore = optionalDependency<typeof import('@nats-io/nats-core')>('@nats-io/nats-core');
+const optionalNatsIoJetstream = optionalDependency<typeof import('@nats-io/jetstream')>('@nats-io/jetstream');
+const optionalNatsIoTransportNode = optionalDependency<typeof import('@nats-io/transport-node')>('@nats-io/transport-node');
 
 export type NatsJetStreamServerRecord = SourceRecord | EngineChangeEvent;
 
@@ -270,13 +275,13 @@ function createNatsJetStreamClient(options: NatsJetStreamSinkOptions): NatsJetSt
       const connectionOptions: NodeConnectionOptions = {
         servers: options.url!.split(',').map((server) => server.trim()).filter((server) => server.length > 0),
         reconnect: false,
-        ...(hasJwtAuth ? { authenticator: jwtAuthenticator(jwt, Buffer.from(seed!)) } : {}),
+        ...(hasJwtAuth ? { authenticator: optionalNatsIoNatsCore.jwtAuthenticator(jwt, Buffer.from(seed!)) } : {}),
         ...(!hasJwtAuth && hasUserAuth ? { user: options.user!, pass: options.password! } : {}),
         ...(tls === undefined ? {} : { tls }),
       };
-      connection = await connect(connectionOptions);
-      jetStream = jetstream(connection);
-      if (options.createStream) manager = await jetstreamManager(connection);
+      connection = await optionalNatsIoTransportNode.connect(connectionOptions);
+      jetStream = optionalNatsIoJetstream.jetstream(connection);
+      if (options.createStream) manager = await optionalNatsIoJetstream.jetstreamManager(connection);
     },
     async createStream(configuration) {
       if (manager === undefined) throw new ConnectDataError('NATS JetStream stream manager is not available');
@@ -284,12 +289,12 @@ function createNatsJetStreamClient(options: NatsJetStreamSinkOptions): NatsJetSt
         name: configuration.name,
         subjects: [...configuration.subjects],
         description: configuration.description,
-        storage: configuration.storage === 'file' ? StorageType.File : StorageType.Memory,
+        storage: configuration.storage === 'file' ? optionalNatsIoJetstream.StorageType.File : optionalNatsIoJetstream.StorageType.Memory,
       });
     },
     async publish(subject, data, messageHeaders, timeoutMs) {
       if (jetStream === undefined) throw new ConnectDataError('NATS JetStream client is not connected');
-      const headersValue = headers();
+      const headersValue = optionalNatsIoNatsCore.headers();
       for (const [key, value] of Object.entries(messageHeaders)) headersValue.append(key, value);
       await jetStream.publish(subject, data, {
         timeout: timeoutMs,
@@ -351,7 +356,7 @@ function serializedHeaders(record: NatsJetStreamServerRecord): Readonly<Record<s
 }
 
 function isRetryableNatsError(error: unknown): boolean {
-  if (error instanceof JetStreamApiError) {
+  if (error instanceof optionalNatsIoJetstream.JetStreamApiError) {
     const apiError = error.apiError();
     if (NON_RETRYABLE_API_CODES.has(apiError.err_code)) return false;
     if (RETRYABLE_API_CODES.has(apiError.err_code)) return true;

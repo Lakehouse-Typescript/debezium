@@ -1,11 +1,6 @@
 import { EJSON, deserialize, serialize } from 'bson';
-import {
-  MongoClient,
-  Timestamp,
-  type ChangeStream,
-  type Document,
-  type MongoClientOptions,
-} from 'mongodb';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { MongoClient, Timestamp, ChangeStream, Document, MongoClientOptions } from 'mongodb';
 import type {
   ConnectorConfig,
   ConnectorContext,
@@ -23,6 +18,8 @@ import { transactionBlockSchema } from '../connect/transaction.js';
 import { MongoFieldSelector } from './field-selector.js';
 import { createSnapshotterForMode, type Snapshotter, type SnapshotterProperties } from '../connect/snapshotter.js';
 import { augmentSourceRecordKey, DefaultTopicNamingStrategy, mongoDataCollectionId, type TopicNamingStrategy } from '../relational/topic-naming-strategy.js';
+
+const optionalMongodb = optionalDependency<typeof import('mongodb')>('mongodb');
 
 type MongoSnapshotMode = 'initial' | 'never' | 'no_data' | 'always' | 'initial_only' | 'when_needed' | 'configuration_based' | 'custom';
 export type MongoJsonMode = 'legacy' | 'strict' | 'extended' | 'canonical' | 'relaxed';
@@ -241,7 +238,7 @@ class MongoSourceTask implements SourceTask {
     this.signal = AbortSignal.any([context.signal, this.shutdown.signal]);
     if (this.signal.aborted) return this.finish();
 
-    this.client = new MongoClient(this.options.connectionString, this.options.clientOptions);
+    this.client = new optionalMongodb.MongoClient(this.options.connectionString, this.options.clientOptions);
     try {
       await this.client.connect();
       if (this.signal.aborted) {
@@ -418,7 +415,7 @@ class MongoSourceTask implements SourceTask {
 
   private async operationTimeFromHello(): Promise<Timestamp> {
     const response = await this.client!.db('admin').command({ hello: 1 });
-    if (!(response.operationTime instanceof Timestamp)) {
+    if (!(response.operationTime instanceof optionalMongodb.Timestamp)) {
       throw new ConnectDataError('MongoDB did not return an operationTime for the change-stream start position');
     }
     return response.operationTime;
@@ -523,7 +520,7 @@ class MongoSourceTask implements SourceTask {
     const options = {
       ...this.changeStreamOptions(),
       ...(resumeToken === null
-        ? { startAtOperationTime: new Timestamp({ t: position.sec, i: position.ord }) }
+        ? { startAtOperationTime: new optionalMongodb.Timestamp({ t: position.sec, i: position.ord }) }
         : startAfter ? { startAfter: resumeToken } : { resumeAfter: resumeToken }),
     };
     const stream = this.openChangeStream(options);

@@ -1,10 +1,14 @@
-import { KinesisClient, PutRecordsCommand } from '@aws-sdk/client-kinesis';
-import { fromIni } from '@aws-sdk/credential-providers';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { KinesisClient } from '@aws-sdk/client-kinesis';
+
 import { ConnectDataError } from '../connect/data.js';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { EngineChangeEvent, engineFormatSelectionFromConfig, type EngineFormatSelection, type EngineSerializationFormat } from '../engine/record-format.js';
 import { SourceRecord } from '../connect/record.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
+
+const optionalAwsSdkClientKinesis = optionalDependency<typeof import('@aws-sdk/client-kinesis')>('@aws-sdk/client-kinesis');
+const optionalAwsSdkCredentialProviders = optionalDependency<typeof import('@aws-sdk/credential-providers')>('@aws-sdk/credential-providers');
 
 export type KinesisServerRecord = SourceRecord | EngineChangeEvent;
 
@@ -63,10 +67,10 @@ export class KinesisServerSink implements DebeziumServerSink<KinesisServerRecord
     this.nullKey = options.nullKey ?? 'default';
     this.format = options.format ?? 'json';
     this.streamNameMapper = options.streamNameMapper ?? ((destination) => destination);
-    this.client = options.client ?? new KinesisClient({
+    this.client = options.client ?? new optionalAwsSdkClientKinesis.KinesisClient({
       region: options.region,
       ...(options.endpoint === undefined ? {} : { endpoint: options.endpoint }),
-      ...(options.credentialsProfile === undefined ? {} : { credentials: fromIni({ profile: options.credentialsProfile }) }),
+      ...(options.credentialsProfile === undefined ? {} : { credentials: optionalAwsSdkCredentialProviders.fromIni({ profile: options.credentialsProfile }) }),
     });
   }
 
@@ -129,7 +133,7 @@ export class KinesisServerSink implements DebeziumServerSink<KinesisServerRecord
         throw new ConnectDataError(`Exceeded ${this.maxRetries} Kinesis publish attempts for stream '${streamName}'`);
       }
       try {
-        const response = await this.client.send(new PutRecordsCommand({
+        const response = await this.client.send(new optionalAwsSdkClientKinesis.PutRecordsCommand({
           StreamName: streamName,
           Records: pending.map(({ entry }) => entry),
         }));

@@ -1,9 +1,12 @@
-import { PutObjectCommand, S3Client, type S3ClientConfig } from '@aws-sdk/client-s3';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { S3Client, S3ClientConfig } from '@aws-sdk/client-s3';
 import { ConnectDataError } from '../connect/data.js';
 import type {
   OversizedRecord,
   OversizedRecordReference,
 } from './enforce-record-size.js';
+
+const optionalAwsSdkClientS3 = optionalDependency<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3');
 
 /** Stores complete claim-check payloads in Amazon S3. */
 export class S3OversizedRecordStorage {
@@ -31,7 +34,7 @@ export class S3OversizedRecordStorage {
     };
     this.bucket = bucket;
     this.prefix = prefix;
-    this.client = new S3Client(clientOptions);
+    this.client = new optionalAwsSdkClientS3.S3Client(clientOptions);
   }
 
   write(_record: OversizedRecord): OversizedRecordReference {
@@ -43,7 +46,7 @@ export class S3OversizedRecordStorage {
     const objectKey = this.prefix + record.key;
     const uri = s3ObjectUri(this.bucket, objectKey);
     try {
-      await this.client.send(new PutObjectCommand({
+      await this.client.send(new optionalAwsSdkClientS3.PutObjectCommand({
         Bucket: this.bucket,
         Key: objectKey,
         Body: record.payload,

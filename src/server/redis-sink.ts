@@ -1,10 +1,13 @@
 import { readFileSync } from 'node:fs';
-import { createClient, createCluster } from 'redis';
+import { optionalDependency } from '../core/optional-dependency.js';
+
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
 import { EngineChangeEvent, engineFormatSelectionFromConfig, type EngineFormatSelection, type EngineSerializationFormat } from '../engine/record-format.js';
 import { SourceRecord, type RecordHeader } from '../connect/record.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
+
+const optionalRedis = optionalDependency<typeof import('redis')>('redis');
 
 export type RedisServerRecord = SourceRecord | EngineChangeEvent;
 export type RedisMessageFormat = 'compact' | 'extended';
@@ -374,7 +377,7 @@ function createRedisServerClient(options: RedisServerSinkOptions): RedisServerCl
   const socketSecurity = redisTlsOptions(options);
 
   if (clusterEnabled) {
-    const client = createCluster({
+    const client = optionalRedis.createCluster({
       rootNodes: addresses.map(({ host, port }) => ({ url: `${options.sslEnabled ? 'rediss' : 'redis'}://${host}:${port}` })),
       defaults: {
         ...(options.username === undefined ? {} : { username: options.username }),
@@ -398,7 +401,7 @@ function createRedisServerClient(options: RedisServerSinkOptions): RedisServerCl
   }
 
   const { host, port } = addresses[0]!;
-  const client = createClient({
+  const client = optionalRedis.createClient({
     name: 'debezium:redis:sink',
     ...(options.username === undefined ? {} : { username: options.username }),
     ...(options.password === undefined ? {} : { password: options.password }),

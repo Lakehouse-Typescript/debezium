@@ -1,11 +1,14 @@
-import { Client } from 'pg';
-import { createConnection } from 'mysql2/promise';
+import { optionalDependency } from '../core/optional-dependency.js';
 import type { ConnectionOptions } from 'mysql2';
-import sql from 'mssql';
-import oracle from 'oracledb';
+import type sql from 'mssql';
 import type { JdbcDialect, JdbcSinkClientProvider } from './dialect.js';
 import { createMySqlDialect, createOracleDialect, createPostgresDialect, createSqlServerDialect } from './dialect.js';
 import { SourceError } from '../core/errors.js';
+
+const optionalPg = optionalDependency<typeof import('pg')>('pg');
+const optionalMysql2Promise = optionalDependency<typeof import('mysql2/promise')>('mysql2/promise');
+const optionalMssql = optionalDependency<typeof import('mssql')>('mssql');
+const optionalOracledb = optionalDependency<typeof import('oracledb')>('oracledb');
 
 export function createBuiltInJdbcProviders(quoteIdentifiers = false): readonly JdbcSinkClientProvider[] {
   return Object.freeze([
@@ -61,7 +64,7 @@ function createPostgresProvider(dialect: JdbcDialect): JdbcSinkClientProvider {
     schemes: Object.freeze(['postgres', 'postgresql', 'cockroachdb']),
     dialect,
     async connect(options) {
-      const connection = new Client({
+      const connection = new optionalPg.Client({
         connectionString: normalizeConnectionUrl(options.connectionUrl, options.username, options.password),
       });
       await connection.connect();
@@ -97,7 +100,7 @@ function createMySqlProvider(dialect: JdbcDialect): JdbcSinkClientProvider {
         ...(url.pathname.length <= 1 ? {} : { database: decodeURIComponent(url.pathname.slice(1)) }),
         ...(sslMode === null || sslMode === 'false' || sslMode === 'disable' ? {} : { ssl: {} }),
       };
-      const connection = await createConnection(connectionOptions);
+      const connection = await optionalMysql2Promise.createConnection(connectionOptions);
       return {
         async begin() { await connection.beginTransaction(); },
         async execute(sql, parameters) { await connection.query(sql, [...parameters]); },
@@ -117,7 +120,7 @@ function createSqlServerProvider(dialect: JdbcDialect): JdbcSinkClientProvider {
     dialect,
     async connect(options) {
       const connection = parseSqlServerConnection(options);
-      const pool = new sql.ConnectionPool(connection.config);
+      const pool = new optionalMssql.ConnectionPool(connection.config);
       await pool.connect();
       let transaction: sql.Transaction | null = null;
       return {
@@ -130,9 +133,9 @@ function createSqlServerProvider(dialect: JdbcDialect): JdbcSinkClientProvider {
           const request = transaction === null ? pool.request() : transaction.request();
           parameters.forEach((value, index) => {
             const name = `p${index + 1}`;
-            if (typeof value === 'bigint') request.input(name, sql.BigInt, value.toString());
-            else if (value === null) request.input(name, sql.NVarChar, null);
-            else if (value instanceof Uint8Array) request.input(name, sql.VarBinary, Buffer.from(value));
+            if (typeof value === 'bigint') request.input(name, optionalMssql.BigInt, value.toString());
+            else if (value === null) request.input(name, optionalMssql.NVarChar, null);
+            else if (value instanceof Uint8Array) request.input(name, optionalMssql.VarBinary, Buffer.from(value));
             else request.input(name, value);
           });
           await request.query(statement);
@@ -231,7 +234,7 @@ function createOracleProvider(dialect: JdbcDialect): JdbcSinkClientProvider {
     dialect,
     async connect(options) {
       const parsed = parseOracleConnectionString(options.connectionUrl);
-      const connection = await oracle.getConnection({
+      const connection = await optionalOracledb.getConnection({
         connectString: parsed.connectString,
         ...(options.username === undefined && parsed.username === undefined ? {} : { user: options.username ?? parsed.username }),
         ...(options.password === undefined && parsed.password === undefined ? {} : { password: options.password ?? parsed.password }),

@@ -1,9 +1,12 @@
-import sql from 'mssql';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type sql from 'mssql';
 import type { ConnectionPool, IResult, Request, Transaction } from 'mssql';
 import { ConnectDataError } from '../connect/data.js';
 import type { SqlServerSignalDataCollection } from './config.js';
 import { Lsn } from './lsn.js';
 import { TxLogPosition } from './tx-log-position.js';
+
+const optionalMssql = optionalDependency<typeof import('mssql')>('mssql');
 
 export interface SqlServerCapturedColumn {
   readonly name: string;
@@ -65,7 +68,7 @@ export class SqlServerConnection {
   private closed = false;
 
   constructor(private readonly database: string, config: sql.config) {
-    this.pool = new sql.ConnectionPool(config);
+    this.pool = new optionalMssql.ConnectionPool(config);
   }
 
   async connect(): Promise<void> {
@@ -85,7 +88,7 @@ export class SqlServerConnection {
   async beginTransaction(isolation: SqlServerIsolation, signal: AbortSignal): Promise<Transaction> {
     if (signal.aborted) throw signal.reason ?? new Error('SQL Server task stopped');
     const transaction = this.pool.transaction();
-    await transaction.begin(sql.ISOLATION_LEVEL[isolationLevelKey[isolation]]);
+    await transaction.begin(optionalMssql.ISOLATION_LEVEL[isolationLevelKey[isolation]]);
     return transaction;
   }
 

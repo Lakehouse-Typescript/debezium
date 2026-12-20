@@ -316,6 +316,7 @@ export class SourceWorker {
         taskContexts.set(task, {
           config: Object.freeze({ ...runtimeTaskConfig }),
           offsets: this.offsets,
+          sourceOffsets: this.offsets,
           signal,
           signalChannel: this.signalChannel.createReader(),
           requestTaskReconfiguration: context.requestTaskReconfiguration,

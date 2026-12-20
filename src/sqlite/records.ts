@@ -25,6 +25,8 @@ export interface SqliteTable {
 
 export type SqliteSnapshotMarker = 'true' | 'last';
 
+class SqliteNumericPrecisionError extends ConnectDataError {}
+
 const SQLITE_SOURCE_SCHEMA = Schema.struct([
   { name: 'version', schema: Schema.STRING_SCHEMA },
   { name: 'connector', schema: Schema.STRING_SCHEMA },
@@ -227,6 +229,7 @@ function convertRow(
     try {
       value = convertValue(raw, column);
     } catch (error) {
+      if (error instanceof SqliteNumericPrecisionError) throw error;
       if (options.eventConvertingFailureHandlingMode === 'fail') {
         throw new ConnectDataError(
           'SQLite value for ' + column.name + ' does not match its ' + sqliteAffinity(column.declaredType) + ' affinity',
@@ -268,6 +271,11 @@ function convertValue(value: unknown, column: SqliteColumn): unknown {
     }
     case 'REAL':
     case 'NUMERIC': {
+      if (typeof tagged === 'bigint' && !Number.isSafeInteger(Number(tagged))) {
+        throw new SqliteNumericPrecisionError(
+          'SQLite value for ' + column.name + ' exceeds the exact number range. Use INTEGER or TEXT to preserve it',
+        );
+      }
       const number = typeof tagged === 'bigint' ? Number(tagged) :
         typeof tagged === 'number' ? tagged :
           typeof tagged === 'string' && tagged.trim().length > 0 ? Number(tagged) : Number.NaN;

@@ -1,13 +1,8 @@
-import { createConnection } from 'mysql2/promise';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { createConnection } from 'mysql2/promise';
 import type { ConnectionOptions, RowDataPacket } from 'mysql2';
-import ZongJi, {
-  GtidSet,
-  MariadbGtidPosition,
-  type AnyBinlogEvent,
-  type BinlogEventByTypeName,
-  type ColumnSchema,
-  type TableMapEntry,
-} from '@vlasky/zongji';
+import type ZongJi from '@vlasky/zongji';
+import type { AnyBinlogEvent, BinlogEventByTypeName, ColumnSchema, TableMapEntry } from '@vlasky/zongji';
 import type {
   ConnectorConfig,
   ConnectorContext,
@@ -39,6 +34,9 @@ import { ColumnMappers } from '../relational/column-mappers.js';
 import { CustomConverterFactoryRegistry, CustomConverterRegistry } from '../relational/custom-converters.js';
 import { buildRelationalFieldSchema, convertRelationalValue, type CustomConverter } from '../relational/index.js';
 import { augmentSourceRecordKey, DefaultTopicNamingStrategy, dataCollectionId, type TopicNamingStrategy } from '../relational/topic-naming-strategy.js';
+
+const optionalMysql2Promise = optionalDependency<typeof import('mysql2/promise')>('mysql2/promise');
+const optionalVlaskyZongji = optionalDependency<typeof import('@vlasky/zongji')>('@vlasky/zongji');
 
 export type BinlogConnectorFlavor = 'mysql' | 'mariadb';
 
@@ -430,7 +428,7 @@ class BinlogSourceTask implements SourceTask {
 
   private async startBinlog(startOptions: ReturnType<typeof offsetStartOptions>): Promise<void> {
     const signal = this.taskSignal!;
-    this.client = new ZongJi(this.options.connection);
+    this.client = new optionalVlaskyZongji.default(this.options.connection);
     this.client.on('binlog', (event) => {
       this.eventProcessing = this.eventProcessing.then(async () => {
         if (this.finished) return;
@@ -501,7 +499,7 @@ class BinlogSourceTask implements SourceTask {
   }
 
   private async beginInitialSnapshot(signal: AbortSignal, includeDdl = this.options.includeSchemaChanges): Promise<InitialSnapshotState> {
-    const connection = await createConnection(this.options.connection);
+    const connection = await optionalMysql2Promise.createConnection(this.options.connection);
     this.snapshotConnection = connection;
     let globalLockAcquired = false;
     try {
@@ -839,7 +837,7 @@ class BinlogSourceTask implements SourceTask {
   ): Promise<void> {
     const previous = this.serverState;
     if (previous === null) return;
-    const connection = await createConnection(this.options.connection);
+    const connection = await optionalMysql2Promise.createConnection(this.options.connection);
     try {
       const [keyRows] = await connection.query<PrimaryKeyRow[]>(
         'SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME ' +
@@ -1407,7 +1405,7 @@ class BinlogSourceTask implements SourceTask {
 
   private async runIncrementalSnapshot(): Promise<void> {
     const signal = this.taskSignal!;
-    const connection = await createConnection(this.options.connection);
+    const connection = await optionalMysql2Promise.createConnection(this.options.connection);
     this.incrementalSnapshotConnection = connection;
     try {
       if (signal.aborted || this.finished) return;
@@ -1690,7 +1688,7 @@ class BinlogSourceTask implements SourceTask {
   }
 
   private async expandSnapshotCollections(patterns: readonly string[]): Promise<readonly string[]> {
-    const connection = await createConnection(this.options.connection);
+    const connection = await optionalMysql2Promise.createConnection(this.options.connection);
     try {
       const tables = await readCapturedTables(connection, this.options, this.taskSignal ?? undefined, false);
       const available = tables.filter((table) => !this.isSignalCollection(table.database, table.name));
@@ -2675,7 +2673,7 @@ async function inspectServer(
   options: NormalizedBinlogOptions,
   previousOffset: SourceOffset | null,
 ): Promise<SourceServerState> {
-  const connection = await createConnection(options.connection);
+  const connection = await optionalMysql2Promise.createConnection(options.connection);
   try {
     const [variableRows] = await connection.query<VariableRow[]>('SHOW GLOBAL VARIABLES');
     const variables = new Map(variableRows.map((row) => [row.Variable_name.toLowerCase(), row.Value]));
@@ -2937,7 +2935,7 @@ function binlogHistoryPositionAtOrBefore(recorded: SourceOffset, desired: Source
     const mariaDbPosition = isMariaDbGtidPosition(recordedGtids) && isMariaDbGtidPosition(desiredGtids);
     if (mariaDbPosition) {
       const recordedEntries = recordedGtids.split(',');
-      const desiredSet = MariadbGtidPosition.parse(desiredGtids);
+      const desiredSet = optionalVlaskyZongji.MariadbGtidPosition.parse(desiredGtids);
       if (recordedGtids !== desiredGtids) {
         return recordedEntries.every((gtid) => desiredSet.covers(gtid));
       }
@@ -2945,8 +2943,8 @@ function binlogHistoryPositionAtOrBefore(recorded: SourceOffset, desired: Source
       return (sourcePositionNumber(recorded.row) ?? 0) <=
         (sourcePositionNumber(desired.row) ?? Number.MAX_SAFE_INTEGER);
     }
-    const recordedSet = GtidSet.parse(recordedGtids).toString();
-    const desiredSet = GtidSet.parse(desiredGtids).toString();
+    const recordedSet = optionalVlaskyZongji.GtidSet.parse(recordedGtids).toString();
+    const desiredSet = optionalVlaskyZongji.GtidSet.parse(desiredGtids).toString();
     if (recordedSet !== desiredSet) {
       return mysqlGtidSetIsContainedWithin(recordedSet, desiredSet);
     }

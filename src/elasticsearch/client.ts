@@ -1,8 +1,11 @@
-import { Client, type ClientOptions } from '@elastic/elasticsearch';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { ClientOptions } from '@elastic/elasticsearch';
 import { ConnectDataError } from '../connect/data.js';
 import type { NormalizedElasticsearchOptions } from './config.js';
 import { resolveElasticsearchSinkOperation, type ElasticsearchSinkOperation } from './records.js';
 import type { SinkRecord } from '../connect/sink-record.js';
+
+const optionalElasticElasticsearch = optionalDependency<typeof import('@elastic/elasticsearch')>('@elastic/elasticsearch');
 
 export interface ElasticsearchBulkClient {
   bulk(request: { readonly operations: readonly unknown[]; readonly refresh?: boolean | 'wait_for'; readonly pipeline?: string }): Promise<unknown>;
@@ -26,7 +29,7 @@ export interface ElasticsearchBulkClient {
 export type ElasticsearchClientFactory = (options: ClientOptions) => ElasticsearchBulkClient;
 
 export function createElasticsearchClient(options: NormalizedElasticsearchOptions): ElasticsearchBulkClient {
-  return new Client(elasticsearchClientOptions(options)) as unknown as ElasticsearchBulkClient;
+  return new optionalElasticElasticsearch.Client(elasticsearchClientOptions(options)) as unknown as ElasticsearchBulkClient;
 }
 
 export function elasticsearchClientOptions(options: NormalizedElasticsearchOptions): ClientOptions {

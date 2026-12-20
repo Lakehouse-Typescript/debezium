@@ -281,7 +281,7 @@ export function normalizePostgresOptions(
   if (options.slotFailover !== undefined && typeof options.slotFailover !== 'boolean') {
     throw new ConfigurationError('slotFailover must be a boolean');
   }
-  const offsetMismatchStrategy = options.offsetMismatchStrategy ?? 'no_validation';
+  const offsetMismatchStrategy = options.offsetMismatchStrategy ?? 'trust_offset';
   if (offsetMismatchStrategy !== 'no_validation' && offsetMismatchStrategy !== 'trust_offset' &&
     offsetMismatchStrategy !== 'trust_slot' && offsetMismatchStrategy !== 'trust_greater_lsn') {
     throw new ConfigurationError(

@@ -1,9 +1,6 @@
-import {
-  LogicalReplicationService,
-  ProtocolBuffersPlugin,
-  type Pgoutput,
-} from 'pg-logical-replication';
-import { Client, type ClientConfig } from 'pg';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { LogicalReplicationService, ProtocolBuffersPlugin, Pgoutput } from 'pg-logical-replication';
+import type { Client, ClientConfig } from 'pg';
 import { CheckpointError, DebeziumError, SourceError } from '../core/errors.js';
 import { IncrementalSnapshotContext } from '../connect/incremental-snapshot.js';
 import { decodeJavaSerializedKeyArray } from '../connect/java-object-serialization.js';
@@ -53,13 +50,16 @@ import { createPostgresTableMatcher } from './table-filter.js';
 import type { PostgresConnectorLogger } from './logging.js';
 import {
   configureRelationTextParsers,
-  DebeziumPgoutputPlugin,
+  createDebeziumPgoutputPlugin,
   parsePostgresStreamParams,
   parsePostgresTextValues,
   type PostgresTypeMappings,
 } from './pgoutput.js';
 import { PgoutputRecordBuilder, type CommittedBatch } from './records.js';
 import { decodeDecoderbufsMessage } from './decoderbufs.js';
+
+const optionalPgLogicalReplication = optionalDependency<typeof import('pg-logical-replication')>('pg-logical-replication');
+const optionalPg = optionalDependency<typeof import('pg')>('pg');
 
 const RECONNECT_BACKOFF_RESET_AFTER_MS = 60_000;
 const NON_RETRYABLE_CONNECTION_ERROR_CODES = new Set([
@@ -105,21 +105,24 @@ export interface PostgresConnectorRunOptions {
   readonly sourceOffset?: SourceOffset;
 }
 
-class DebeziumProtocolBuffersPlugin extends ProtocolBuffersPlugin {
-  constructor(private readonly slotStreamParams: string) {
-    super();
-  }
+function createDebeziumProtocolBuffersPlugin(slotStreamParams: string): ProtocolBuffersPlugin {
+  class DebeziumProtocolBuffersPlugin extends optionalPgLogicalReplication.ProtocolBuffersPlugin {
+    constructor(private readonly slotStreamParams: string) {
+      super();
+    }
 
-  override async start(client: Client, slotName: string, lastLsn: string): Promise<any> {
-    await configurePgClientSession(client);
-    const options = parsePostgresStreamParams(this.slotStreamParams).options.map(
-      ([name, value]) => `${quoteIdentifier(name)} ${quoteReplicationLiteral(value)}`,
-    );
-    const slotOptions = options.length === 0 ? '' : ` (${options.join(', ')})`;
-    return await client.query(
-      `START_REPLICATION SLOT ${quoteIdentifier(slotName)} LOGICAL ${lastLsn}${slotOptions}`,
-    );
+    override async start(client: Client, slotName: string, lastLsn: string): Promise<any> {
+      await configurePgClientSession(client);
+      const options = parsePostgresStreamParams(this.slotStreamParams).options.map(
+        ([name, value]) => `${quoteIdentifier(name)} ${quoteReplicationLiteral(value)}`,
+      );
+      const slotOptions = options.length === 0 ? '' : ` (${options.join(', ')})`;
+      return await client.query(
+        `START_REPLICATION SLOT ${quoteIdentifier(slotName)} LOGICAL ${lastLsn}${slotOptions}`,
+      );
+    }
   }
+  return new DebeziumProtocolBuffersPlugin(slotStreamParams);
 }
 
 export class PostgresConnector {
@@ -284,7 +287,7 @@ export class PostgresConnector {
       !this.options.snapshotter.shouldSnapshotData(true, false) &&
       !this.options.snapshotter.shouldSnapshotSchema(true, false)) {
       if (this.options.snapshotMode === 'when-needed') {
-        const slotState = await replicationSlotResumeState(this.options, checkpoint.lsn);
+        const slotState = await replicationSlotResumeState(this.options, checkpoint.lsn, true);
         if (slotState.state === 'available') {
           checkpoint = await this.applyResumePosition(checkpoint, slotState);
           this.log('info', `Resuming PostgreSQL capture from ${checkpoint.lsn}`);
@@ -587,7 +590,7 @@ export class PostgresConnector {
     const metadataClient: { current: Client | null } = { current: null };
     const getMetadataClient = async (): Promise<Client> => {
       if (metadataClient.current !== null) return metadataClient.current;
-      metadataClient.current = new Client(createPgClientConfig(this.options.connection));
+      metadataClient.current = new optionalPg.Client(createPgClientConfig(this.options.connection));
       await metadataClient.current.connect();
       await configurePgClientSession(metadataClient.current);
       return metadataClient.current;
@@ -602,7 +605,7 @@ export class PostgresConnector {
       await metadataClient.current?.end().catch(() => undefined);
       throw error;
     }
-    const service = new LogicalReplicationService(createPgClientConfig(this.options.connection), {
+    const service = new optionalPgLogicalReplication.LogicalReplicationService(createPgClientConfig(this.options.connection), {
       acknowledge: {
         auto: false,
         timeoutSeconds: this.options.lsnFlushMode === 'connector_and_driver'
@@ -661,7 +664,7 @@ export class PostgresConnector {
     });
     this.streamFailure = fail;
     const pgoutputPlugin = this.options.pluginName === 'pgoutput'
-      ? new DebeziumPgoutputPlugin(
+      ? createDebeziumPgoutputPlugin(
         pluginOptions,
         this.options.unavailableValuePlaceholder,
         (error) => fail(new SourceError('Could not parse a PostgreSQL logical replication message', { cause: error })),
@@ -676,7 +679,7 @@ export class PostgresConnector {
         this.options.slotStreamParams,
       )
       : null;
-    const plugin = pgoutputPlugin ?? new DebeziumProtocolBuffersPlugin(this.options.slotStreamParams);
+    const plugin = pgoutputPlugin ?? createDebeziumProtocolBuffersPlugin(this.options.slotStreamParams);
     const trackCallback = (callback: () => Promise<void>): Promise<void> => {
       const operation = callbackQueue.then(async () => {
         if (hasFailure) return;
@@ -1089,7 +1092,7 @@ export class PostgresConnector {
   private async runIncrementalSnapshot(): Promise<void> {
     const signal = this.taskSignal;
     if (signal === null) return;
-    const client = new Client({
+    const client = new optionalPg.Client({
       ...createPgClientConfig(this.options.connection),
       types: createPostgresSnapshotTypeOverrides(),
     });
@@ -1709,8 +1712,8 @@ async function validatePostgresCapabilities(
 ): Promise<{ serverVersion: number; systemIdentifier: string | null }> {
   const connectionConfig = createPgClientConfig(options.connection);
   const client = readSystemIdentifier
-    ? new Client({ ...connectionConfig, replication: 'database' } as ClientConfig & { replication: 'database' })
-    : new Client(connectionConfig);
+    ? new optionalPg.Client({ ...connectionConfig, replication: 'database' } as ClientConfig & { replication: 'database' })
+    : new optionalPg.Client(connectionConfig);
   try {
     await client.connect();
     const result = await client.query<{ server_version_num: string }>('SHOW server_version_num');

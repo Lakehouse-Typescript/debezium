@@ -1,15 +1,13 @@
 import { createHash } from 'node:crypto';
-import {
-  EventHubProducerClient,
-  type CreateBatchOptions,
-  type EventData,
-  type EventDataBatch,
-} from '@azure/event-hubs';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { CreateBatchOptions, EventData, EventDataBatch } from '@azure/event-hubs';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
 import { EngineChangeEvent, engineFormatSelectionFromConfig, type EngineFormatSelection, type EngineSerializationFormat } from '../engine/record-format.js';
 import type { SourceRecord } from '../connect/record.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
+
+const optionalAzureEventHubs = optionalDependency<typeof import('@azure/event-hubs')>('@azure/event-hubs');
 
 export type EventHubsServerRecord = SourceRecord | EngineChangeEvent;
 export type EventHubsDynamicPartitionRouting = 'DEFAULT' | 'KEY' | 'PARTITIONID' | 'KEYPARTITION';
@@ -102,7 +100,7 @@ export class EventHubsServerSink implements DebeziumServerSink<EventHubsServerRe
   async start(): Promise<void> {
     if (this.closed) throw new ConnectDataError('Event Hubs sink is closed');
     if (this.started) throw new ConnectDataError('Event Hubs sink has already started');
-    this.producer = this.injectedProducer ?? new EventHubProducerClient(this.connectionString, this.eventHubName);
+    this.producer = this.injectedProducer ?? new optionalAzureEventHubs.EventHubProducerClient(this.connectionString, this.eventHubName);
     this.partitionIds = Object.freeze([...(await this.producer.getPartitionIds())]);
     if (this.partitionIds.length === 0) throw new ConnectDataError('Event Hubs returned no partitions');
     if (this.configuredPartitionId !== '') {

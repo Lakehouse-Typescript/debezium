@@ -1,5 +1,6 @@
-import { ProtocolBuffersOperation, type Pgoutput } from 'pg-logical-replication';
-import { types as pgTypes } from 'pg';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { Pgoutput } from 'pg-logical-replication';
+
 import { SourceError } from '../core/errors.js';
 import type { NormalizedPostgresConnectorOptions } from './config.js';
 import {
@@ -10,6 +11,9 @@ import {
   representPostgresBinaryValue,
   type PostgresTypeMappings,
 } from './pgoutput.js';
+
+const optionalPgLogicalReplication = optionalDependency<typeof import('pg-logical-replication')>('pg-logical-replication');
+const optionalPg = optionalDependency<typeof import('pg')>('pg');
 
 export type DecoderbufsRelationLoader = (
   schema: string,
@@ -32,15 +36,15 @@ export async function decodeDecoderbufsMessage(
   const xid = asUnsignedInt32(readField(message, 'transactionId', 'transaction_id').value);
   const commitTime = toBigInt(readField(message, 'commitTime', 'commit_time').value ?? 0, 'commit time');
 
-  if (operationNumber === ProtocolBuffersOperation.BEGIN || operationNumber === 'BEGIN') {
+  if (operationNumber === optionalPgLogicalReplication.ProtocolBuffersOperation.BEGIN || operationNumber === 'BEGIN') {
     return { tag: 'begin', commitLsn: null, commitTime, xid };
   }
-  if (operationNumber === ProtocolBuffersOperation.COMMIT || operationNumber === 'COMMIT') {
+  if (operationNumber === optionalPgLogicalReplication.ProtocolBuffersOperation.COMMIT || operationNumber === 'COMMIT') {
     return { tag: 'commit', flags: 0, commitLsn: frameLsn, commitEndLsn: frameLsn, commitTime };
   }
-  if (operationNumber !== ProtocolBuffersOperation.INSERT &&
-    operationNumber !== ProtocolBuffersOperation.UPDATE &&
-    operationNumber !== ProtocolBuffersOperation.DELETE &&
+  if (operationNumber !== optionalPgLogicalReplication.ProtocolBuffersOperation.INSERT &&
+    operationNumber !== optionalPgLogicalReplication.ProtocolBuffersOperation.UPDATE &&
+    operationNumber !== optionalPgLogicalReplication.ProtocolBuffersOperation.DELETE &&
     operationNumber !== 'INSERT' && operationNumber !== 'UPDATE' && operationNumber !== 'DELETE') {
     return null;
   }
@@ -53,7 +57,7 @@ export async function decodeDecoderbufsMessage(
   const newTuple = readArray(message, 'newTuple', 'new_tuple');
   const oldTuple = readArray(message, 'oldTuple', 'old_tuple');
   const typeInfoField = readArrayField(message, 'newTypeinfo', 'new_typeinfo');
-  if (operationNumber !== ProtocolBuffersOperation.DELETE && operationNumber !== 'DELETE') {
+  if (operationNumber !== optionalPgLogicalReplication.ProtocolBuffersOperation.DELETE && operationNumber !== 'DELETE') {
     if (newTuple.length > 0 && (!typeInfoField.present || typeInfoField.values.length !== newTuple.length)) {
       throw new SourceError(
         'PostgreSQL decoderbufs row message does not contain matching column type metadata; upgrade the database output plugin',
@@ -84,10 +88,10 @@ export async function decodeDecoderbufsMessage(
   const newRow = tupleValue(newTuple, typeInfoField.values, relation, options, mappings);
   const oldRow = tupleValue(oldTuple, [], relation, options, mappings);
   switch (operationNumber) {
-    case ProtocolBuffersOperation.INSERT:
+    case optionalPgLogicalReplication.ProtocolBuffersOperation.INSERT:
     case 'INSERT':
       return { tag: 'insert', relation, new: newRow.row ?? Object.create(null) as Record<string, unknown> };
-    case ProtocolBuffersOperation.UPDATE:
+    case optionalPgLogicalReplication.ProtocolBuffersOperation.UPDATE:
     case 'UPDATE':
       return {
         tag: 'update',
@@ -96,7 +100,7 @@ export async function decodeDecoderbufsMessage(
         old: oldRow.row,
         new: newRow.row ?? Object.create(null) as Record<string, unknown>,
       };
-    case ProtocolBuffersOperation.DELETE:
+    case optionalPgLogicalReplication.ProtocolBuffersOperation.DELETE:
     case 'DELETE':
       return { tag: 'delete', relation, key: null, old: oldRow.row };
     default:
@@ -181,7 +185,7 @@ function convertDatumValue(
           typeOid,
           typeMod,
           String(number),
-          pgTypes.getTypeParser(typeOid, 'text'),
+          optionalPg.types.getTypeParser(typeOid, 'text'),
           mappings,
           options.hstoreHandlingMode,
           options.binaryHandlingMode,
@@ -199,7 +203,7 @@ function convertDatumValue(
         typeOid,
         typeMod,
         String(value),
-        pgTypes.getTypeParser(typeOid, 'text'),
+        optionalPg.types.getTypeParser(typeOid, 'text'),
         mappings,
         options.hstoreHandlingMode,
         options.binaryHandlingMode,
@@ -216,7 +220,7 @@ function convertDatumValue(
         typeOid,
         typeMod,
         bytes.toString('utf8'),
-        pgTypes.getTypeParser(typeOid, 'text'),
+        optionalPg.types.getTypeParser(typeOid, 'text'),
         mappings,
         options.hstoreHandlingMode,
         options.binaryHandlingMode,

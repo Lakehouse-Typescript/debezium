@@ -1,5 +1,6 @@
-import { DefaultAzureCredential } from '@azure/identity';
-import { BlobServiceClient } from '@azure/storage-blob';
+import { optionalDependency } from '../core/optional-dependency.js';
+
+import type { BlobServiceClient } from '@azure/storage-blob';
 import type { ConnectorConfig } from './connector.js';
 import { ConnectDataError } from './data.js';
 import {
@@ -7,6 +8,9 @@ import {
   type SchemaHistoryRecord,
   type SchemaHistoryStore,
 } from './schema-history.js';
+
+const optionalAzureIdentity = optionalDependency<typeof import('@azure/identity')>('@azure/identity');
+const optionalAzureStorageBlob = optionalDependency<typeof import('@azure/storage-blob')>('@azure/storage-blob');
 
 export interface AzureBlobSchemaHistoryClient {
   ensureContainer(container: string): Promise<void>;
@@ -59,10 +63,10 @@ export class AzureBlobSchemaHistoryStore implements SchemaHistoryStore {
     }
 
     const service = connectionString !== undefined
-      ? BlobServiceClient.fromConnectionString(connectionString)
-      : new BlobServiceClient(
+      ? optionalAzureStorageBlob.BlobServiceClient.fromConnectionString(connectionString)
+      : new optionalAzureStorageBlob.BlobServiceClient(
         validateEndpoint(endpoint ?? `https://${accountName}.blob.core.windows.net`),
-        new DefaultAzureCredential(),
+        new optionalAzureIdentity.DefaultAzureCredential(),
       );
     this.client = new AzureSdkBlobSchemaHistoryClient(service);
   }

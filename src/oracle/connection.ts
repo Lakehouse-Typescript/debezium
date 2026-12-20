@@ -1,8 +1,11 @@
-import oracle from 'oracledb';
+import { optionalDependency } from '../core/optional-dependency.js';
+
 import type { BindParameters, Connection, ConnectionAttributes, ExecuteOptions, Metadata } from 'oracledb';
 import { SourceError } from '../core/errors.js';
 import type { NormalizedOracleConnectorOptions, OracleSignalDataCollection } from './config.js';
 import { Scn } from './scn.js';
+
+const optionalOracledb = optionalDependency<typeof import('oracledb')>('oracledb');
 
 export interface OracleCapturedColumn {
   readonly name: string;
@@ -79,13 +82,13 @@ export class OracleConnection {
       ...(this.options.connection.externalAuth === undefined ? {} : { externalAuth: this.options.connection.externalAuth }),
       ...(this.options.connection.connectionClass === undefined ? {} : { connectionClass: this.options.connection.connectionClass }),
       ...(this.options.connection.privilege === undefined ? {} : {
-        privilege: oraclePrivilegeCode[this.options.connection.privilege],
+        privilege: optionalOracledb[this.options.connection.privilege],
       }),
       ...(this.options.connection.accessToken === undefined ? {} : {
         accessToken: this.options.connection.accessToken as unknown as ConnectionAttributes['accessToken'],
       }),
     };
-    this.connection = await oracle.getConnection(attributes);
+    this.connection = await optionalOracledb.getConnection(attributes);
     await this.connection.execute("ALTER SESSION SET NLS_NUMERIC_CHARACTERS = '.,'", {}, { autoCommit: true });
     await this.connection.execute("ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD\"T\"HH24:MI:SS'", {}, { autoCommit: true });
     await this.connection.execute("ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD\"T\"HH24:MI:SS.FF9'", {}, { autoCommit: true });
@@ -563,7 +566,7 @@ export class OracleConnection {
     const connection = this.requireConnection();
     const effectiveFetchArraySize = fetchArraySize ?? this.options.queryFetchSize;
     const options: ExecuteOptions = {
-      outFormat: oracle.OUT_FORMAT_OBJECT,
+      outFormat: optionalOracledb.OUT_FORMAT_OBJECT,
       fetchTypeHandler: (metadata: Metadata<unknown>) => fetchType(metadata),
       ...(effectiveFetchArraySize === 0 ? {} : { fetchArraySize: effectiveFetchArraySize }),
     };
@@ -644,23 +647,13 @@ const SYSTEM_SCHEMAS = new Set([
   'WMSYS', 'XDB', 'XS$NULL',
 ]);
 
-const oraclePrivilegeCode = {
-  SYSDBA: oracle.SYSDBA,
-  SYSOPER: oracle.SYSOPER,
-  SYSASM: oracle.SYSASM,
-  SYSBACKUP: oracle.SYSBACKUP,
-  SYSDG: oracle.SYSDG,
-  SYSKM: oracle.SYSKM,
-  SYSRAC: oracle.SYSRAC,
-} as const;
-
 function fetchType(metadata: Metadata<unknown>): ReturnType<NonNullable<ExecuteOptions['fetchTypeHandler']>> {
   const typeName = metadata.dbTypeName?.toUpperCase();
-  if (typeName === 'NUMBER') return { type: oracle.STRING };
+  if (typeName === 'NUMBER') return { type: optionalOracledb.STRING };
   if (typeName === 'DATE' || typeName === 'TIMESTAMP' || typeName === 'TIMESTAMP WITH TIME ZONE' ||
-    typeName === 'TIMESTAMP WITH LOCAL TIME ZONE') return { type: oracle.STRING };
-  if (typeName === 'CLOB' || typeName === 'NCLOB' || typeName === 'LONG') return { type: oracle.STRING };
-  if (typeName === 'BLOB' || typeName === 'RAW' || typeName === 'LONG RAW') return { type: oracle.BUFFER };
+    typeName === 'TIMESTAMP WITH LOCAL TIME ZONE') return { type: optionalOracledb.STRING };
+  if (typeName === 'CLOB' || typeName === 'NCLOB' || typeName === 'LONG') return { type: optionalOracledb.STRING };
+  if (typeName === 'BLOB' || typeName === 'RAW' || typeName === 'LONG RAW') return { type: optionalOracledb.BUFFER };
   return undefined;
 }
 

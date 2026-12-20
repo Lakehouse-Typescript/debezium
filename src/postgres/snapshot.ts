@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { Client, TypeOverrides, types as pgTypes } from 'pg';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { Client, TypeOverrides } from 'pg';
 import type { ClientConfig, FieldDef } from 'pg';
 import type { Pgoutput } from 'pg-logical-replication';
 import { SourceError } from '../core/errors.js';
@@ -39,6 +40,8 @@ import {
   postgresLogicalTypeMetadata,
 } from './record-schema-metadata.js';
 import { createPostgresTableMatcher } from './table-filter.js';
+
+const optionalPg = optionalDependency<typeof import('pg')>('pg');
 
 interface ReplicaIdentityTableRow {
   readonly schema_name: string;
@@ -235,7 +238,7 @@ function publicationHasColumnListExpression(alias: string): string {
 
 export async function preparePublication(options: NormalizedPostgresConnectorOptions): Promise<void> {
   if (options.pluginName === 'decoderbufs') return;
-  const client = new Client(createPgClientConfig(options.connection));
+  const client = new optionalPg.Client(createPgClientConfig(options.connection));
   try {
     await client.connect();
     await configurePgClientSession(client);
@@ -354,7 +357,7 @@ export async function applyReplicaIdentityOverrides(
   const overrides = options.replicaIdentityOverrides;
   if (overrides.length === 0) return [];
   const matchesTable = createPostgresTableMatcher(options.tableIncludeList, options.tableExcludeList);
-  const client = new Client(createPgClientConfig(options.connection));
+  const client = new optionalPg.Client(createPgClientConfig(options.connection));
   try {
     await client.connect();
     await configurePgClientSession(client);
@@ -516,7 +519,7 @@ export async function createReplicationSlot(
   exportSnapshot: boolean,
   serverVersion: number,
 ): Promise<ReplicationSlot> {
-  const client = new Client({
+  const client = new optionalPg.Client({
     ...createPgClientConfig(options.connection),
     replication: 'database',
   } as ClientConfig & { replication: 'database' });
@@ -563,7 +566,7 @@ export async function beginPostgresSnapshotTransaction(
   signal?: AbortSignal,
 ): Promise<PostgresSnapshotTransaction> {
   throwIfAborted(signal);
-  const client = new Client({
+  const client = new optionalPg.Client({
     ...createPgClientConfig(options.connection),
     types: createPostgresSnapshotTypeOverrides(),
   });
@@ -635,7 +638,7 @@ export async function snapshotPublication(
 ): Promise<ReadonlyMap<string, readonly string[]>> {
   throwIfAborted(signal);
   const ownsClient = snapshotTransaction === undefined;
-  const client = snapshotTransaction?.client ?? new Client({
+  const client = snapshotTransaction?.client ?? new optionalPg.Client({
     ...createPgClientConfig(options.connection),
     types: createPostgresSnapshotTypeOverrides(),
   });
@@ -682,7 +685,7 @@ export async function snapshotPublication(
             AND n.nspname NOT IN ('pg_catalog', 'information_schema')
             AND n.nspname !~ '^pg_(toast|temp)(_|$)'
           ORDER BY n.nspname, c.relname`,
-        types: pgTypes,
+        types: optionalPg.types,
       })).rows
       : (await client.query<PublicationTable>({
         text: `SELECT p.schemaname, p.tablename,
@@ -695,7 +698,7 @@ export async function snapshotPublication(
           WHERE p.pubname = $1
           ORDER BY p.schemaname, p.tablename`,
         values: [options.publicationName],
-        types: pgTypes,
+        types: optionalPg.types,
       })).rows;
     if (options.pluginName === 'pgoutput' && publicationRows.length === 0) {
       await assertPublicationExists(client, options.publicationName);
@@ -1251,7 +1254,7 @@ export async function loadPublicationPostgresTypeMappings(
 }
 
 export function createPostgresSnapshotTypeOverrides(): TypeOverrides {
-  const overrides = new TypeOverrides();
+  const overrides = new optionalPg.TypeOverrides();
   for (const typeOid of SNAPSHOT_RAW_TEXT_TYPE_OIDS) {
     overrides.setTypeParser(typeOid, 'text', (value) => value);
   }
@@ -1278,7 +1281,7 @@ function snapshotRow(
         field.dataTypeID,
         field.dataTypeModifier,
         value,
-        pgTypes.getTypeParser(field.dataTypeID, 'text'),
+        optionalPg.types.getTypeParser(field.dataTypeID, 'text'),
         typeMappings,
         hstoreHandlingMode,
         binaryHandlingMode,
@@ -1378,7 +1381,7 @@ export async function loadIncrementalSnapshotTable(
         WHERE n.nspname = $1 AND c.relname = $2
           AND c.relkind IN ('r', 'p') AND c.relpersistence = 'p'`,
       values: [schema, table],
-      types: pgTypes,
+      types: optionalPg.types,
     })
     : await client.query<PublicationTable>({
       text: `SELECT p.schemaname, p.tablename,
@@ -1390,7 +1393,7 @@ export async function loadIncrementalSnapshotTable(
          JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace AND n.nspname = p.schemaname
         WHERE p.pubname = $1 AND p.schemaname = $2 AND p.tablename = $3`,
       values: [options.publicationName, schema, table],
-      types: pgTypes,
+      types: optionalPg.types,
     });
   return result.rows[0] ?? null;
 }
@@ -1576,7 +1579,7 @@ export async function loadPublicationRelationMetadata(
 export async function loadPublicationTableKeys(
   options: NormalizedPostgresConnectorOptions,
 ): Promise<ReadonlyMap<string, readonly string[]>> {
-  const client = new Client(createPgClientConfig(options.connection));
+  const client = new optionalPg.Client(createPgClientConfig(options.connection));
   try {
     await client.connect();
     await configurePgClientSession(client);
@@ -1697,7 +1700,7 @@ export function rowKey(row: JsonObject, columns: readonly string[]): JsonObject 
 }
 
 export async function dropReplicationSlot(options: NormalizedPostgresConnectorOptions): Promise<void> {
-  const client = new Client(createPgClientConfig(options.connection));
+  const client = new optionalPg.Client(createPgClientConfig(options.connection));
   try {
     await client.connect();
     await configurePgClientSession(client);
@@ -1741,6 +1744,7 @@ export async function replicationSlotMatchesConnector(
 export async function replicationSlotResumeState(
   options: NormalizedPostgresConnectorOptions,
   checkpointLsn: string | null,
+  allowUnavailable = false,
 ): Promise<ReplicationSlotResumeState> {
   const slot = await readReplicationSlot(options);
   if (slot === null) return { state: 'missing' };
@@ -1756,6 +1760,7 @@ export async function replicationSlotResumeState(
     const slotLsn = lsnToBigInt(slot.confirmed_flush_lsn);
     const checkpointPosition = lsnToBigInt(checkpointLsn);
     if (slotLsn > checkpointPosition) {
+      if (allowUnavailable) return { state: 'unavailable', reason: 'slot-advanced' };
       if (options.offsetMismatchStrategy === 'trust_offset') {
         throw new SourceError(
           `PostgreSQL replication slot ${options.slotName} is ahead of the saved offset; offset.mismatch.strategy=trust_offset refuses to skip changes`,
@@ -1787,7 +1792,7 @@ async function advanceReplicationSlotToLsn(
   options: NormalizedPostgresConnectorOptions,
   lsn: string,
 ): Promise<'completed' | 'unsupported' | 'forbidden'> {
-  const client = new Client(createPgClientConfig(options.connection));
+  const client = new optionalPg.Client(createPgClientConfig(options.connection));
   try {
     await client.connect();
     await configurePgClientSession(client);
@@ -1817,7 +1822,7 @@ function postgresErrorCode(error: unknown): string | undefined {
 async function readReplicationSlot(
   options: NormalizedPostgresConnectorOptions,
 ): Promise<ReplicationSlotInfo | null> {
-  const client = new Client(createPgClientConfig(options.connection));
+  const client = new optionalPg.Client(createPgClientConfig(options.connection));
   try {
     await client.connect();
     await configurePgClientSession(client);

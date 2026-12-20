@@ -8,6 +8,10 @@ export type SqliteEventConvertingFailureHandlingMode = 'fail' | 'warn' | 'skip';
 export interface SqliteConnectorOptions {
   readonly databaseFilePath: string;
   readonly topicPrefix: string;
+  /** Distinguishes independent captures that publish to the same topic prefix. */
+  readonly captureId?: string;
+  /** Adopt the old shared log when resuming an existing checkpoint. */
+  readonly adoptLegacyLog?: boolean;
   readonly topicNamingStrategy?: TopicNamingStrategy;
   readonly snapshotMode?: SqliteSnapshotMode;
   readonly cdcLogBatchSize?: number;
@@ -26,6 +30,8 @@ export interface SqliteConnectorOptions {
 export interface NormalizedSqliteConnectorOptions {
   readonly databaseFilePath: string;
   readonly topicPrefix: string;
+  readonly captureId: string | null;
+  readonly adoptLegacyLog: boolean;
   readonly topicNamingStrategy: TopicNamingStrategy;
   readonly snapshotMode: SqliteSnapshotMode;
   readonly cdcLogBatchSize: number;
@@ -50,6 +56,12 @@ export function normalizeSqliteOptions(options: SqliteConnectorOptions): Normali
   }
   if (typeof options.topicPrefix !== 'string' || options.topicPrefix.trim().length === 0) {
     throw new ConfigurationError('topicPrefix must be a non-empty string');
+  }
+  if (options.captureId !== undefined && (typeof options.captureId !== 'string' || !options.captureId.trim())) {
+    throw new ConfigurationError('captureId must be a non-empty string');
+  }
+  if (options.adoptLegacyLog !== undefined && typeof options.adoptLegacyLog !== 'boolean') {
+    throw new ConfigurationError('adoptLegacyLog must be a boolean');
   }
   if (options.tableIncludeList !== undefined && options.tableExcludeList !== undefined) {
     throw new ConfigurationError('tableIncludeList and tableExcludeList cannot both be set');
@@ -89,6 +101,8 @@ export function normalizeSqliteOptions(options: SqliteConnectorOptions): Normali
   return Object.freeze({
     databaseFilePath: options.databaseFilePath,
     topicPrefix: options.topicPrefix,
+    captureId: options.captureId ?? null,
+    adoptLegacyLog: options.adoptLegacyLog ?? false,
     topicNamingStrategy: options.topicNamingStrategy ?? new SchemaTopicNamingStrategy({ topicPrefix: options.topicPrefix }),
     snapshotMode,
     cdcLogBatchSize,

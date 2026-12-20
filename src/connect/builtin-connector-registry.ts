@@ -1,5 +1,5 @@
+import { optionalDependency } from '../core/optional-dependency.js';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { ConfigDefinition, ConfigValidators, type ConfigFieldDefinition, type ConfigValue, type Configuration } from '../config/configuration.js';
 import { EJSON } from 'bson';
 import type { KafkaConfig } from 'kafkajs';
@@ -55,7 +55,7 @@ import { ElasticsearchSinkConnector } from '../elasticsearch/sink-connector.js';
 import { CockroachDbSourceConnector } from '../cockroachdb/source-connector.js';
 import type { CockroachDbConnectorOptions } from '../cockroachdb/config.js';
 
-const mongoKeyStore = createRequire(import.meta.url)('jks-js') as typeof import('jks-js');
+const mongoKeyStore = optionalDependency<typeof import('jks-js')>('jks-js');
 
 const TOPIC_PREFIX: ConfigFieldDefinition = {
   ...stringField('topic.prefix', 'Topic prefix used to name emitted topics.', true),
@@ -271,7 +271,7 @@ const postgresDefinition = new ConfigDefinition([
   { name: 'slot.name', type: 'string', defaultValue: 'debezium', validator: ConfigValidators.nonEmptyString, importance: 'high', documentation: 'Logical replication slot name.' },
   booleanField('slot.drop.on.stop', 'Drop the logical replication slot after an orderly connector stop.', false),
   { name: 'slot.failover', type: 'boolean', defaultValue: false, importance: 'low', documentation: 'Create a failover-enabled logical replication slot.' },
-  { name: 'offset.mismatch.strategy', type: 'string', defaultValue: 'no_validation', allowedValues: ['no_validation', 'trust_offset', 'trust_slot', 'trust_greater_lsn'], importance: 'low', documentation: 'Choose how the stored source offset is reconciled with the PostgreSQL replication slot position.' },
+  { name: 'offset.mismatch.strategy', type: 'string', defaultValue: 'trust_offset', allowedValues: ['no_validation', 'trust_offset', 'trust_slot', 'trust_greater_lsn'], importance: 'medium', documentation: 'Choose how the stored source offset is reconciled with the PostgreSQL replication slot position.' },
   { name: 'slot.stream.params', type: 'string', importance: 'low', documentation: 'Semicolon-separated logical decoding plugin parameters in key=value form.' },
   { name: 'slot.max.retries', type: 'int', defaultValue: 6, validator: ConfigValidators.range({ min: 0 }), importance: 'low', documentation: 'Maximum retries when starting a PostgreSQL replication stream.' },
   { name: 'slot.retry.delay.ms', type: 'long', defaultValue: 10000, validator: ConfigValidators.range({ min: 0 }), importance: 'low', documentation: 'Delay between PostgreSQL replication stream start retries.' },
@@ -400,6 +400,8 @@ const sqliteDefinition = new ConfigDefinition([
   sourceTaskBatchConfigurationField,
   ...topicNamingConfigurationFields(TopicNamingStrategyClassName.schema),
   stringField('database.file.path', 'Path to the SQLite database file.', true),
+  { name: 'capture.id', type: 'string', importance: 'medium', documentation: 'Distinguishes independent captures with the same topic prefix.' },
+  booleanField('adopt.legacy.log', 'Adopt the shared log when resuming an older SQLite capture.', false),
   { name: 'snapshot.mode', type: 'string', defaultValue: 'initial', allowedValues: ['initial', 'initial_only', 'always', 'no_data'], importance: 'high', documentation: 'Select whether SQLite rows are snapshotted before streaming.' },
   { name: 'cdc.log.batch.size', type: 'int', defaultValue: 1000, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Maximum change-log rows read in one streaming poll.' },
   { name: 'log.compaction.threshold', type: 'int', defaultValue: 10000, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Number of committed change-log rows retained before compaction.' },
@@ -736,6 +738,8 @@ export function createBuiltInConnectorRegistry(options: BuiltInConnectorRegistry
         return new SqliteSourceConnector({
           databaseFilePath: requiredString(parsed, 'database.file.path'),
           topicPrefix: requiredString(parsed, 'topic.prefix'),
+          ...(parsed.getString('capture.id') === undefined ? {} : { captureId: parsed.getString('capture.id')! }),
+          adoptLegacyLog: parsed.getBoolean('adopt.legacy.log') ?? false,
           topicNamingStrategy: createTopicNamingStrategyFromParsed(parsed, topicNamingStrategies, TopicNamingStrategyClassName.schema),
           snapshotMode: (parsed.getString('snapshot.mode') ?? 'initial') as 'initial' | 'initial_only' | 'always' | 'no_data',
           cdcLogBatchSize: parsed.getInt('cdc.log.batch.size') ?? 1000,

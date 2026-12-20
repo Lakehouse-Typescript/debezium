@@ -1,5 +1,5 @@
+import { optionalDependency } from '../core/optional-dependency.js';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import type { Client, ClientParams } from 'rabbitmq-stream-js-client';
 import type { JksResult } from 'jks-js';
 import type { ConnectorConfig } from '../connect/connector.js';
@@ -8,9 +8,8 @@ import { EngineChangeEvent, engineFormatSelectionFromConfig, type EngineFormatSe
 import type { RecordHeader, SourceRecord } from '../connect/record.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
 
-const require = createRequire(import.meta.url);
-const rabbitStream = require('rabbitmq-stream-js-client') as typeof import('rabbitmq-stream-js-client');
-const javaKeyStore = require('jks-js') as typeof import('jks-js');
+const rabbitStream = optionalDependency<typeof import('rabbitmq-stream-js-client')>('rabbitmq-stream-js-client');
+const javaKeyStore = optionalDependency<typeof import('jks-js')>('jks-js');
 
 export type RabbitMqStreamServerRecord = SourceRecord | EngineChangeEvent;
 

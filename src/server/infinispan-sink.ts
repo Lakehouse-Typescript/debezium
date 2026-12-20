@@ -1,12 +1,11 @@
-import { createRequire } from 'node:module';
+import { optionalDependency } from '../core/optional-dependency.js';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
 import { EngineChangeEvent, engineFormatSelectionFromConfig, type EngineFormatSelection, type EngineSerializationFormat } from '../engine/record-format.js';
 import type { SourceRecord } from '../connect/record.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
 
-const require = createRequire(import.meta.url);
-const infinispan = require('infinispan') as typeof import('infinispan');
+const infinispan = optionalDependency<typeof import('infinispan')>('infinispan');
 
 export type InfinispanServerRecord = SourceRecord | EngineChangeEvent;
 

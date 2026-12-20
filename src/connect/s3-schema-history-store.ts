@@ -1,13 +1,5 @@
-import {
-  BucketLocationConstraint,
-  CreateBucketCommand,
-  GetObjectCommand,
-  HeadBucketCommand,
-  NoSuchKey,
-  PutObjectCommand,
-  S3Client,
-  type S3ClientConfig,
-} from '@aws-sdk/client-s3';
+import { optionalDependency } from '../core/optional-dependency.js';
+import type { BucketLocationConstraint, S3Client, S3ClientConfig } from '@aws-sdk/client-s3';
 import type { ConnectorConfig } from './connector.js';
 import { ConnectDataError } from './data.js';
 import {
@@ -15,6 +7,8 @@ import {
   type SchemaHistoryRecord,
   type SchemaHistoryStore,
 } from './schema-history.js';
+
+const optionalAwsSdkClientS3 = optionalDependency<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3');
 
 export interface S3SchemaHistoryClient {
   headBucket(bucket: string): Promise<void>;
@@ -163,16 +157,16 @@ class AwsS3SchemaHistoryClient implements S3SchemaHistoryClient {
   private readonly client: S3Client;
 
   constructor(options: S3ClientConfig) {
-    this.client = new S3Client(options);
+    this.client = new optionalAwsSdkClientS3.S3Client(options);
   }
 
   async headBucket(bucket: string): Promise<void> {
-    await this.client.send(new HeadBucketCommand({ Bucket: bucket }));
+    await this.client.send(new optionalAwsSdkClientS3.HeadBucketCommand({ Bucket: bucket }));
   }
 
   async createBucket(bucket: string, region: string): Promise<void> {
     try {
-      await this.client.send(new CreateBucketCommand({
+      await this.client.send(new optionalAwsSdkClientS3.CreateBucketCommand({
         Bucket: bucket,
         ...(region === 'us-east-1' ? {} : {
           CreateBucketConfiguration: { LocationConstraint: region as BucketLocationConstraint },
@@ -185,16 +179,16 @@ class AwsS3SchemaHistoryClient implements S3SchemaHistoryClient {
 
   async getObject(bucket: string, key: string): Promise<string | null> {
     try {
-      const result = await this.client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+      const result = await this.client.send(new optionalAwsSdkClientS3.GetObjectCommand({ Bucket: bucket, Key: key }));
       return result.Body === undefined ? null : await result.Body.transformToString();
     } catch (error) {
-      if (error instanceof NoSuchKey || (errorName(error) === 'NotFound' && httpStatus(error) === 404)) return null;
+      if (error instanceof optionalAwsSdkClientS3.NoSuchKey || (errorName(error) === 'NotFound' && httpStatus(error) === 404)) return null;
       throw error;
     }
   }
 
   async putObject(bucket: string, key: string, body: string): Promise<void> {
-    await this.client.send(new PutObjectCommand({
+    await this.client.send(new optionalAwsSdkClientS3.PutObjectCommand({
       Bucket: bucket,
       Key: key,
       Body: body,
