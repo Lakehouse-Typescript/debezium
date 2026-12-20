@@ -1,6 +1,6 @@
 {
   "name": "debezium",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "TypeScript database change data capture with Debezium-compatible records and connectors.",
   "repository": {
     "type": "git",
@@ -115,59 +115,177 @@
   "scripts": {
     "clean": "node scripts/clean-dist.mjs",
     "build": "npm run clean && tsc -p tsconfig.json && node scripts/mark-bin-executable.mjs",
-    "build:package": "npm run clean && tsc -p tsconfig.json --sourceMap false --declarationMap false --inlineSources false && node scripts/mark-bin-executable.mjs",
+    "build:package": "npm run clean && tsc -p tsconfig.json --sourceMap false --declarationMap false --inlineSources false && node scripts/prepare-declarations.mjs && node scripts/mark-bin-executable.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test",
-    "prepack": "npm run build:package"
+    "prepack": "npm run build:package",
+    "test:clean-install": "npm run build:package && node scripts/verify-clean-install.mjs"
   },
   "dependencies": {
-    "@aws-sdk/client-kinesis": "^3.1189.0",
-    "@aws-sdk/client-s3": "^3.1189.0",
-    "@aws-sdk/client-sns": "^3.1189.0",
-    "@aws-sdk/client-sqs": "^3.1189.0",
-    "@aws-sdk/credential-providers": "^3.1189.0",
-    "@azure/event-hubs": "^6.0.4",
-    "@azure/identity": "^4.14.1",
-    "@azure/storage-blob": "^12.34.0",
-    "@bufbuild/protobuf": "^2.17.0",
-    "@elastic/elasticsearch": "~8.19.2",
-    "@google-cloud/pubsub": "^6.5.0",
-    "@nats-io/jetstream": "^3.5.0",
-    "@nats-io/transport-node": "^3.5.0",
-    "@opentelemetry/api": "^1.10.0",
-    "@qdrant/js-client-grpc": "^1.20.0",
-    "@types/mssql": "^12.3.2",
-    "@types/node": "^22.20.8",
-    "@types/oracledb": "^26.0.1",
-    "@types/pg": "^8.23.1",
-    "@vlasky/zongji": "^0.9.0",
-    "amqplib": "^2.4.4",
-    "avsc": "^5.7.9",
-    "bson": "^7.3.4",
-    "iconv-lite": "^0.7.3",
-    "infinispan": "^0.16.5",
-    "jks-js": "^1.1.7",
-    "kafkajs": "^2.2.4",
-    "mongodb": "^7.10.0",
-    "mssql": "^12.8.4",
-    "mysql2": "^3.26.6",
-    "oracledb": "^26.1.0",
-    "pg": "^8.23.1",
-    "pg-logical-replication": "^2.6.0",
-    "postgres-array": "^2.0.0",
-    "protobufjs": "^8.8.1",
-    "rabbitmq-stream-js-client": "^1.1.0",
-    "redis": "^6.4.0"
+    "@bufbuild/protobuf": ">=2.17.0",
+    "@opentelemetry/api": ">=1.10.0",
+    "@types/node": ">=22.20.8",
+    "avsc": ">=5.7.9",
+    "bson": ">=7.3.4",
+    "iconv-lite": ">=0.7.3",
+    "kafkajs": ">=2.2.4",
+    "postgres-array": ">=2.0.0",
+    "protobufjs": ">=8.8.1"
   },
   "peerDependencies": {
-    "pulsar-client": "^1.18.0"
+    "@aws-sdk/client-kinesis": ">=3.1189.0",
+    "@aws-sdk/client-s3": ">=3.1189.0",
+    "@aws-sdk/client-sns": ">=3.1189.0",
+    "@aws-sdk/client-sqs": ">=3.1189.0",
+    "@aws-sdk/credential-providers": ">=3.1189.0",
+    "@azure/event-hubs": ">=6.0.4",
+    "@azure/identity": ">=4.14.1",
+    "@azure/storage-blob": ">=12.34.0",
+    "@elastic/elasticsearch": ">=8.19.2",
+    "@google-cloud/pubsub": ">=6.5.0",
+    "@nats-io/jetstream": ">=3.5.0",
+    "@nats-io/nats-core": ">=3.5.0",
+    "@nats-io/transport-node": ">=3.5.0",
+    "@qdrant/js-client-grpc": ">=1.20.0",
+    "@types/mssql": ">=12.3.2",
+    "@types/oracledb": ">=26.0.1",
+    "@types/pg": ">=8.23.1",
+    "@vlasky/zongji": ">=0.9.0",
+    "amqplib": ">=2.4.4",
+    "infinispan": ">=0.16.5",
+    "jks-js": ">=1.1.7",
+    "mongodb": ">=7.10.0",
+    "mssql": ">=12.8.4",
+    "mysql2": ">=3.26.6",
+    "oracledb": ">=26.1.0",
+    "pg": ">=8.23.1",
+    "pg-logical-replication": ">=2.6.0",
+    "pulsar-client": ">=1.18.0",
+    "rabbitmq-stream-js-client": ">=1.1.0",
+    "redis": ">=6.4.0"
   },
   "peerDependenciesMeta": {
+    "@aws-sdk/client-kinesis": {
+      "optional": true
+    },
+    "@aws-sdk/client-s3": {
+      "optional": true
+    },
+    "@aws-sdk/client-sns": {
+      "optional": true
+    },
+    "@aws-sdk/client-sqs": {
+      "optional": true
+    },
+    "@aws-sdk/credential-providers": {
+      "optional": true
+    },
+    "@azure/event-hubs": {
+      "optional": true
+    },
+    "@azure/identity": {
+      "optional": true
+    },
+    "@azure/storage-blob": {
+      "optional": true
+    },
+    "@elastic/elasticsearch": {
+      "optional": true
+    },
+    "@google-cloud/pubsub": {
+      "optional": true
+    },
+    "@nats-io/jetstream": {
+      "optional": true
+    },
+    "@nats-io/nats-core": {
+      "optional": true
+    },
+    "@nats-io/transport-node": {
+      "optional": true
+    },
+    "@qdrant/js-client-grpc": {
+      "optional": true
+    },
+    "@types/mssql": {
+      "optional": true
+    },
+    "@types/oracledb": {
+      "optional": true
+    },
+    "@types/pg": {
+      "optional": true
+    },
+    "@vlasky/zongji": {
+      "optional": true
+    },
+    "amqplib": {
+      "optional": true
+    },
+    "infinispan": {
+      "optional": true
+    },
+    "jks-js": {
+      "optional": true
+    },
+    "mongodb": {
+      "optional": true
+    },
+    "mssql": {
+      "optional": true
+    },
+    "mysql2": {
+      "optional": true
+    },
+    "oracledb": {
+      "optional": true
+    },
+    "pg": {
+      "optional": true
+    },
+    "pg-logical-replication": {
+      "optional": true
+    },
     "pulsar-client": {
+      "optional": true
+    },
+    "rabbitmq-stream-js-client": {
+      "optional": true
+    },
+    "redis": {
       "optional": true
     }
   },
   "devDependencies": {
-    "typescript": "^7.0.2"
+    "@aws-sdk/client-kinesis": ">=3.1189.0",
+    "@aws-sdk/client-s3": ">=3.1189.0",
+    "@aws-sdk/client-sns": ">=3.1189.0",
+    "@aws-sdk/client-sqs": ">=3.1189.0",
+    "@aws-sdk/credential-providers": ">=3.1189.0",
+    "@azure/event-hubs": ">=6.0.4",
+    "@azure/identity": ">=4.14.1",
+    "@azure/storage-blob": ">=12.34.0",
+    "@elastic/elasticsearch": ">=8.19.2",
+    "@google-cloud/pubsub": ">=6.5.0",
+    "@nats-io/jetstream": ">=3.5.0",
+    "@nats-io/nats-core": ">=3.5.0",
+    "@nats-io/transport-node": ">=3.5.0",
+    "@qdrant/js-client-grpc": ">=1.20.0",
+    "@types/mssql": ">=12.3.2",
+    "@types/oracledb": ">=26.0.1",
+    "@types/pg": ">=8.23.1",
+    "@vlasky/zongji": ">=0.9.0",
+    "amqplib": ">=2.4.4",
+    "infinispan": ">=0.16.5",
+    "jks-js": ">=1.1.7",
+    "mongodb": ">=7.10.0",
+    "mssql": ">=12.8.4",
+    "mysql2": ">=3.26.6",
+    "oracledb": ">=26.1.0",
+    "pg": ">=8.23.1",
+    "pg-logical-replication": ">=2.6.0",
+    "rabbitmq-stream-js-client": ">=1.1.0",
+    "redis": ">=6.4.0",
+    "typescript": ">=7.0.2"
   }
 }
