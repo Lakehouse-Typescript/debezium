@@ -24,6 +24,10 @@
     "LICENSE"
   ],
   "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
@@ -113,6 +117,8 @@
     "logical-replication"
   ],
   "scripts": {
+    "lint": "npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
     "clean": "node scripts/clean-dist.mjs",
     "build": "npm run clean && tsc -p tsconfig.json && node scripts/mark-bin-executable.mjs",
     "build:package": "npm run clean && tsc -p tsconfig.json --sourceMap false --declarationMap false --inlineSources false && node scripts/prepare-declarations.mjs && node scripts/mark-bin-executable.mjs",
@@ -265,6 +271,7 @@
     "@azure/event-hubs": ">=6.0.4",
     "@azure/identity": ">=4.14.1",
     "@azure/storage-blob": ">=12.34.0",
+    "@babel/parser": ">=7.29.21",
     "@elastic/elasticsearch": ">=8.19.2",
     "@google-cloud/pubsub": ">=6.5.0",
     "@nats-io/jetstream": ">=3.5.0",
