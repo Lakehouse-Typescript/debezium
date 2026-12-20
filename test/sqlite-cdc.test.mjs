@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { MemorySourceOffsetStore, SourceWorker, SqliteSourceConnector } from '../dist/index.js';
+import { MemorySourceOffsetStore, SourceWorker, SqliteSourceConnector, stringifyJson } from '../dist/index.js';
+import { EngineOffsetCommitStore } from '../dist/engine/offset-commit-policy.js';
 
 async function databaseFixture() {
   const directory = await mkdtemp(join(tmpdir(), 'debezium-sqlite-'));
@@ -45,6 +46,238 @@ function operation(record) {
   if (record.value === null) return 'tombstone';
   return record.valueSchema?.field('op') === undefined ? 'schema' : record.value.get('op');
 }
+
+test('SQLite emits nested row fields in JSON', async () => {
+  const fixture = await databaseFixture();
+  const offsets = new MemorySourceOffsetStore();
+  const rows = [];
+  try {
+    await workerFor(fixture.path, offsets, {
+      async writeBatch(records) {
+        for (const record of records) {
+          if (operation(record) === 'r') rows.push(JSON.parse(stringifyJson(record.value)).after);
+        }
+      },
+    }, { snapshotMode: 'initial_only' }).run();
+    assert.deepEqual(rows, [
+      { id: 1, name: 'one' }, { id: 2, name: 'two' }, { id: 3, name: 'three' },
+    ]);
+  } finally {
+    await offsets.close();
+    await fixture.close();
+  }
+});
+
+test('SQLite rejects numeric values that would lose integer precision', async () => {
+  const fixture = await databaseFixture();
+  const offsets = new MemorySourceOffsetStore();
+  try {
+    fixture.database.exec(`
+      CREATE TABLE amounts (id INTEGER PRIMARY KEY, amount NUMERIC);
+      INSERT INTO amounts VALUES (1, 9007199254740993);
+    `);
+    await assert.rejects(workerFor(fixture.path, offsets, {
+      async writeBatch() {},
+    }, { snapshotMode: 'initial_only' }).run(), /amount exceeds the exact number range/);
+  } finally {
+    await offsets.close();
+    await fixture.close();
+  }
+});
+
+test('SQLite retains the log when a buffered checkpoint cannot be flushed', async () => {
+  const fixture = await databaseFixture();
+  const backing = new MemorySourceOffsetStore();
+  const failure = new Error('checkpoint unavailable');
+  const commitBatch = backing.commitBatch.bind(backing);
+  backing.commitBatch = async () => { throw failure; };
+  const offsets = new EngineOffsetCommitStore(backing, { performCommit: () => false });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error('Capture timed out')), 8000);
+  let running;
+  try {
+    running = workerFor(fixture.path, offsets, {
+      async writeBatch() {},
+    }, { snapshotMode: 'no_data', logCompactionThreshold: 1 }).run({ signal: controller.signal });
+    void running.catch(() => undefined);
+    while (fixture.database.prepare(
+      "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger' AND name GLOB '__debezium_cdc_*'",
+    ).get().count === 0) {
+      controller.signal.throwIfAborted();
+      await delay(10);
+    }
+    fixture.database.exec("INSERT INTO items VALUES (4, 'four')");
+    await assert.rejects(running, failure);
+    const { log_table: log } = fixture.database.prepare(
+      'SELECT log_table FROM _debezium_cdc_capture_state',
+    ).get();
+    assert.equal(fixture.database.prepare('SELECT COUNT(*) AS count FROM "' + log + '"').get().count, 1);
+    assert.equal(await backing.getOffset({ server: 'app' }), null);
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+    await running?.catch(() => undefined);
+    backing.commitBatch = commitBatch;
+    await offsets.close();
+    await backing.close();
+    await fixture.close();
+  }
+});
+
+test('independent SQLite captures keep their own logs and filters', async () => {
+  const fixture = await databaseFixture();
+  fixture.database.exec("CREATE TABLE other (id INTEGER PRIMARY KEY, name TEXT)");
+  const fastOffsets = new MemorySourceOffsetStore();
+  const slowOffsets = new MemorySourceOffsetStore();
+  const fast = new AbortController();
+  const slow = new AbortController();
+  const timeout = setTimeout(() => {
+    fast.abort(new Error('Capture timed out'));
+    slow.abort(new Error('Capture timed out'));
+  }, 8000);
+  let releaseSlow;
+  const held = new Promise(resolve => { releaseSlow = resolve; });
+  let fastReceived;
+  const received = new Promise(resolve => { fastReceived = resolve; });
+  const slowRows = [];
+  let fastRun;
+  let slowRun;
+  try {
+    fastRun = workerFor(fixture.path, fastOffsets, {
+      async writeBatch(records) {
+        if (records.some(record => operation(record) === 'c')) {
+          fastReceived();
+          setImmediate(() => fast.abort());
+        }
+      },
+    }, { snapshotMode: 'no_data', captureId: 'fast', tableIncludeList: ['items'], logCompactionThreshold: 1 })
+      .run({ signal: fast.signal });
+    slowRun = workerFor(fixture.path, slowOffsets, {
+      async writeBatch(records) {
+        for (const record of records) {
+          if (operation(record) === 'c') {
+            await held;
+            slowRows.push(record.key.get('id'));
+            setImmediate(() => slow.abort());
+          }
+        }
+      },
+    }, { snapshotMode: 'no_data', captureId: 'slow', tableIncludeList: ['items'], logCompactionThreshold: 1 })
+      .run({ signal: slow.signal });
+    void fastRun.catch(() => undefined);
+    void slowRun.catch(() => undefined);
+    while (fixture.database.prepare(
+      "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger' AND name GLOB '__debezium_cdc_*'",
+    ).get().count < 6) {
+      fast.signal.throwIfAborted();
+      await delay(10);
+    }
+    fixture.database.exec("INSERT INTO items VALUES (4, 'four')");
+    await received;
+    await fastRun;
+    releaseSlow();
+    await slowRun;
+    assert.deepEqual(slowRows, [4n]);
+    assert.equal(fixture.database.prepare('SELECT COUNT(*) AS count FROM _debezium_cdc_capture_state').get().count, 2);
+  } finally {
+    clearTimeout(timeout);
+    releaseSlow();
+    fast.abort();
+    slow.abort();
+    await Promise.allSettled([fastRun, slowRun]);
+    await fastOffsets.close();
+    await slowOffsets.close();
+    await fixture.close();
+  }
+});
+
+test('SQLite detects schema changes while a capture is stopped', async () => {
+  const fixture = await databaseFixture();
+  const offsets = new MemorySourceOffsetStore();
+  try {
+    await workerFor(fixture.path, offsets, { async writeBatch() {} }, { snapshotMode: 'initial_only' }).run();
+    fixture.database.exec('ALTER TABLE items RENAME COLUMN name TO title');
+    await assert.rejects(
+      workerFor(fixture.path, offsets, { async writeBatch() {} }).run(),
+      /capture schema changed while stopped/,
+    );
+  } finally {
+    await offsets.close();
+    await fixture.close();
+  }
+});
+
+test('SQLite requires explicit ownership when adopting a shared log', async () => {
+  const fixture = await databaseFixture();
+  const offsets = new MemorySourceOffsetStore();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error('Capture timed out')), 8000);
+  let running;
+  try {
+    fixture.database.exec(`
+      CREATE TABLE _debezium_cdc_log (
+        change_id INTEGER PRIMARY KEY AUTOINCREMENT, table_name TEXT NOT NULL,
+        operation TEXT NOT NULL, old_row_data TEXT, new_row_data TEXT, committed_at INTEGER NOT NULL
+      );
+      INSERT INTO _debezium_cdc_log VALUES
+        (1, 'items', 'c', NULL, '{"id":{"$debezium_integer":"4"},"name":"four"}', 1700000000000);
+      CREATE TRIGGER __debezium_cdc_111111111111111111111111_ai AFTER INSERT ON items
+      BEGIN SELECT 1; END;
+    `);
+    await offsets.commit({ server: 'app' }, { change_id: 0n, snapshot: 'false' });
+    await assert.rejects(workerFor(fixture.path, offsets, { async writeBatch() {} }).run(), /adoptLegacyLog/);
+    const rows = [];
+    running = workerFor(fixture.path, offsets, {
+      async writeBatch(records) {
+        for (const record of records) {
+          if (operation(record) === 'c') {
+            rows.push(record.key.get('id'));
+            setImmediate(() => controller.abort());
+          }
+        }
+      },
+    }, { adoptLegacyLog: true }).run({ signal: controller.signal });
+    await running;
+    assert.deepEqual(rows, [4n]);
+    assert.equal(fixture.database.prepare(
+      "SELECT COUNT(*) AS count FROM sqlite_master WHERE name = '__debezium_cdc_111111111111111111111111_ai'",
+    ).get().count, 0);
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+    await running?.catch(() => undefined);
+    await offsets.close();
+    await fixture.close();
+  }
+});
+
+test('SQLite rejects concurrent owners of the same capture', async () => {
+  const fixture = await databaseFixture();
+  const offsets = new MemorySourceOffsetStore();
+  const otherOffsets = new MemorySourceOffsetStore();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error('Capture timed out')), 8000);
+  let running;
+  try {
+    running = workerFor(fixture.path, offsets, { async writeBatch() {} }, { snapshotMode: 'no_data' })
+      .run({ signal: controller.signal });
+    void running.catch(() => undefined);
+    while (fixture.database.prepare(
+      "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger' AND name GLOB '__debezium_cdc_*'",
+    ).get().count === 0) {
+      controller.signal.throwIfAborted();
+      await delay(10);
+    }
+    await assert.rejects(workerFor(fixture.path, otherOffsets, { async writeBatch() {} }).run(), /already in use/);
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+    await running?.catch(() => undefined);
+    await offsets.close();
+    await otherOffsets.close();
+    await fixture.close();
+  }
+});
 
 test('SQLite snapshots consistently and streams changes made during the snapshot', async () => {
   const fixture = await databaseFixture();

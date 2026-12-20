@@ -9,8 +9,11 @@ import {
   CheckpointError,
   ConfigurationError,
   FileOffsetStore,
+  JsonConverter,
   MemoryOffsetStore,
   SinkError,
+  Schema,
+  Struct,
   normalizePostgresOptions,
   stringifyJson,
 } from '../dist/index.js';
@@ -70,6 +73,16 @@ test('rejects unsafe or contradictory connector options', () => {
   }), ConfigurationError);
 });
 
+test('PostgreSQL resumes from the saved offset by default', () => {
+  const options = normalizePostgresOptions({
+    connection: { database: 'app' },
+    slotName: 'app_slot',
+    publicationName: 'app_publication',
+    topicPrefix: 'app',
+  });
+  assert.equal(options.offsetMismatchStrategy, 'trust_offset');
+});
+
 test('serializes BigInt, dates, and bytes as stable JSON values', () => {
   const encoded = stringifyJson({
     lsn: 9_007_199_254_740_993n,
@@ -84,6 +97,35 @@ test('serializes BigInt, dates, and bytes as stable JSON values', () => {
     circular.self = circular;
     stringifyJson(circular);
   }, SinkError);
+});
+
+test('serializes nested Connect structs as row fields', () => {
+  const rowSchema = Schema.struct([{ name: 'id', schema: Schema.INT64_SCHEMA }]);
+  const row = new Struct(rowSchema).put('id', 9_007_199_254_740_993n);
+  const envelope = Schema.struct([{ name: 'after', schema: rowSchema }]);
+  assert.equal(stringifyJson(new Struct(envelope).put('after', row)),
+    '{"after":{"id":9007199254740993}}');
+});
+
+test('converts nested Connect structs to plain JSON with exact integers', () => {
+  const rowSchema = Schema.struct([
+    { name: 'id', schema: Schema.INT64_SCHEMA },
+    { name: 'name', schema: Schema.STRING_SCHEMA },
+  ]);
+  const row = new Struct(rowSchema).put('id', 9_007_199_254_740_993n).put('name', 'tea');
+  const envelope = Schema.struct([{ name: 'after', schema: rowSchema }]);
+  const value = new Struct(envelope).put('after', row);
+  const converter = new JsonConverter({ schemasEnable: false });
+
+  for (const schema of [null, envelope]) {
+    const bytes = converter.fromConnectData('inventory', schema, value);
+    assert.equal(Buffer.from(bytes).toString('utf8'), '{"after":{"id":9007199254740993,"name":"tea"}}');
+    assert.deepEqual(converter.toConnectData('inventory', bytes), {
+      schema: null, value: { after: { id: 9_007_199_254_740_993n, name: 'tea' } },
+    });
+  }
+  assert.equal(converter.fromConnectData('inventory', null, null), null);
+  assert.deepEqual(converter.toConnectData('inventory', null), { schema: null, value: null });
 });
 
 test('memory offset store keeps independent checkpoint copies', async () => {
