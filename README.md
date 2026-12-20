@@ -1,6 +1,9 @@
 # Debezium for TypeScript
 
-A TypeScript toolkit for database change data capture. It provides Debezium-compatible records, source connectors, Connect-style workers, an embedded Engine, and a Server that sends records to a sink.
+An independent TypeScript toolkit for database change data capture. It provides Debezium-compatible records, source connectors, Connect-style workers, an embedded Engine, and a Server that sends records to a sink. The upstream Debezium project is maintained separately.
+
+[Quick start](#quick-start) · [Guides](#documentation) · [Development](#development) · [License](#license)
+
 
 ## Quick start
 
@@ -9,6 +12,52 @@ Use Node.js 22.15 or later.
 ```sh
 npm install debezium
 ```
+
+SQLite and the embedded Engine work with this installation. For PostgreSQL
+capture, install its clients alongside the package.
+
+```sh
+npm install debezium pg pg-logical-replication
+```
+
+See the [installation guide](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/installation.md)
+for the clients used by each connector and sink.
+
+### SQLite
+
+Save this as `sqlite-capture.mjs` to capture changes from a local database.
+
+```js
+import { DatabaseSync } from 'node:sqlite';
+import { DebeziumEngine } from 'debezium/engine';
+import { SqliteSourceConnector } from 'debezium/sqlite';
+import { FileSourceOffsetStore } from 'debezium/connect';
+
+const db = new DatabaseSync('./app.db');
+db.exec(`CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL);
+  INSERT OR IGNORE INTO orders VALUES (1, 12);`);
+db.close();
+
+const offsets = await FileSourceOffsetStore.open('./capture-offsets.json');
+const engine = DebeziumEngine.builder({
+  connector: new SqliteSourceConnector({ databaseFilePath: './app.db', topicPrefix: 'app' }),
+  offsets,
+}).notifying((record) => {
+  console.log(record.topic, record.value?.get?.('op') ?? 'tombstone');
+}).build();
+
+const stop = () => { void engine.stop(); };
+process.once('SIGINT', stop);
+try {
+  await engine.run();
+} finally {
+  process.off('SIGINT', stop);
+}
+```
+
+Run `node sqlite-capture.mjs`. In another terminal, insert a row into `app.db` to see a change event. The first run emits snapshot records and then follows changes. Press Ctrl+C to stop and run it again to resume from the saved offset.
+
+### PostgreSQL
 
 The `debezium-ts` command captures PostgreSQL changes and writes them to a local JSON Lines file. First, prepare PostgreSQL with the [PostgreSQL setup guide](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/postgresql.md#postgresql-setup).
 
@@ -60,6 +109,7 @@ Built-in sinks include Kafka, JDBC databases, MongoDB, Elasticsearch, Redis Stre
 ## Documentation
 
 - [All guides](https://github.com/Lakehouse-Typescript/debezium/tree/main/docs)
+- [Installation](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/installation.md)
 - [Source connectors](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/source-connectors.md)
 - [Checkpoints and schema history](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/storage.md)
 - [Event formats and topic names](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/data-format-and-routing.md)
@@ -73,6 +123,17 @@ Import a connector or API from the package root or a focused subpath, such as `d
 ```ts
 import { DebeziumEngine } from 'debezium/engine';
 import { PostgresSourceConnector } from 'debezium/postgres';
+```
+
+## Development
+
+Build and check the package from a local checkout.
+
+```sh
+npm install
+npm run build
+npm run typecheck
+npm test
 ```
 
 ## License

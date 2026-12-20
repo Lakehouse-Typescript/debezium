@@ -32,7 +32,7 @@ The CockroachDB connector reads changefeeds through sinkless SQL streaming or Ka
 
 ## SQLite source connector
 
-The SQLite connector uses Node's built-in node:sqlite API. It enables WAL mode, installs AFTER INSERT, AFTER UPDATE, and AFTER DELETE triggers on captured tables, and writes each row change to _debezium_cdc_log in the same transaction as the application change. The connector takes an initial snapshot from a consistent SQLite read transaction, then streams log rows by their monotonically increasing change_id. Committed log rows are compacted as the connector advances.
+The SQLite connector uses Node's built-in node:sqlite API. It enables WAL mode and installs AFTER INSERT, AFTER UPDATE, and AFTER DELETE triggers on captured tables. Each capture writes changes to its own log in the application transaction. An initial snapshot uses a consistent read transaction, then the connector streams rows by their increasing change_id. Log rows are compacted after the checkpoint is flushed.
 
 ```ts
 import { SqliteSourceConnector } from 'debezium/sqlite';
@@ -47,7 +47,15 @@ const connector = new SqliteSourceConnector({
 });
 ```
 
-snapshotMode accepts initial (default), initial_only, always, and no_data. Table filters match SQLite table names; column filters match table.column names. The connector emits the standard Debezium envelope, uses table primary keys for event keys, produces delete tombstones by default, and publishes table schema changes to the topic prefix. SQLite column affinities map to Connect INT64, FLOAT64, STRING, and BYTES values. Configure eventConvertingFailureHandlingMode as fail, warn, or skip to select how affinity mismatches are handled.
+snapshotMode accepts initial (default), initial_only, always, and no_data. Table filters match SQLite table names, and column filters match table.column names. The connector emits the standard Debezium envelope, uses table primary keys for event keys, and produces delete tombstones by default. SQLite column affinities map to Connect INT64, FLOAT64, STRING, and BYTES values. INT64 values are bigint. Use INTEGER or TEXT for exact large integers in NUMERIC columns, which otherwise exceed the range of FLOAT64. Configure eventConvertingFailureHandlingMode as fail, warn, or skip to select how affinity mismatches are handled.
+
+The SQLite task's `poll()` waits for a batch or cancellation. After a batch is returned, mark its records processed and call `commit()` before polling again. The Engine and Connect worker handle this sequence automatically. Use `stringifyJson` to serialize records containing bigint values.
+
+Each topic prefix identifies a capture by default. Set `captureId` to run independent captures with the same prefix, and keep that value with the corresponding offset store. A capture has one active owner at a time. Its log and triggers remain in the database while it is stopped so it can resume.
+
+When upgrading a capture that used the shared `_debezium_cdc_log`, stop the old connector and set `adoptLegacyLog: true` for the capture that owns that log. Only one capture can adopt it. The Connect settings are `capture.id` and `adopt.legacy.log`.
+
+If the captured schema or table list changes while the connector is stopped, resume checks fail with a clear error. Use `snapshotMode: 'always'` to establish a fresh snapshot. A table created while capture is running can contain changes made before its triggers are installed, so the connector also requests a fresh snapshot in that case.
 
 ## SQL Server source connector
 

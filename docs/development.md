@@ -23,3 +23,19 @@ npm test
 ```
 
 Set `DEBEZIUM_TEST_POSTGRES_PORT` and `DEBEZIUM_TEST_POSTGRES_PASSWORD` when needed. The tests create uniquely named objects and remove them after capture.
+
+To include MySQL integration tests, use a server with `log_bin` enabled,
+`binlog_format=ROW`, and `binlog_row_image=FULL`. The test user needs permission
+to create and drop databases, read the binlog, and acquire the initial snapshot
+lock.
+
+```sh
+DEBEZIUM_TEST_MYSQL_HOST=localhost \
+DEBEZIUM_TEST_MYSQL_USER=debezium \
+DEBEZIUM_TEST_MYSQL_PASSWORD=replace-me \
+npm test
+```
+
+Set `DEBEZIUM_TEST_MYSQL_PORT` for a nondefault port. These tests create and
+remove a uniquely named database, then verify snapshot, streaming, restart,
+and partial-transaction replay behavior.

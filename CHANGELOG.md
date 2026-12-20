@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Added isolated SQLite capture logs, capture identifiers, single-owner locks, explicit adoption of legacy logs, and safe offset-based log compaction.
+- Added SQLite checks for schema changes during restart and integer precision, with focused tests for concurrent captures and checkpoint failures.
+- Made connector clients load when their connector is used, so installations can use SQLite or the Engine without installing every database and sink client.
+- Added a clean-install package check for runtime imports and strict TypeScript declarations when optional clients are absent.
+
 ## 0.2.0
 
 - Added the JDBC sink connector with PostgreSQL, MySQL/MariaDB, SQL Server, and Oracle providers, key modes, field filters, transactional sink batches, and insert, upsert, update, delete, and truncate handling.
