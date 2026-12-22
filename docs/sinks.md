@@ -67,6 +67,8 @@ Configure `connection.cloud.id` instead of `connection.url` for Elastic Cloud. B
 
 The KafkaJS Server sink and source writer accept producer interceptors through `KafkaProducerInterceptorRegistry`. Configure `debezium.sink.kafka.producer.interceptor.classes=io.debezium.tracing.DebeziumTracingProducerInterceptor` to read trace context from Kafka headers and publish traced records.
 
+The sink splits large batches using an estimated 900 KiB send limit. Set `debezium.sink.kafka.batch.max.bytes` or the `maxBatchBytes` option to tune it for your broker. The estimate includes keys, values, headers, and framing. An individual record larger than the limit is sent on its own. Source records are acknowledged after all sends succeed, so a partial failure can replay records already delivered.
+
 ### Redis Streams
 
 The Redis sink writes events to Redis Streams. Set `debezium.sink.type` to `redis` and configure `debezium.sink.redis.address` as a `host:port` pair. `debezium.sink.redis.message.format` selects `compact` entries (the serialized key as the field name and value as the field value) or `extended` entries with `key`, `value`, and uppercase header fields. It supports Redis Cluster mode, TLS, replica acknowledgement with `wait.enabled`, heartbeat filtering, bounded batch retries, and memory-aware backpressure using Redis `INFO MEMORY`.

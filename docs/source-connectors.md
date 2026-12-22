@@ -34,6 +34,8 @@ The CockroachDB connector reads changefeeds through sinkless SQL streaming or Ka
 
 The SQLite connector uses Node's built-in node:sqlite API. It enables WAL mode and installs AFTER INSERT, AFTER UPDATE, and AFTER DELETE triggers on captured tables. Each capture writes changes to its own log in the application transaction. An initial snapshot uses a consistent read transaction, then the connector streams rows by their increasing change_id. Log rows are compacted after the checkpoint is flushed.
 
+Enable `PRAGMA recursive_triggers = ON` on each application connection that uses `INSERT OR REPLACE`. SQLite then invokes the delete trigger for the replaced row, and capture emits its delete and insert events. The connector waits asynchronously for application write transactions to finish before reconciling capture state.
+
 ```ts
 import { SqliteSourceConnector } from 'debezium/sqlite';
 
@@ -47,7 +49,7 @@ const connector = new SqliteSourceConnector({
 });
 ```
 
-snapshotMode accepts initial (default), initial_only, always, and no_data. Table filters match SQLite table names, and column filters match table.column names. The connector emits the standard Debezium envelope, uses table primary keys for event keys, and produces delete tombstones by default. SQLite column affinities map to Connect INT64, FLOAT64, STRING, and BYTES values. INT64 values are bigint. Use INTEGER or TEXT for exact large integers in NUMERIC columns, which otherwise exceed the range of FLOAT64. Configure eventConvertingFailureHandlingMode as fail, warn, or skip to select how affinity mismatches are handled.
+snapshotMode accepts initial (default), initial_only, always, and no_data. Table filters match SQLite table names, and column filters match table.column names. The connector emits the standard Debezium envelope, uses table primary keys for event keys, and produces delete tombstones by default. SQLite column affinities map to Connect INT64, FLOAT64, STRING, and BYTES values. DATE, DATETIME, TIMESTAMP, and TIME columns use STRING values. INT64 values are bigint. Use INTEGER or TEXT for exact large integers in NUMERIC columns. Configure eventConvertingFailureHandlingMode as fail, warn, or skip to select how affinity mismatches are handled.
 
 The SQLite task's `poll()` waits for a batch or cancellation. After a batch is returned, mark its records processed and call `commit()` before polling again. The Engine and Connect worker handle this sequence automatically. Use `stringifyJson` to serialize records containing bigint values.
 
@@ -55,7 +57,19 @@ Each topic prefix identifies a capture by default. Set `captureId` to run indepe
 
 When upgrading a capture that used the shared `_debezium_cdc_log`, stop the old connector and set `adoptLegacyLog: true` for the capture that owns that log. Only one capture can adopt it. The Connect settings are `capture.id` and `adopt.legacy.log`.
 
-If the captured schema or table list changes while the connector is stopped, resume checks fail with a clear error. Use `snapshotMode: 'always'` to establish a fresh snapshot. A table created while capture is running can contain changes made before its triggers are installed, so the connector also requests a fresh snapshot in that case.
+The default `schemaChangeMode: 'snapshot'` reconciles changed tables while
+capture is running or when it resumes. Set `schemaChangeMode: 'fail'` to
+coordinate schema changes with a fresh `snapshotMode: 'always'` run. The
+Connect setting is `schema.change.mode`.
+
+Reconciliation preserves queued events with their original schemas, emits a
+schema event, and stages a snapshot of each affected table in the capture
+log. Delivery resumes from the last acknowledged change ID after a restart.
+Tables that were dropped or recreated also emit a drop event so downstream
+consumers can clear their previous state. Consumers should apply snapshot
+records as upserts. The table snapshot is taken in a write transaction, so
+large tables can temporarily delay application writes. Changes made before
+capture triggers were installed are represented by the current table state.
 
 ## SQL Server source connector
 
@@ -169,6 +183,8 @@ const connector = new MySqlSourceConnector({
 ~~~
 
 Use **MariaDbSourceConnector** from **debezium/mariadb** for MariaDB. The first run takes a consistent snapshot by default, then streams from its captured binlog position. Snapshot records use the Debezium `read` operation and carry resumable snapshot markers. Later runs resume from the last acknowledged snapshot marker, GTID set, or binlog file and position. `snapshotMode` accepts `initial` (default), `initial_only`, `always`, `no_data`, `when_needed`, `recovery`, and `never`; `initial_only` completes the snapshot and stops, while `always` takes a fresh snapshot at each start. `when_needed` snapshots on first startup and refreshes from a new consistent position if the saved position has been purged. `recovery` uses the saved binlog position when available, or starts from the current position for a new connector, without taking a data snapshot. Set `ignoreGtidOnRecovery: true` to resume from the saved binlog file and position instead of its GTID set. `never` is an alias for `no_data`. Set `provideTransactionMetadata: true` to emit BEGIN/END records to `<topicPrefix>.transaction` and transaction blocks on change events. Schema-change records are enabled by default and use `<topicPrefix>`; set `includeSchemaChanges: false` or `include.schema.changes=false` to disable them. Snapshot table schemas and recognized `CREATE`, `ALTER`, `DROP`, and database DDL records include source and table metadata. Tune `snapshotFetchSize` to control rows fetched per query. Each committed binlog transaction is sent as a batch through the shared engine, server, or Connect source worker APIs.
+
+The connector retries transient binlog disconnects from the last queued transaction boundary. Configure `reconnect.initialDelayMs`, `reconnect.maxDelayMs`, and `reconnect.maxRetries` to control backoff. The defaults are 1 second, 30 seconds, and unlimited retries.
 
 Enable incremental snapshots with a fully qualified signal table. The table contains `id`, `type`, and `data` columns, and its changes are read from the binlog:
 

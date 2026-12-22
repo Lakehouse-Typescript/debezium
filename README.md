@@ -43,7 +43,9 @@ const engine = DebeziumEngine.builder({
   connector: new SqliteSourceConnector({ databaseFilePath: './app.db', topicPrefix: 'app' }),
   offsets,
 }).notifying((record) => {
-  console.log(record.topic, record.value?.get?.('op') ?? 'tombstone');
+  const operation = record.value === null ? 'tombstone'
+    : record.valueSchema?.field('op') ? record.value.get('op') : 'schema';
+  console.log(record.topic, operation);
 }).build();
 
 const stop = () => { void engine.stop(); };
@@ -114,6 +116,7 @@ Built-in sinks include Kafka, JDBC databases, MongoDB, Elasticsearch, Redis Stre
 - [Checkpoints and schema history](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/storage.md)
 - [Event formats and topic names](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/data-format-and-routing.md)
 - [Record transformations](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/transformations.md)
+- [Schema Registry converters](docs/schema-registry.md)
 - [Development](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/development.md)
 
 ## Package entry points
