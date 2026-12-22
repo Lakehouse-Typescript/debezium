@@ -4,6 +4,7 @@ export {
   type SqliteConnectorOptions,
   type SqliteEventConvertingFailureHandlingMode,
   type SqliteSnapshotMode,
+  type SqliteSchemaChangeMode,
 } from './config.js';
 export {
   SqliteSourceConnector,

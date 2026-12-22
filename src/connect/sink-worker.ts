@@ -481,7 +481,6 @@ export class SinkWorker {
     if (!Array.isArray(records)) throw new ConnectDataError('Sink record source must provide an array of records');
     const batches = new Map<TaskRuntime, {
       records: SinkRecord[];
-      originals: SinkRecord[];
       positions: Map<string, SinkPartitionOffset>;
     }>();
     for (const record of records) {
@@ -497,7 +496,6 @@ export class SinkWorker {
       }
       const batch = batches.get(runtime) ?? {
         records: [] as SinkRecord[],
-        originals: [] as SinkRecord[],
         positions: new Map<string, SinkPartitionOffset>(),
       };
       let transformed: SinkRecord | null;
@@ -511,7 +509,6 @@ export class SinkWorker {
       }
       if (transformed !== null) {
         batch.records.push(transformed);
-        batch.originals.push(record);
       }
       const nextOffset = record.originalKafkaOffset + 1n;
       const previousPosition = batch.positions.get(key) ?? runtime.currentOffsets.get(key);
@@ -526,15 +523,8 @@ export class SinkWorker {
 
     await Promise.all([...batches.entries()].map(async ([runtime, batch]) => {
       if (batch.records.length > 0) {
-        try {
-          await this.withRetry(runtime, () => runtime.task.put(Object.freeze(batch.records)));
-        } catch (error) {
-          let tolerated = true;
-          for (const record of batch.originals) {
-            tolerated = await this.handleSinkRecordFailure(runtime, record, error, 'TASK_PUT') && tolerated;
-          }
-          if (!tolerated) throw error;
-        }
+        // A failed put may have written only part of the batch. Commit only after it succeeds.
+        await this.withRetry(runtime, () => runtime.task.put(Object.freeze(batch.records)));
       }
       for (const [key, position] of batch.positions) runtime.currentOffsets.set(key, position);
       if (batch.positions.size > 0) {
@@ -617,7 +607,7 @@ export class SinkWorker {
       }));
     }
     if (this.activeSignal.aborted || this.errorTolerance !== 'all') return false;
-    return stage === 'TRANSFORMATION' ? error instanceof Error : error instanceof RetriableConnectError;
+    return stage === 'TRANSFORMATION' && error instanceof Error;
   }
 
   private removeAssignment(partition: TopicPartition): void {

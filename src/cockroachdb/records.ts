@@ -95,7 +95,8 @@ export function createCockroachSourceRecords(
 ): readonly SourceRecord[] {
   const payload = payloadOf(value);
   const operation = operationCode(payload.op, payload.after, payload.before);
-  const updated = typeof payload.updated === 'string' ? payload.updated : null;
+  const updated = typeof payload.updated === 'string' ? payload.updated
+    : isRecord(payload.source) && typeof payload.source.ts_hlc === 'string' ? payload.source.ts_hlc : null;
   const processingTimestampMs = BigInt(Date.now());
   const eventTimes = eventTimestampValues(processingTimestampMs);
   const keyObject = parseKey(keyJson, schemas.table.primaryKey);

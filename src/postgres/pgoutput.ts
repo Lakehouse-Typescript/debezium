@@ -13,6 +13,7 @@ import {
   type PgoutputDataFormat,
 } from './config.js';
 import { normalizeLsn, quoteIdentifier, quoteReplicationLiteral } from './protocol.js';
+import { temporalPrecision } from './type-modifiers.js';
 import {
   postgresGeometryBinaryValue,
   postgresGeometryTextValue,
@@ -572,7 +573,7 @@ function textParser(
     case 3220:
       return normalizePostgresLsn;
     case 1700:
-      return (value) => decimalValue(value, decimalHandlingMode);
+      return (value) => decimalValue(value, decimalHandlingMode, numericScale(typeMod));
     case 790:
       return (value) => moneyTextValue(value, mappings, decimalHandlingMode, moneyFractionDigits);
     case 1082:
@@ -604,7 +605,7 @@ function textParser(
     case 700:
     case 701:
       return (value) => value === 'NaN' || value === 'Infinity' || value === '-Infinity'
-        ? value
+        ? Number(value)
         : fallback(value);
     case 1184:
       return (value) => value === 'infinity' || value === '-infinity'
@@ -1076,7 +1077,7 @@ function binaryValue(
     }
     case 1700: {
       const text = postgresNumericBinaryText(value);
-      return text === null ? value : decimalValue(text, decimalHandlingMode);
+      return text === null ? value : decimalValue(text, decimalHandlingMode, numericScale(typeMod));
     }
     case 21:
       return value.length === 2 ? value.readInt16BE() : value;
@@ -1104,9 +1105,9 @@ function binaryValue(
         `${value.readUInt32BE(0).toString(16)}/${value.readUInt32BE(4).toString(16)}`,
       );
     case 700:
-      return value.length === 4 ? finiteFloat(value.readFloatBE()) : value;
+      return value.length === 4 ? value.readFloatBE() : value;
     case 701:
-      return value.length === 8 ? finiteFloat(value.readDoubleBE()) : value;
+      return value.length === 8 ? value.readDoubleBE() : value;
     case 1082:
       if (value.length !== 4) return value;
       if (value.readInt32BE() === -2_147_483_648) return POSTGRES_DATE_NEGATIVE_INFINITY;
@@ -1601,6 +1602,12 @@ function decimalValue(value: string, mode: DecimalHandlingMode, targetScale?: nu
   return preciseDecimal(value, targetScale) ?? value;
 }
 
+function numericScale(typeMod: number): number | undefined {
+  if (typeMod < 4) return undefined;
+  const scale = (typeMod - 4) & 0x7ff;
+  return (scale & 0x400) === 0 ? scale : scale - 0x800;
+}
+
 function preciseDecimal(value: string, targetScale?: number): PreciseDecimal | null {
   const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(value);
   if (match === null) return null;
@@ -1617,7 +1624,7 @@ function preciseDecimal(value: string, targetScale?: number): PreciseDecimal | n
   }
   let magnitude = BigInt(digits);
   if (targetScale !== undefined) {
-    if (!Number.isInteger(targetScale) || targetScale < 0 || targetScale > 16_383) return null;
+    if (!Number.isInteger(targetScale) || targetScale < -16_383 || targetScale > 16_383) return null;
     if (scale < targetScale) {
       magnitude *= 10n ** BigInt(targetScale - scale);
     } else if (scale > targetScale) {
@@ -1831,7 +1838,7 @@ function binaryArrayValue(
 
 function bitTextValue(typeOid: number, typeMod: number, value: string): unknown {
   if (!/^[01]*$/.test(value)) return value;
-  if (typeOid === 1560 && (typeMod === 5 || (typeMod < 0 && value.length === 1))) {
+  if (typeOid === 1560 && (typeMod === 1 || (typeMod < 0 && value.length === 1))) {
     return value === '1';
   }
   return bitStringToBytes(value);
@@ -1842,7 +1849,7 @@ function bitBinaryValue(typeOid: number, typeMod: number, value: Buffer): unknow
   const bitLength = value.readUInt32BE(0);
   const payload = value.subarray(4);
   if (payload.length !== Math.ceil(bitLength / 8)) return value;
-  if (typeOid === 1560 && (typeMod === 5 || (typeMod < 0 && bitLength === 1))) {
+  if (typeOid === 1560 && (typeMod === 1 || (typeMod < 0 && bitLength === 1))) {
     return bitLength === 1 && (payload[0] ?? 0) !== 0;
   }
 
@@ -1854,7 +1861,7 @@ function bitBinaryValue(typeOid: number, typeMod: number, value: Buffer): unknow
       bytes[Math.floor(bit / 8)] = (bytes[Math.floor(bit / 8)] ?? 0) | (1 << (bit % 8));
     }
   }
-  return bytes;
+  return trimBitBytes(bytes);
 }
 
 function bitStringToBytes(value: string): Buffer {
@@ -1864,7 +1871,13 @@ function bitStringToBytes(value: string): Buffer {
       bytes[Math.floor(bit / 8)] = (bytes[Math.floor(bit / 8)] ?? 0) | (1 << (bit % 8));
     }
   }
-  return bytes;
+  return trimBitBytes(bytes);
+}
+
+function trimBitBytes(bytes: Buffer): Buffer {
+  let length = bytes.length;
+  while (length > 0 && bytes[length - 1] === 0) length--;
+  return bytes.subarray(0, length);
 }
 
 interface ParsedInterval {
@@ -2424,10 +2437,6 @@ function preciseInteger(value: bigint): bigint | number {
   return value < BigInt(Number.MIN_SAFE_INTEGER) || value > BigInt(Number.MAX_SAFE_INTEGER)
     ? value
     : Number(value);
-}
-
-function temporalPrecision(typeMod: number): number {
-  return typeMod < 0 ? 6 : Math.max(0, Math.min(6, typeMod - 4));
 }
 
 function floorDivide(value: bigint, divisor: bigint): bigint {

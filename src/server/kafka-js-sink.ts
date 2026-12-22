@@ -33,10 +33,14 @@ import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debe
 
 export type KafkaJsServerRecord = SourceRecord | EngineChangeEvent;
 
+const DEFAULT_MAX_BATCH_BYTES = 900 * 1024;
+
 export interface KafkaJsServerSinkOptions {
   readonly kafka: KafkaConfig;
   readonly producer?: ProducerConfig;
   readonly send?: Omit<ProducerBatch, 'topicMessages'>;
+  /** Estimated maximum bytes per send. An oversized individual record is sent on its own. */
+  readonly maxBatchBytes?: number;
   readonly keyConverter?: Converter;
   readonly valueConverter?: Converter;
   readonly headerConverter?: HeaderConverter;
@@ -100,11 +104,13 @@ export function createKafkaJsServerSinkFromConfig(config: ConnectorConfig): Kafk
   const interceptorClasses = parseProducerInterceptorClasses(
     config[prefix + 'interceptor.classes'], `${prefix}interceptor.classes`,
   );
+  const maxBatchBytes = optionalString(config['debezium.sink.kafka.batch.max.bytes'], 'debezium.sink.kafka.batch.max.bytes');
   return new KafkaJsServerSink({
     kafka,
     producer,
     headerConverter: new JsonConverter(),
     send: { acks, ...(waitTimeout === 0 ? {} : { timeout: waitTimeout }) },
+    ...(maxBatchBytes === undefined ? {} : { maxBatchBytes: positiveNumber(maxBatchBytes, 'debezium.sink.kafka.batch.max.bytes') }),
     producerInterceptorClasses: interceptorClasses,
     producerInterceptorConfig: config,
   });
@@ -116,12 +122,17 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
   private readonly valueConverter: Converter;
   private readonly headerConverter: HeaderConverter;
   private readonly producerInterceptors: readonly KafkaProducerInterceptor[];
+  private readonly maxBatchBytes: number;
   private connectionAttempted = false;
   private connected = false;
   private closed = false;
   private closeOperation: Promise<void> | null = null;
 
   constructor(private readonly options: KafkaJsServerSinkOptions) {
+    this.maxBatchBytes = options.maxBatchBytes ?? DEFAULT_MAX_BATCH_BYTES;
+    if (!Number.isSafeInteger(this.maxBatchBytes) || this.maxBatchBytes <= 0) {
+      throw new ConnectDataError('Kafka maxBatchBytes must be a positive safe integer');
+    }
     const kafka = new Kafka(options.kafka);
     this.producer = kafka.producer({
       allowAutoTopicCreation: false,
@@ -163,9 +174,10 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
       const sourceRecord = record instanceof EngineChangeEvent ? record.sourceRecord : record;
       const topic = record instanceof EngineChangeEvent ? record.destination ?? sourceRecord.topic : record.topic;
       if (topic === null) throw new ConnectDataError('Kafka output requires each source record to have a topic');
-      const message = record instanceof EngineChangeEvent && !(record.value instanceof SourceRecord)
-        ? await this.convertFormattedEvent(record, sourceRecord)
-        : await this.convertSourceRecord(sourceRecord);
+      const converting = record instanceof EngineChangeEvent && !(record.value instanceof SourceRecord)
+        ? this.convertFormattedEvent(record, sourceRecord)
+        : this.convertSourceRecord(sourceRecord);
+      const message = converting instanceof Promise ? await converting : converting;
       const messages = messagesByTopic.get(topic);
       if (messages === undefined) messagesByTopic.set(topic, [message]);
       else messages.push(message);
@@ -174,21 +186,25 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
     const prepared = await this.interceptProducerRecords(
       [...messagesByTopic].map(([topic, messages]) => ({ topic, messages })),
     );
+    const pending = new Set(prepared.records);
     try {
-      await this.producer.sendBatch({
-        topicMessages: prepared.topicMessages,
-        acks: -1,
-        ...this.options.send,
-      });
+      for (const batch of splitKafkaSendBatches(prepared.topicMessages, prepared.records, this.maxBatchBytes)) {
+        await this.producer.sendBatch({
+          topicMessages: batch.topicMessages,
+          acks: -1,
+          ...this.options.send,
+        });
+        for (const record of batch.records) pending.delete(record);
+        await this.acknowledgeProducerInterceptors(batch.records);
+      }
     } catch (error) {
       try {
-        await this.acknowledgeProducerInterceptors(prepared.records, error);
+        await this.acknowledgeProducerInterceptors([...pending], error);
       } catch (interceptorError) {
         throw new AggregateError([error, interceptorError], 'Kafka producer send and interceptor acknowledgement failed');
       }
       throw error;
     }
-    await this.acknowledgeProducerInterceptors(prepared.records);
     for (const record of records) acknowledgeRecord?.(record);
   }
 
@@ -203,7 +219,20 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
     return this.closeOperation;
   }
 
-  private async convertSourceRecord(record: SourceRecord): Promise<Message> {
+  private convertSourceRecord(record: SourceRecord): Message | Promise<Message> {
+    if (record.topic === null) throw new ConnectDataError('Kafka output requires each source record to have a topic');
+    if (record.headers.length > 0 || this.keyConverter.fromConnectDataAsync || this.valueConverter.fromConnectDataAsync) {
+      return this.convertSourceRecordAsync(record);
+    }
+    return {
+      key: toKafkaBytes(this.keyConverter.fromConnectData(record.topic, record.keySchema, record.key, record.headers)),
+      value: toKafkaBytes(this.valueConverter.fromConnectData(record.topic, record.valueSchema, record.value, record.headers)),
+      ...(record.kafkaPartition === null ? {} : { partition: record.kafkaPartition }),
+      ...(record.timestamp === null ? {} : { timestamp: String(record.timestamp) }),
+    };
+  }
+
+  private async convertSourceRecordAsync(record: SourceRecord): Promise<Message> {
     if (record.topic === null) throw new ConnectDataError('Kafka output requires each source record to have a topic');
     return {
       key: toKafkaBytes(await fromConnectDataAsync(this.keyConverter, record.topic, record.keySchema, record.key, record.headers)),
@@ -272,6 +301,9 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
     readonly topicMessages: TopicMessages[];
     readonly records: readonly InterceptedKafkaProducerRecord[];
   }> {
+    if (this.producerInterceptors.length === 0) {
+      return { topicMessages: [...topicMessages], records: [] };
+    }
     const records: InterceptedKafkaProducerRecord[] = [];
     for (const topicMessage of topicMessages) {
       for (const message of topicMessage.messages) {
@@ -405,6 +437,63 @@ interface ProducerInterceptorAcknowledgement {
 interface InterceptedKafkaProducerRecord {
   readonly record: KafkaProducerRecord;
   readonly acknowledgements: readonly ProducerInterceptorAcknowledgement[];
+}
+
+interface KafkaSendBatch {
+  readonly topicMessages: TopicMessages[];
+  readonly records: InterceptedKafkaProducerRecord[];
+}
+
+function* splitKafkaSendBatches(
+  topics: readonly TopicMessages[],
+  records: readonly InterceptedKafkaProducerRecord[],
+  maxBytes: number,
+): Generator<KafkaSendBatch> {
+  const recordsByTopic = new Map<string, InterceptedKafkaProducerRecord[]>();
+  for (const record of records) {
+    const topicRecords = recordsByTopic.get(record.record.topic);
+    if (topicRecords === undefined) recordsByTopic.set(record.record.topic, [record]);
+    else topicRecords.push(record);
+  }
+
+  let batch: KafkaSendBatch = { topicMessages: [], records: [] };
+  let batchBytes = 128;
+  for (const { topic, messages } of topics) {
+    const topicRecords = recordsByTopic.get(topic);
+    const topicBytes = 64 + Buffer.byteLength(topic);
+    for (const [index, message] of messages.entries()) {
+      const messageBytes = estimateKafkaMessageBytes(message);
+      const needsTopic = batch.topicMessages.at(-1)?.topic !== topic;
+      if (batch.topicMessages.length > 0 && batchBytes + messageBytes + (needsTopic ? topicBytes : 0) > maxBytes) {
+        yield batch;
+        batch = { topicMessages: [], records: [] };
+        batchBytes = 128;
+      }
+      let currentTopic = batch.topicMessages.at(-1);
+      if (currentTopic?.topic !== topic) {
+        currentTopic = { topic, messages: [] };
+        batch.topicMessages.push(currentTopic);
+        batchBytes += topicBytes;
+      }
+      currentTopic.messages.push(message);
+      batchBytes += messageBytes;
+      const record = topicRecords?.[index];
+      if (record !== undefined) batch.records.push(record);
+    }
+  }
+  if (batch.topicMessages.length > 0) yield batch;
+}
+
+function estimateKafkaMessageBytes(message: Message): number {
+  const bytes = (value: Buffer | string | null | undefined): number =>
+    value == null ? 0 : typeof value === 'string' ? Buffer.byteLength(value) : value.byteLength;
+  // Include conservative framing allowances for the record and each header.
+  let size = 64 + bytes(message.key) + bytes(message.value) + bytes(message.timestamp);
+  for (const [name, values] of Object.entries(message.headers ?? {})) {
+    const entries = Array.isArray(values) ? values : [values];
+    for (const value of entries) size += 16 + Buffer.byteLength(name) + bytes(value);
+  }
+  return size;
 }
 
 function positiveNumber(value: string, name: string): number {

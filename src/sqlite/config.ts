@@ -3,6 +3,7 @@ import { compileWholeValueRegex } from '../core/regex.js';
 import { SchemaTopicNamingStrategy, type TopicNamingStrategy } from '../relational/topic-naming-strategy.js';
 
 export type SqliteSnapshotMode = 'initial' | 'initial_only' | 'always' | 'no_data';
+export type SqliteSchemaChangeMode = 'fail' | 'snapshot';
 export type SqliteEventConvertingFailureHandlingMode = 'fail' | 'warn' | 'skip';
 
 export interface SqliteConnectorOptions {
@@ -14,6 +15,8 @@ export interface SqliteConnectorOptions {
   readonly adoptLegacyLog?: boolean;
   readonly topicNamingStrategy?: TopicNamingStrategy;
   readonly snapshotMode?: SqliteSnapshotMode;
+  /** Snapshot affected tables when their capture schema changes. */
+  readonly schemaChangeMode?: SqliteSchemaChangeMode;
   readonly cdcLogBatchSize?: number;
   readonly logCompactionThreshold?: number;
   readonly pollIntervalMs?: number;
@@ -34,6 +37,7 @@ export interface NormalizedSqliteConnectorOptions {
   readonly adoptLegacyLog: boolean;
   readonly topicNamingStrategy: TopicNamingStrategy;
   readonly snapshotMode: SqliteSnapshotMode;
+  readonly schemaChangeMode: SqliteSchemaChangeMode;
   readonly cdcLogBatchSize: number;
   readonly logCompactionThreshold: number;
   readonly pollIntervalMs: number;
@@ -74,6 +78,10 @@ export function normalizeSqliteOptions(options: SqliteConnectorOptions): Normali
     snapshotMode !== 'always' && snapshotMode !== 'no_data') {
     throw new ConfigurationError('snapshotMode must be initial, initial_only, always, or no_data');
   }
+  const schemaChangeMode = options.schemaChangeMode ?? 'snapshot';
+  if (schemaChangeMode !== 'fail' && schemaChangeMode !== 'snapshot') {
+    throw new ConfigurationError('schemaChangeMode must be fail or snapshot');
+  }
   const cdcLogBatchSize = options.cdcLogBatchSize ?? 1000;
   if (!Number.isSafeInteger(cdcLogBatchSize) || cdcLogBatchSize < 1) {
     throw new ConfigurationError('cdcLogBatchSize must be a positive safe integer');
@@ -105,6 +113,7 @@ export function normalizeSqliteOptions(options: SqliteConnectorOptions): Normali
     adoptLegacyLog: options.adoptLegacyLog ?? false,
     topicNamingStrategy: options.topicNamingStrategy ?? new SchemaTopicNamingStrategy({ topicPrefix: options.topicPrefix }),
     snapshotMode,
+    schemaChangeMode,
     cdcLogBatchSize,
     logCompactionThreshold,
     pollIntervalMs,

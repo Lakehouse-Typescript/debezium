@@ -1,3 +1,4 @@
+import { ConnectDataError } from '../error-definitions.js';
 export type SchemaType =
   | 'int8'
   | 'int16'
@@ -32,23 +33,13 @@ export interface SchemaField extends SchemaFieldDefinition {
   readonly index: number;
 }
 
-export class ConnectDataError extends TypeError {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = new.target.name;
-  }
-}
+export { ConnectDataError } from '../error-definitions.js';
 
 export class ConnectNotFoundError extends ConnectDataError {}
 
 export class ConnectConflictError extends ConnectDataError {}
 
-export class RetriableConnectError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = new.target.name;
-  }
-}
+export { RetriableConnectError } from '../error-definitions.js';
 
 export class Schema {
   static readonly INT8_SCHEMA = new Schema('int8');

@@ -470,8 +470,8 @@ function convertValue(value: unknown, schema: Schema, options: MongoTransformOpt
     }
     if (value instanceof Timestamp && options.timestampMode === 'struct') {
       return new Struct(schema)
-        .put('time', BigInt(value.getHighBitsUnsigned()))
-        .put('increment', BigInt(value.getLowBitsUnsigned()))
+        .put('time', BigInt(value.t))
+        .put('increment', BigInt(value.i))
         .validate();
     }
     if (value instanceof Code && value.scope !== null) {
@@ -524,7 +524,7 @@ function convertValue(value: unknown, schema: Schema, options: MongoTransformOpt
     case 'int64':
       if (schema.name === TIMESTAMP_SCHEMA_NAME && value instanceof Date) return BigInt(value.getTime());
       if (schema.name === TIMESTAMP_SCHEMA_NAME && value instanceof Timestamp) {
-        return (BigInt(value.getHighBitsUnsigned()) << 32n | BigInt(value.getLowBitsUnsigned())) * 1_000n;
+        return (BigInt(value.t) << 32n | BigInt(value.i)) * 1_000n;
       }
       return bigintValue(value);
     case 'float32':

@@ -964,7 +964,8 @@ export class ConnectWorker {
   async updateConnectorConfig(name: string, config: ConnectorConfig): Promise<ConnectConnectorInfo> {
     if (this.workerGroup !== undefined) {
       const stored = this.requireStoredConnector(name);
-      const nextConfig = freezeConfig(config);
+      const previousPlugin = this.registry.create(getConnectorClass(stored.config), stored.config);
+      const nextConfig = restoreRedactedConfig(config, stored.config, getConfigDefinition(previousPlugin));
       const connectorClass = getConnectorClass(nextConfig);
       const plugin = this.registry.create(connectorClass, nextConfig);
       await validateConnectorConfig(plugin.connector, await this.configProviderTransformer.transform(nextConfig));
@@ -974,7 +975,7 @@ export class ConnectWorker {
     const entry = this.connectors.get(name);
     if (entry === undefined) throw new ConnectNotFoundError(`Connector ${name} does not exist`);
     await entry.mutex.run(async () => {
-      await this.updateEntryConfig(entry, config);
+      await this.updateEntryConfig(entry, restoreRedactedConfig(config, entry.config, entry.definition));
     });
     return this.getConnector(name);
   }
@@ -997,7 +998,7 @@ export class ConnectWorker {
         if (value === null) delete config[key];
         else config[key] = value;
       }
-      await this.updateEntryConfig(entry, config);
+      await this.updateEntryConfig(entry, restoreRedactedConfig(config, entry.config, entry.definition));
     });
     return this.getConnector(name);
   }
@@ -1673,4 +1674,21 @@ function redactConfig(config: ConnectorConfig, definition: ConfigDefinition | un
     if (isSensitiveConfigName(name) || field?.sensitive || field?.type === 'password') redacted[name] = '[hidden]';
   }
   return Object.freeze(redacted);
+}
+
+function restoreRedactedConfig(
+  config: ConnectorConfig,
+  previous: ConnectorConfig,
+  definition: ConfigDefinition | undefined,
+): ConnectorConfig {
+  const restored: Record<string, string> = { ...config };
+  for (const [name, value] of Object.entries(restored)) {
+    const field = definition?.field(name);
+    if (value !== '[hidden]' || (!isSensitiveConfigName(name) && !field?.sensitive && field?.type !== 'password')) continue;
+    if (config[CONNECTOR_CLASS_CONFIG] !== previous[CONNECTOR_CLASS_CONFIG] || previous[name] === undefined) {
+      throw new ConnectDataError(`Provide a value for sensitive configuration ${name}`);
+    }
+    restored[name] = previous[name];
+  }
+  return freezeConfig(restored);
 }

@@ -426,7 +426,7 @@ function decimalText(value: unknown): string {
 
 function timestampMillis(value: unknown): number {
   if (value instanceof Date) return value.getTime();
-  if (value instanceof Timestamp) return value.getHighBitsUnsigned() * 1_000;
+  if (value instanceof Timestamp) return value.t * 1_000;
   const numeric = finiteNumber(value);
   if (!Number.isSafeInteger(numeric)) throw new ConnectDataError('Expected a millisecond timestamp');
   return numeric;

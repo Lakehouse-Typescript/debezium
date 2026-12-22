@@ -1568,14 +1568,14 @@ function positionFromOffset(offset: SourceOffset): MongoPosition {
 }
 
 function timestampParts(timestamp: Timestamp): { readonly sec: number; readonly ord: number } {
-  return Object.freeze({ sec: timestamp.getHighBitsUnsigned(), ord: timestamp.getLowBits() });
+  return Object.freeze({ sec: timestamp.t, ord: timestamp.i });
 }
 
 function positionFromPackedOperationTime(value: bigint): MongoPosition {
   const packed = BigInt.asUintN(64, value);
   return Object.freeze({
     sec: Number((packed >> 32n) & 0xffff_ffffn),
-    ord: Number(BigInt.asIntN(32, packed & 0xffff_ffffn)),
+    ord: Number(packed & 0xffff_ffffn),
     resumeToken: null,
   });
 }

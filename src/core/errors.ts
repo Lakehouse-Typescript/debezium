@@ -1,9 +1,5 @@
-export class DebeziumError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = new.target.name;
-  }
-}
+import { DebeziumError } from '../error-definitions.js';
+export { DebeziumError } from '../error-definitions.js';
 
 export class ConfigurationError extends DebeziumError {}
 

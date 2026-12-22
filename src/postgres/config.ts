@@ -37,6 +37,9 @@ export type PublicationAutoCreateMode = 'disabled' | 'all-tables' | 'filtered' |
 
 export const DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER = '__debezium_unavailable_value';
 export const DEFAULT_HEARTBEAT_TOPIC_PREFIX = '__debezium-heartbeat';
+export const DEFAULT_POSTGRES_STREAMING_BATCH_SIZE = 128;
+export const DEFAULT_POSTGRES_MAX_TRANSACTION_EVENTS = 1_000_000;
+export const DEFAULT_POSTGRES_MAX_TRANSACTION_BYTES = 64 * 1024 * 1024;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const DEFAULT_CONNECTION_TIMEOUT_MS = 10_000;
 const DEFAULT_SNAPSHOT_LOCK_TIMEOUT_MS = 10_000;
@@ -66,6 +69,9 @@ export interface PostgresConnectorOptions {
   readonly slotMaxRetries?: number;
   readonly slotRetryDelayMs?: number;
   readonly statusUpdateIntervalMs?: number;
+  readonly streamingBatchSize?: number;
+  readonly streamingBatchIntervalMs?: number;
+  readonly streamingBatchMaxBytes?: number;
   readonly lsnFlushMode?: PostgresLsnFlushMode;
   readonly flushLsnSource?: boolean;
   readonly lsnFlushTimeoutMs?: number;
@@ -133,6 +139,9 @@ export interface NormalizedPostgresConnectorOptions {
   readonly slotMaxRetries: number;
   readonly slotRetryDelayMs: number;
   readonly statusUpdateIntervalMs: number;
+  readonly streamingBatchSize: number;
+  readonly streamingBatchIntervalMs: number;
+  readonly streamingBatchMaxBytes: number;
   readonly lsnFlushMode: PostgresLsnFlushMode;
   readonly lsnFlushTimeoutMs: number;
   readonly lsnFlushTimeoutAction: PostgresLsnFlushTimeoutAction;
@@ -225,11 +234,11 @@ export function normalizePostgresOptions(
     publicationAutoCreateMode !== 'filtered' && publicationAutoCreateMode !== 'no-tables') {
     throw new ConfigurationError('publicationAutoCreateMode must be disabled, all-tables, filtered, or no-tables');
   }
-  if (options.tableIncludeList !== undefined && options.tableExcludeList !== undefined) {
-    throw new ConfigurationError('tableIncludeList and tableExcludeList cannot both be set');
-  }
   const tableIncludeList = normalizeTableFilter(options.tableIncludeList, 'tableIncludeList');
   const tableExcludeList = normalizeTableFilter(options.tableExcludeList, 'tableExcludeList');
+  if (tableIncludeList.length && tableExcludeList.length) {
+    throw new ConfigurationError('tableIncludeList and tableExcludeList cannot both be set');
+  }
   const snapshotIncludeCollectionList = normalizeTableFilter(
     options.snapshotIncludeCollectionList,
     'snapshotIncludeCollectionList',
@@ -237,11 +246,11 @@ export function normalizePostgresOptions(
   if (snapshotIncludeCollectionList.length > 0 && tableIncludeList.length === 0) {
     throw new ConfigurationError('snapshotIncludeCollectionList requires a non-empty tableIncludeList');
   }
-  if (options.columnIncludeList !== undefined && options.columnExcludeList !== undefined) {
-    throw new ConfigurationError('columnIncludeList and columnExcludeList cannot both be set');
-  }
   const columnIncludeList = normalizePatternList(options.columnIncludeList, 'columnIncludeList');
   const columnExcludeList = normalizePatternList(options.columnExcludeList, 'columnExcludeList');
+  if (columnIncludeList.length && columnExcludeList.length) {
+    throw new ConfigurationError('columnIncludeList and columnExcludeList cannot both be set');
+  }
   if (options.skipMessagesWithoutChange !== undefined && typeof options.skipMessagesWithoutChange !== 'boolean') {
     throw new ConfigurationError('skipMessagesWithoutChange must be a boolean');
   }
@@ -251,9 +260,6 @@ export function normalizePostgresOptions(
   if (options.publishViaPartitionRoot !== undefined && typeof options.publishViaPartitionRoot !== 'boolean') {
     throw new ConfigurationError('publishViaPartitionRoot must be a boolean');
   }
-  if (options.messagePrefixIncludeList !== undefined && options.messagePrefixExcludeList !== undefined) {
-    throw new ConfigurationError('messagePrefixIncludeList and messagePrefixExcludeList cannot both be set');
-  }
   const messagePrefixIncludeList = normalizePatternList(
     options.messagePrefixIncludeList,
     'messagePrefixIncludeList',
@@ -262,6 +268,9 @@ export function normalizePostgresOptions(
     options.messagePrefixExcludeList,
     'messagePrefixExcludeList',
   );
+  if (messagePrefixIncludeList.length && messagePrefixExcludeList.length) {
+    throw new ConfigurationError('messagePrefixIncludeList and messagePrefixExcludeList cannot both be set');
+  }
   const signalDataCollections = normalizePostgresSignalDataCollections(options.signalDataCollectionList);
   if (typeof options.topicPrefix !== 'string' || options.topicPrefix.length === 0) {
     throw new ConfigurationError('topicPrefix must be a non-empty string');
@@ -306,6 +315,19 @@ export function normalizePostgresOptions(
   }
   const slotRetryDelayMs = options.slotRetryDelayMs ?? 10_000;
   const statusUpdateIntervalMs = options.statusUpdateIntervalMs ?? 10_000;
+  const streamingBatchSize = options.streamingBatchSize ?? DEFAULT_POSTGRES_STREAMING_BATCH_SIZE;
+  const streamingBatchIntervalMs = options.streamingBatchIntervalMs ?? 25;
+  const streamingBatchMaxBytes = options.streamingBatchMaxBytes ?? 16 * 1024 * 1024;
+  if (!Number.isSafeInteger(streamingBatchSize) || streamingBatchSize < 1 || streamingBatchSize > 10_000) {
+    throw new ConfigurationError('streamingBatchSize must be an integer between 1 and 10000');
+  }
+  if (!Number.isSafeInteger(streamingBatchIntervalMs) || streamingBatchIntervalMs < 1 ||
+    streamingBatchIntervalMs > MAX_TIMER_DELAY_MS) {
+    throw new ConfigurationError('streamingBatchIntervalMs must be an integer between 1 and 2147483647');
+  }
+  if (!Number.isSafeInteger(streamingBatchMaxBytes) || streamingBatchMaxBytes < 1) {
+    throw new ConfigurationError('streamingBatchMaxBytes must be a positive safe integer');
+  }
   const lsnFlushMode = options.lsnFlushMode ??
     (options.flushLsnSource === undefined ? 'connector' : options.flushLsnSource ? 'connector' : 'manual');
   const lsnFlushTimeoutMs = options.lsnFlushTimeoutMs ?? 30_000;
@@ -416,11 +438,11 @@ export function normalizePostgresOptions(
     snapshotLockTimeoutMs > MAX_TIMER_DELAY_MS) {
     throw new ConfigurationError('snapshotLockTimeoutMs must be an integer between 1 and 2147483647');
   }
-  const maxTransactionEvents = options.maxTransactionEvents ?? 100_000;
+  const maxTransactionEvents = options.maxTransactionEvents ?? DEFAULT_POSTGRES_MAX_TRANSACTION_EVENTS;
   if (!Number.isSafeInteger(maxTransactionEvents) || maxTransactionEvents < 1) {
     throw new ConfigurationError('maxTransactionEvents must be a positive safe integer');
   }
-  const maxTransactionBytes = options.maxTransactionBytes ?? 64 * 1024 * 1024;
+  const maxTransactionBytes = options.maxTransactionBytes ?? DEFAULT_POSTGRES_MAX_TRANSACTION_BYTES;
   if (!Number.isInteger(maxTransactionBytes) || maxTransactionBytes < 1 || maxTransactionBytes > 2_147_483_647) {
     throw new ConfigurationError('maxTransactionBytes must be an integer between 1 and 2147483647');
   }
@@ -430,7 +452,7 @@ export function normalizePostgresOptions(
     snapshotMode !== 'configuration_based' && snapshotMode !== 'custom') {
     throw new ConfigurationError('snapshotMode must be initial, initial-only, always, no-data, when-needed, configuration_based, or custom');
   }
-  const snapshotIsolationMode = options.snapshotIsolationMode ?? 'serializable';
+  const snapshotIsolationMode = options.snapshotIsolationMode ?? 'repeatable-read';
   if (snapshotIsolationMode !== 'serializable' && snapshotIsolationMode !== 'repeatable-read' &&
     snapshotIsolationMode !== 'read-committed' && snapshotIsolationMode !== 'read-uncommitted') {
     throw new ConfigurationError(
@@ -485,6 +507,9 @@ export function normalizePostgresOptions(
     slotMaxRetries,
     slotRetryDelayMs,
     statusUpdateIntervalMs,
+    streamingBatchSize,
+    streamingBatchIntervalMs,
+    streamingBatchMaxBytes,
     lsnFlushMode,
     lsnFlushTimeoutMs,
     lsnFlushTimeoutAction,

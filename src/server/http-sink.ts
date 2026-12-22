@@ -274,6 +274,7 @@ export class HttpServerSink implements DebeziumServerSink<HttpServerSinkRecord> 
           method: 'POST',
           headers: requestHeaders,
           body: payload.body as BodyInit,
+          redirect: 'error',
           signal: AbortSignal.timeout(this.timeoutMs),
         });
       } catch (error) {

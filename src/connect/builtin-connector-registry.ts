@@ -37,6 +37,9 @@ import { JdbcSinkConnector, type JdbcSinkConnectorConstructionOptions } from '..
 import { MemoryOffsetStore } from '../core/offset-store.js';
 import { ConnectPostgresOffsetStore } from '../postgres/connect-offset-store.js';
 import {
+  DEFAULT_POSTGRES_MAX_TRANSACTION_BYTES,
+  DEFAULT_POSTGRES_MAX_TRANSACTION_EVENTS,
+  DEFAULT_POSTGRES_STREAMING_BATCH_SIZE,
   normalizePostgresOptions,
   parsePostgresReplicaIdentityOverrides,
   type PostgresConnectionOptions,
@@ -276,6 +279,11 @@ const postgresDefinition = new ConfigDefinition([
   { name: 'slot.max.retries', type: 'int', defaultValue: 6, validator: ConfigValidators.range({ min: 0 }), importance: 'low', documentation: 'Maximum retries when starting a PostgreSQL replication stream.' },
   { name: 'slot.retry.delay.ms', type: 'long', defaultValue: 10000, validator: ConfigValidators.range({ min: 0 }), importance: 'low', documentation: 'Delay between PostgreSQL replication stream start retries.' },
   { name: 'status.update.interval.ms', type: 'int', defaultValue: 10000, validator: ConfigValidators.range({ min: 1, max: 2_147_483_647 }), importance: 'medium', documentation: 'Interval between PostgreSQL database connection probes while streaming.' },
+  { name: 'postgres.streaming.batch.size', type: 'int', defaultValue: DEFAULT_POSTGRES_STREAMING_BATCH_SIZE, validator: ConfigValidators.range({ min: 1, max: 10000 }), importance: 'medium', documentation: 'Maximum committed PostgreSQL transactions grouped into one delivery and checkpoint.' },
+  { name: 'postgres.streaming.batch.interval.ms', type: 'int', defaultValue: 25, validator: ConfigValidators.range({ min: 1, max: 2_147_483_647 }), importance: 'medium', documentation: 'Maximum time to buffer committed PostgreSQL transactions.' },
+  { name: 'postgres.streaming.batch.max.bytes', type: 'long', defaultValue: 16777216, validator: ConfigValidators.range({ min: 1 }), importance: 'medium', documentation: 'Maximum buffered PostgreSQL transaction bytes before delivery.' },
+  { name: 'max.transaction.events', type: 'int', defaultValue: DEFAULT_POSTGRES_MAX_TRANSACTION_EVENTS, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Maximum row, truncate, and transactional message events in a PostgreSQL transaction.' },
+  { name: 'max.transaction.bytes', type: 'long', defaultValue: DEFAULT_POSTGRES_MAX_TRANSACTION_BYTES, validator: ConfigValidators.range({ min: 1, max: 2_147_483_647 }), importance: 'low', documentation: 'Maximum encoded bytes buffered for a PostgreSQL transaction.' },
   { name: 'lsn.flush.mode', type: 'string', allowedValues: ['connector', 'manual', 'connector_and_driver'], importance: 'low', documentation: 'Select connector-managed, externally managed, or connector and driver-managed replication slot LSN flushing; defaults to connector.' },
   { name: 'flush.lsn.source', type: 'boolean', importance: 'low', documentation: 'Deprecated boolean alias for lsn.flush.mode: true selects connector and false selects manual.' },
   { name: 'lsn.flush.timeout.ms', type: 'long', defaultValue: 30000, validator: ConfigValidators.range({ min: 1, max: 2_147_483_647 }), importance: 'medium', documentation: 'Maximum time to wait for a replication LSN flush.' },
@@ -301,7 +309,7 @@ const postgresDefinition = new ConfigDefinition([
   booleanField('publish.via.partition.root', 'Publish partitioned table changes through the partition root when creating a publication.', false),
   { name: 'snapshot.mode', type: 'string', defaultValue: 'initial', allowedValues: ['initial', 'initial_only', 'always', 'no_data', 'when_needed', 'configuration_based', 'custom'], importance: 'high', documentation: 'Select the initial snapshot behavior.' },
   ...snapshotterConfigurationFields,
-  { name: 'snapshot.isolation.mode', type: 'string', defaultValue: 'serializable', allowedValues: ['serializable', 'repeatable_read', 'read_committed', 'read_uncommitted'], importance: 'medium', documentation: 'Select the isolation level used during a snapshot.' },
+  { name: 'snapshot.isolation.mode', type: 'string', defaultValue: 'repeatable_read', allowedValues: ['serializable', 'repeatable_read', 'read_committed', 'read_uncommitted'], importance: 'medium', documentation: 'Select the isolation level used during a snapshot.' },
   { name: 'snapshot.delay.ms', type: 'int', defaultValue: 0, validator: ConfigValidators.range({ min: 0 }), importance: 'low', documentation: 'Delay before starting a snapshot.' },
   { name: 'snapshot.fetch.size', type: 'int', defaultValue: 10240, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Maximum rows fetched in one snapshot page.' },
   { name: 'snapshot.locking.mode', type: 'string', defaultValue: 'none', allowedValues: ['none', 'shared'], importance: 'low', documentation: 'Select table locking during snapshot metadata reads.' },
@@ -403,6 +411,7 @@ const sqliteDefinition = new ConfigDefinition([
   { name: 'capture.id', type: 'string', importance: 'medium', documentation: 'Distinguishes independent captures with the same topic prefix.' },
   booleanField('adopt.legacy.log', 'Adopt the shared log when resuming an older SQLite capture.', false),
   { name: 'snapshot.mode', type: 'string', defaultValue: 'initial', allowedValues: ['initial', 'initial_only', 'always', 'no_data'], importance: 'high', documentation: 'Select whether SQLite rows are snapshotted before streaming.' },
+  { name: 'schema.change.mode', type: 'string', defaultValue: 'snapshot', allowedValues: ['fail', 'snapshot'], importance: 'high', documentation: 'Select how changed SQLite tables are reconciled.' },
   { name: 'cdc.log.batch.size', type: 'int', defaultValue: 1000, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Maximum change-log rows read in one streaming poll.' },
   { name: 'log.compaction.threshold', type: 'int', defaultValue: 10000, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Number of committed change-log rows retained before compaction.' },
   { name: 'poll.interval.ms', type: 'int', defaultValue: 1000, validator: ConfigValidators.range({ min: 0, max: 2147483647 }), importance: 'low', documentation: 'Delay between SQLite change-log polls.' },
@@ -742,6 +751,7 @@ export function createBuiltInConnectorRegistry(options: BuiltInConnectorRegistry
           adoptLegacyLog: parsed.getBoolean('adopt.legacy.log') ?? false,
           topicNamingStrategy: createTopicNamingStrategyFromParsed(parsed, topicNamingStrategies, TopicNamingStrategyClassName.schema),
           snapshotMode: (parsed.getString('snapshot.mode') ?? 'initial') as 'initial' | 'initial_only' | 'always' | 'no_data',
+          schemaChangeMode: (parsed.getString('schema.change.mode') ?? 'snapshot') as 'fail' | 'snapshot',
           cdcLogBatchSize: parsed.getInt('cdc.log.batch.size') ?? 1000,
           logCompactionThreshold: parsed.getInt('log.compaction.threshold') ?? 10000,
           pollIntervalMs: parsed.getInt('poll.interval.ms') ?? 1000,
@@ -933,7 +943,7 @@ function postgresOptions(
   const replicaIdentityAutosetValues = parsed.getString('replica.identity.autoset.values');
   const publicationMode = parsed.getString('publication.autocreate.mode') ?? 'all_tables';
   const snapshotMode = parsed.getString('snapshot.mode') ?? 'initial';
-  const snapshotIsolationMode = parsed.getString('snapshot.isolation.mode') ?? 'serializable';
+  const snapshotIsolationMode = parsed.getString('snapshot.isolation.mode') ?? 'repeatable_read';
   const snapshotLockingMode = parsed.getString('snapshot.locking.mode') ?? 'none';
 
   return {
@@ -963,6 +973,11 @@ function postgresOptions(
     slotMaxRetries: parsed.getInt('slot.max.retries') ?? 6,
     slotRetryDelayMs: Number(parsed.getLong('slot.retry.delay.ms') ?? 10_000n),
     statusUpdateIntervalMs: parsed.getInt('status.update.interval.ms') ?? 10_000,
+    streamingBatchSize: parsed.getInt('postgres.streaming.batch.size') ?? DEFAULT_POSTGRES_STREAMING_BATCH_SIZE,
+    streamingBatchIntervalMs: parsed.getInt('postgres.streaming.batch.interval.ms') ?? 25,
+    streamingBatchMaxBytes: Number(parsed.getLong('postgres.streaming.batch.max.bytes') ?? 16_777_216n),
+    maxTransactionEvents: parsed.getInt('max.transaction.events') ?? DEFAULT_POSTGRES_MAX_TRANSACTION_EVENTS,
+    maxTransactionBytes: Number(parsed.getLong('max.transaction.bytes') ?? BigInt(DEFAULT_POSTGRES_MAX_TRANSACTION_BYTES)),
     ...(parsed.getString('lsn.flush.mode') === undefined ? {} : {
       lsnFlushMode: parsed.getString('lsn.flush.mode') as 'connector' | 'manual' | 'connector_and_driver',
     }),

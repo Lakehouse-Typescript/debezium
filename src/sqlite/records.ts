@@ -255,13 +255,18 @@ function convertRow(
 }
 
 function missingColumnValue(column: SqliteColumn): unknown {
-  const value = parseDefaultValue(column.defaultExpression, sqliteAffinity(column.declaredType));
+  const affinity = isTemporalTextType(column.declaredType) ? 'TEXT' : sqliteAffinity(column.declaredType);
+  const value = parseDefaultValue(column.defaultExpression, affinity);
   return value.found ? value.value : null;
 }
 
 function convertValue(value: unknown, column: SqliteColumn): unknown {
   if (value === null || value === undefined) return null;
   const tagged = decodeTaggedValue(value);
+  if (isTemporalTextType(column.declaredType)) {
+    if (typeof tagged === 'string' || typeof tagged === 'number' || typeof tagged === 'bigint') return String(tagged);
+    throw new TypeError('Not a temporal text value');
+  }
   switch (sqliteAffinity(column.declaredType)) {
     case 'INTEGER': {
       if (typeof tagged === 'bigint') return tagged;
@@ -294,13 +299,17 @@ function convertValue(value: unknown, column: SqliteColumn): unknown {
 function decodeTaggedValue(value: unknown): unknown {
   if (!isRecord(value)) return value;
   if (typeof value.$debezium_integer === 'string') return BigInt(value.$debezium_integer);
-  if (typeof value.$debezium_real === 'string') return Number(value.$debezium_real);
+  if (typeof value.$debezium_real === 'string') {
+    if (value.$debezium_real === 'Inf') return Infinity;
+    if (value.$debezium_real === '-Inf') return -Infinity;
+    return Number(value.$debezium_real);
+  }
   if (typeof value.$debezium_blob === 'string') return Buffer.from(value.$debezium_blob, 'hex');
   return value;
 }
 
 function columnSchema(column: SqliteColumn, required = false): Schema {
-  const affinity = sqliteAffinity(column.declaredType);
+  const affinity = isTemporalTextType(column.declaredType) ? 'TEXT' : sqliteAffinity(column.declaredType);
   const type = affinity === 'INTEGER'
     ? 'int64'
     : affinity === 'TEXT'
@@ -314,6 +323,10 @@ function columnSchema(column: SqliteColumn, required = false): Schema {
     optional,
     ...(defaultValue.found ? { defaultValue: defaultValue.value } : {}),
   });
+}
+
+function isTemporalTextType(declaredType: string): boolean {
+  return /^\s*(DATE|DATETIME|TIMESTAMP|TIME)\b/i.test(declaredType);
 }
 
 function parseDefaultValue(

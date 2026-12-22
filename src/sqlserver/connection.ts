@@ -68,7 +68,11 @@ export class SqlServerConnection {
   private closed = false;
 
   constructor(private readonly database: string, config: sql.config) {
-    this.pool = new optionalMssql.ConnectionPool(config);
+    this.pool = new optionalMssql.ConnectionPool({
+      ...config,
+      ...(config.options === undefined ? {} : { options: { ...config.options } }),
+      ...(config.pool === undefined ? {} : { pool: { ...config.pool } }),
+    });
   }
 
   async connect(): Promise<void> {

@@ -515,6 +515,7 @@ export {
   type SqliteConnectorOptions,
   type SqliteEventConvertingFailureHandlingMode,
   type SqliteSnapshotMode,
+  type SqliteSchemaChangeMode,
 } from './sqlite/index.js';
 export {
   MongoDbSourceConnector,

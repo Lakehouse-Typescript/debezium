@@ -3,6 +3,7 @@ import { optionalDependency } from '../core/optional-dependency.js';
 import type { MongoClient, AnyBulkWriteOperation, Document } from 'mongodb';
 import { ConfigDefinition, ConfigValidators, ConfigValidationError, type ConfigFieldError } from '../config/configuration.js';
 import { ConnectDataError, RetriableConnectError, Schema, Struct } from '../connect/data.js';
+import { Envelope } from '../connect/envelope.js';
 import type {
   ConnectorConfig,
   ConnectorConfigError,
@@ -366,12 +367,14 @@ function resolveMongoChange(record: SinkRecord, options: NormalizedMongoSinkOpti
   if (value !== null && schema === null) {
     throw new ConnectDataError('MongoDB sink records require a value schema');
   }
-  const opValue = readField(value, schema, 'op');
+  const envelope = schema !== null && (Envelope.isEnvelopeSchema(schema) ||
+    (schema.field('before') !== undefined && schema.field('after') !== undefined && schema.field('source') !== undefined));
+  const opValue = envelope ? readField(value, schema, 'op') : null;
   const operation = typeof opValue === 'string' ? opValue : null;
   const isTombstone = value === null && schema === null;
   const isDelete = operation === 'd' || (operation === null && value === null);
   const isTruncate = operation === 't';
-  const source = readField(value, schema, 'source');
+  const source = envelope ? readField(value, schema, 'source') : null;
   const collection = collectionName(record, options, source);
   if (collection === null) return null;
   if (isTruncate) return options.truncateEnabled ? Object.freeze({ collection, operation: 'truncate' }) : null;
@@ -393,11 +396,11 @@ function resolveMongoChange(record: SinkRecord, options: NormalizedMongoSinkOpti
     after,
     operation === null ? schema ?? undefined : schemaForField(schema, 'after'),
   );
-  const keyNames = new Set(keyFields.keys());
+  const keyNames = new Set(Object.keys(keyFields));
   const document: Document = { _id: idFromFields(keyFields, afterDocument._id, options.resolveColumnName) };
   for (const [name, member] of Object.entries(afterDocument)) {
     if (name === '_id' || keyNames.has(name)) {
-      if (name === '_id' && !keyNames.has(name) && keyFields.size === 0) document['_id'] = member;
+      if (name === '_id' && !keyNames.has(name) && keyNames.size === 0) document['_id'] = member;
       continue;
     }
     if (!isFieldIncluded(record.topic, name, options)) continue;

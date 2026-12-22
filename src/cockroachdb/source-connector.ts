@@ -4,6 +4,7 @@ import { optionalDependency } from '../core/optional-dependency.js';
 import type { Client, ClientConfig } from 'pg';
 import { Kafka, type Consumer } from 'kafkajs';
 import { ConnectDataError } from '../connect/data.js';
+import { stringifyConnectJson } from '../connect/converter.js';
 import type { ConnectorConfig, SourceConnector, SourceConnectorContext, SourceTask, SourceTaskContext } from '../connect/connector.js';
 import { Schema, Struct } from '../connect/data.js';
 import { SourceRecord } from '../connect/record.js';
@@ -419,7 +420,7 @@ class CockroachDbSourceTask implements SourceTask {
       };
       query.on('row', (row: Record<string, unknown>) => {
         receivedRow = true;
-        processing = processing.then(() => this.processMessage(row.key, row.value, null, null, row.topic));
+        processing = processing.then(() => this.processMessage(row.key, row.value, null, null, row.topic ?? row.table));
         void processing.catch(rejectOnce);
       });
       query.on('error', (error: Error) => {
@@ -532,24 +533,38 @@ class CockroachDbSourceTask implements SourceTask {
       table = this.tables.get(cockroachTableKey(table))?.table ?? null;
       if (table === null) return;
     }
-    const eventId = `${cockroachTableKey(table)}:${String(payload.op ?? '')}:${String(payload.ts_ns ?? '')}:${keyValue === null ? '' : asText(keyValue)}`;
-    if (this.processedEvents.has(eventId)) return;
-    this.processedEvents.set(eventId, true);
-    if (this.processedEvents.size > MAX_DEDUP_CACHE_SIZE) {
-      const oldest = this.processedEvents.keys().next().value;
-      if (oldest !== undefined) this.processedEvents.delete(oldest);
-    }
+    const key = keyValue ?? payload.key;
+    const keyJson = key === null || key === undefined ? null : asText(key);
+    const source = isRecord(payload.source) ? payload.source : null;
+    const commitTimestamp = typeof payload.updated === 'string' ? payload.updated
+      : this.options.includeUpdated && typeof source?.ts_hlc === 'string' ? source.ts_hlc : null;
+    const committed = commitTimestamp === null ? null : parseCockroachTimestamp(commitTimestamp);
+    const commitTimes = committed === null ? null : eventTimestampValues(committed);
+    // The top-level ts_ns is the processing time, so it cannot identify a row version.
+    const eventId = kafkaPosition !== null
+      ? stringifyConnectJson(['kafka', kafkaPosition.topic, kafkaPosition.partition, kafkaPosition.offset])
+      : commitTimestamp !== null && keyJson !== null
+        ? stringifyConnectJson(['commit', cockroachTableKey(table), commitTimestamp, payload.op ?? null, keyJson])
+        : null;
+    if (eventId !== null && this.processedEvents.has(eventId)) return;
     const offset = this.offsetForMessage(kafkaPosition, positionKey);
-    const records = createCockroachSourceRecords(this.tables.get(cockroachTableKey(table))!, keyValue === null ? null : asText(keyValue), value, {
+    const records = createCockroachSourceRecords(this.tables.get(cockroachTableKey(table))!, keyJson, value, {
       sourcePartition: { server: this.options.topicPrefix },
       sourceOffset: offset,
       topicPrefix: this.options.topicPrefix,
       resolvedTimestamp: this.readCursor(),
-      sourceTimestampMs: this.readTimestampMs(),
-      sourceTimestampNanos: this.sourceTimestampNanos,
+      sourceTimestampMs: commitTimes?.milliseconds ?? this.readTimestampMs(),
+      sourceTimestampNanos: commitTimes?.nanoseconds ?? this.sourceTimestampNanos,
       tombstonesOnDelete: this.options.tombstonesOnDelete,
     });
     this.queue.push(...records);
+    if (eventId !== null) {
+      this.processedEvents.set(eventId, true);
+      if (this.processedEvents.size > MAX_DEDUP_CACHE_SIZE) {
+        const oldest = this.processedEvents.keys().next().value;
+        if (oldest !== undefined) this.processedEvents.delete(oldest);
+      }
+    }
   }
 
   private needsSchemaRefresh(table: CockroachTableId, value: Readonly<Record<string, unknown>>): boolean {
@@ -587,6 +602,8 @@ class CockroachDbSourceTask implements SourceTask {
       for (const { table } of this.tables.values()) {
         if (withoutPrefix === cockroachTableKey(table) || withoutPrefix === `${table.schema}.${table.table}`) return table;
       }
+      const matches = [...this.tables.values()].filter(({ table }) => withoutPrefix === table.table);
+      if (matches.length === 1) return matches[0]!.table;
     }
     const source = isRecord(value.source) ? value.source : value;
     const schema = source.schema_name ?? source.schema ?? source.table_schema;
@@ -806,7 +823,7 @@ function asText(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value instanceof Uint8Array) return Buffer.from(value).toString('utf8');
   if (value === undefined || value === null) return '';
-  return JSON.stringify(value);
+  return stringifyConnectJson(value);
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { link, open, readFile, stat, unlink } from 'node:fs/promises';
 import { hostname } from 'node:os';
+import { performance } from 'node:perf_hooks';
 
 export type FileLockHandle = Awaited<ReturnType<typeof open>>;
 type FileLockStats = Awaited<ReturnType<FileLockHandle['stat']>>;
@@ -17,18 +18,14 @@ export async function acquireFileLock(path: string): Promise<FileLockHandle> {
   }
 
   let existing: string;
-  let lock: { pid?: unknown; hostname?: unknown };
   try {
-    ({ content: existing, lock } = await readLockMetadata(path));
+    ({ content: existing } = await readLockMetadata(path));
   } catch (error) {
     if (isErrno(error, 'ENOENT')) return createLock(path);
     throw error;
   }
 
-  const pid = lock.pid;
-  const lockHost = lock.hostname;
-  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid < 1 ||
-    lockHost !== hostname() || isProcessAlive(pid)) {
+  if (!isStaleLock(existing)) {
     throw new Error(`File is already in use: ${path}`);
   }
 
@@ -180,9 +177,12 @@ function isProcessAlive(pid: number): boolean {
 
 function isStaleLock(content: string): boolean {
   try {
-    const lock = JSON.parse(content) as { pid?: unknown; hostname?: unknown };
-    return typeof lock.pid === 'number' && Number.isInteger(lock.pid) && lock.pid > 0 &&
-      lock.hostname === hostname() && !isProcessAlive(lock.pid);
+    const lock = JSON.parse(content) as { pid?: unknown; hostname?: unknown; createdAt?: unknown };
+    if (typeof lock.pid !== 'number' || !Number.isInteger(lock.pid) || lock.pid < 1 ||
+      lock.hostname !== hostname()) return false;
+    // A restarted process can receive the same PID as the process that wrote the lock.
+    if (lock.pid === process.pid && typeof lock.createdAt === 'number' && lock.createdAt < Math.floor(performance.timeOrigin)) return true;
+    return !isProcessAlive(lock.pid);
   } catch {
     return false;
   }

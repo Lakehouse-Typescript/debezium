@@ -1,7 +1,7 @@
 import type { Pgoutput } from 'pg-logical-replication';
 import { isDeepStrictEqual } from 'node:util';
 import { SourceError } from '../core/errors.js';
-import { stringifyJson } from '../core/sink.js';
+import { jsonByteLength } from '../core/json-size.js';
 import type {
   ChangeEnvelope,
   ChangeRecord,
@@ -53,6 +53,7 @@ export interface CommittedBatch {
   readonly records: readonly ChangeRecord[];
   readonly lsn: string;
   readonly txId?: number;
+  readonly bufferedBytes?: number;
 }
 
 export type PgoutputAction = CommittedBatch | null;
@@ -225,7 +226,7 @@ export class PgoutputRecordBuilder {
     this.transaction = null;
     this.origin = null;
     this.originLsn = null;
-    return { records: transaction.records, lsn, txId: transaction.xid };
+    return { records: transaction.records, lsn, txId: transaction.xid, bufferedBytes: transaction.bufferedBytes };
   }
 
   private insert(lsn: string, message: Pgoutput.MessageInsert): ChangeRecord[] {
@@ -494,12 +495,12 @@ export class PgoutputRecordBuilder {
   }
 
   private addBufferedRecord(transaction: PendingTransaction, record: ChangeRecord): void {
-    const bytes = Buffer.byteLength(stringifyJson({
+    const bytes = jsonByteLength({
       topic: record.topic,
       key: record.key,
       value: record.value,
       ...(record.headers === undefined ? {} : { headers: record.headers }),
-    }), 'utf8') + 1;
+    }) + 1;
     if (bytes > this.options.maxTransactionBytes - transaction.bufferedBytes) {
       throw new SourceError(
         `PostgreSQL transaction ${transaction.xid} exceeded maxTransactionBytes (${this.options.maxTransactionBytes})`,

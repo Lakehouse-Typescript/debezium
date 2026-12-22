@@ -105,6 +105,11 @@ export interface PostgresConnectorRunOptions {
   readonly sourceOffset?: SourceOffset;
 }
 
+interface BufferedStreamingBatch {
+  readonly batch: CommittedBatch;
+  readonly sourceOffset: SourceOffset;
+}
+
 function createDebeziumProtocolBuffersPlugin(slotStreamParams: string): ProtocolBuffersPlugin {
   class DebeziumProtocolBuffersPlugin extends optionalPgLogicalReplication.ProtocolBuffersPlugin {
     constructor(private readonly slotStreamParams: string) {
@@ -160,6 +165,8 @@ export class PostgresConnector {
   private readOnlySnapshotPrepared = false;
   private readonly watermarkWaiters = new Map<string, () => void>();
   private signalOperations: Promise<void> = Promise.resolve();
+  private streamingBatchFlush: (() => Promise<void>) | null = null;
+  private streamingBatchSuspensions = 0;
   private lastSourceOffset: SourceOffset | null = null;
   private lastTransactionId: bigint | null = null;
 
@@ -217,7 +224,11 @@ export class PostgresConnector {
   }
 
   handleSignal(signal: DebeziumSignal, command?: StandardSignalCommand): Promise<void> {
-    const current = this.signalOperations.then(() => this.processSignal(signal, command));
+    this.streamingBatchSuspensions += 1;
+    const current = this.signalOperations.then(async () => {
+      await this.streamingBatchFlush?.();
+      await this.processSignal(signal, command);
+    }).finally(() => { this.streamingBatchSuspensions -= 1; });
     this.signalOperations = current.catch(() => undefined);
     return current;
   }
@@ -588,9 +599,16 @@ export class PostgresConnector {
   ): Promise<void> {
     if (signal.aborted) return;
     const metadataClient: { current: Client | null } = { current: null };
+    let metadataFailure: Error | null = null;
+    let onMetadataFailure: ((error: unknown) => void) | undefined;
     const getMetadataClient = async (): Promise<Client> => {
       if (metadataClient.current !== null) return metadataClient.current;
       metadataClient.current = new optionalPg.Client(createPgClientConfig(this.options.connection));
+      // An idle pg client emits connection failures outside query promises.
+      metadataClient.current.on('error', (error) => {
+        metadataFailure = error;
+        onMetadataFailure?.(error);
+      });
       await metadataClient.current.connect();
       await configurePgClientSession(metadataClient.current);
       return metadataClient.current;
@@ -601,11 +619,20 @@ export class PostgresConnector {
         await getMetadataClient(),
         this.options,
       );
+      if (metadataFailure !== null) throw metadataFailure;
     } catch (error) {
       await metadataClient.current?.end().catch(() => undefined);
       throw error;
     }
-    const service = new optionalPgLogicalReplication.LogicalReplicationService(createPgClientConfig(this.options.connection), {
+    const durableLsn = (): string | undefined => this.checkpoint?.lsn;
+    class DurableReplicationService extends optionalPgLogicalReplication.LogicalReplicationService {
+      override acknowledge(lsn: string, ping = false): Promise<boolean> {
+        const checkpointLsn = durableLsn();
+        if (checkpointLsn === undefined) return Promise.resolve(false);
+        return super.acknowledge(compareLsns(lsn, checkpointLsn) > 0 ? checkpointLsn : lsn, ping);
+      }
+    }
+    const service = new DurableReplicationService(createPgClientConfig(this.options.connection), {
       acknowledge: {
         auto: false,
         timeoutSeconds: this.options.lsnFlushMode === 'connector_and_driver'
@@ -648,6 +675,8 @@ export class PostgresConnector {
       rejectFailure(error);
       void service.stop().catch(() => undefined);
     };
+    onMetadataFailure = (error) => fail(new SourceError('PostgreSQL metadata connection failed', { cause: error }));
+    if (metadataFailure !== null) onMetadataFailure(metadataFailure);
     let statusUpdateInFlight = false;
     let statusUpdateTimer: ReturnType<typeof setInterval> | null = null;
     service.on('start', () => {
@@ -694,6 +723,54 @@ export class PostgresConnector {
         () => pendingCallbacks.delete(operation),
       );
       return operation;
+    };
+    let buffered: BufferedStreamingBatch[] = [];
+    let bufferedBytes = 0;
+    let batchTimer: ReturnType<typeof setTimeout> | null = null;
+    const flushBatch = async (): Promise<void> => {
+      if (batchTimer !== null) clearTimeout(batchTimer);
+      batchTimer = null;
+      if (buffered.length === 0) return;
+      const batches = buffered;
+      buffered = [];
+      bufferedBytes = 0;
+      await this.persistStreamingBatches(batches, builder, service);
+    };
+    const flushFromSignal = (): Promise<void> => trackCallback(flushBatch);
+    if (this.options.streamingBatchSize > 1) this.streamingBatchFlush = flushFromSignal;
+    const acceptBatch = async (batch: CommittedBatch): Promise<void> => {
+      if (this.options.streamingBatchSize === 1) {
+        await this.persistAndAcknowledge(batch, builder, service);
+        return;
+      }
+      const bytes = batch.bufferedBytes;
+      const canBatch = bytes !== undefined && bytes <= this.options.streamingBatchMaxBytes && !this.options.readOnly &&
+        this.streamingBatchSuspensions === 0 && !this.incrementalContext.snapshotRunning &&
+        this.incrementalSnapshotRun === null && this.incrementalWindowCollection === null &&
+        (this.options.signalDataCollections.length === 0 ||
+          !batch.records.some((record) => this.signalFromRecord(record) !== null));
+      if (!canBatch) {
+        await flushBatch();
+        await this.persistAndAcknowledge(batch, builder, service);
+        return;
+      }
+      const previousLsn = buffered.at(-1)?.batch.lsn ?? this.checkpoint?.lsn;
+      if (previousLsn === undefined || compareLsns(batch.lsn, previousLsn) < 0) {
+        throw new SourceError(`PostgreSQL returned an older LSN ${batch.lsn} after ${previousLsn ?? 'no checkpoint'}`);
+      }
+      if (bufferedBytes + bytes > this.options.streamingBatchMaxBytes) await flushBatch();
+      if (batch.txId !== undefined) this.lastTransactionId = BigInt(batch.txId);
+      buffered.push({ batch, sourceOffset: this.sourceOffsetFor(batch.lsn, 'false') });
+      bufferedBytes += bytes;
+      if (buffered.length >= this.options.streamingBatchSize) {
+        await flushBatch();
+      } else if (batchTimer === null) {
+        batchTimer = setTimeout(() => {
+          batchTimer = null;
+          void trackCallback(flushBatch).catch(() => undefined);
+        }, this.options.streamingBatchIntervalMs);
+        batchTimer.unref?.();
+      }
     };
     let lastProgressLogAt = 0;
     const reportProgress = (lsn: string): void => {
@@ -783,9 +860,10 @@ export class PostgresConnector {
         }
         const action = builder.process(frameLsn, message);
         if (action === null) return;
-        await this.persistAndAcknowledge(action, builder, service);
-        reportProgress(action.lsn);
+        await acceptBatch(action);
+        reportProgress(this.checkpoint?.lsn ?? checkpoint.lsn);
         if (stopAtLsn !== undefined && compareLsns(action.lsn, stopAtLsn) >= 0) {
+          await flushBatch();
           reachedStoppingLsn = true;
           void service.stop().catch(() => undefined);
         }
@@ -795,6 +873,7 @@ export class PostgresConnector {
     }));
     service.on('heartbeat', (lsn, _timestamp, shouldRespond) => trackCallback(async () => {
       if (stopAtLsn !== undefined && compareLsns(lsn, stopAtLsn) >= 0) {
+        await flushBatch();
         reachedStoppingLsn = true;
         void service.stop().catch(() => undefined);
         return;
@@ -825,6 +904,9 @@ export class PostgresConnector {
       const outcome = await Promise.race([subscription, failure, stop.promise]);
       if (outcome === 'stopped') return;
     } finally {
+      onMetadataFailure = undefined;
+      if (batchTimer !== null) clearTimeout(batchTimer);
+      if (this.streamingBatchFlush === flushFromSignal) this.streamingBatchFlush = null;
       if (statusUpdateTimer !== null) clearInterval(statusUpdateTimer);
       stop.cleanup();
       await service.destroy().catch(() => undefined);
@@ -879,6 +961,38 @@ export class PostgresConnector {
     await this.offsetStore.save(updated);
     this.log('info', `Reconciled PostgreSQL resume position to ${updated.lsn}`);
     return updated;
+  }
+
+  private async persistStreamingBatches(
+    batches: readonly BufferedStreamingBatch[],
+    builder: PgoutputRecordBuilder,
+    service: LogicalReplicationService,
+  ): Promise<void> {
+    const current = this.checkpoint;
+    const last = batches.at(-1);
+    if (current === null || last === undefined) throw new SourceError('PostgreSQL connector has no checkpoint or batch');
+    if (compareLsns(last.batch.lsn, current.lsn) < 0) {
+      throw new SourceError(`PostgreSQL returned an older LSN ${last.batch.lsn} after ${current.lsn}`);
+    }
+    const records: ChangeRecord[] = [];
+    const sourceOffsets: SourceOffset[] = [];
+    for (const { batch, sourceOffset } of batches) {
+      for (const record of batch.records) {
+        records.push(record);
+        sourceOffsets.push(sourceOffset);
+      }
+    }
+    if (records.length > 0) {
+      await this.sink.writeBatch(records, { sourceOffset: last.sourceOffset, sourceOffsets });
+    }
+    const checkpoint = { ...current, lsn: last.batch.lsn };
+    await this.offsetStore.save(checkpoint);
+    this.checkpoint = checkpoint;
+    this.lastSourceOffset = last.sourceOffset;
+    builder.acknowledgeCommitted(last.batch.lsn);
+    if (this.options.lsnFlushMode !== 'manual') {
+      await this.flushReplicationLsn(service, last.batch.lsn);
+    }
   }
 
   private async persistAndAcknowledge(

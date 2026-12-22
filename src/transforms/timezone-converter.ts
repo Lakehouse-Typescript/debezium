@@ -56,7 +56,8 @@ export class TimezoneConverter<R extends ConnectRecord<R>> implements Transforma
   apply(record: R): R | null {
     if (!(record.value instanceof Struct) || !Envelope.isEnvelopeSchema(record.valueSchema)) return record;
     const value = record.value;
-    const tableValue = nestedStruct(value, 'source')?.get<unknown>('table');
+    const source = nestedStruct(value, 'source');
+    const tableValue = source?.schema.field('table') === undefined ? null : source.get<unknown>('table');
     const table = typeof tableValue === 'string' ? tableValue : null;
     const topic = record.topic;
     const mode: MatchMode = this.includeRules.length > 0
@@ -210,12 +211,12 @@ function convertLogicalTimestamp(schemaName: string, value: unknown, zone: strin
   if (schemaName === 'io.debezium.time.MicroTimestamp') {
     const epoch = readBigInt(value, schemaName);
     const offset = zoneOffsetAt(zone, Number(epoch / 1000n));
-    return epoch - BigInt(offset) * 1_000_000n;
+    return epoch + BigInt(offset) * 1_000_000n;
   }
   if (schemaName === 'io.debezium.time.NanoTimestamp') {
     const epoch = readBigInt(value, schemaName);
     const offset = zoneOffsetAt(zone, Number(epoch / 1_000_000n));
-    return epoch - BigInt(offset) * 1_000_000_000n;
+    return epoch + BigInt(offset) * 1_000_000_000n;
   }
   if (schemaName === 'io.debezium.time.Timestamp') {
     if (value instanceof Date) return new Date(value.getTime() + zoneOffsetAt(zone, value.getTime()) * 1000);

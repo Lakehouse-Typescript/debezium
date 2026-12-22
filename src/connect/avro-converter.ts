@@ -113,8 +113,9 @@ export class AvroConverter implements Converter {
     const avroType = createAvroType(avroSchema);
     try {
       const decoded = avroType.fromBuffer(bytes.subarray(5));
-      const schema = connectSchemaFromAvro(avroSchema);
-      return Object.freeze({ schema, value: connectValueFromAvro(avroSchema, schema, decoded) });
+      const expanded = expandAvroNames(avroSchema);
+      const schema = connectSchemaFromAvro(expanded);
+      return Object.freeze({ schema, value: connectValueFromAvro(expanded, schema, decoded) });
     } catch (error) {
       if (error instanceof ConnectDataError) throw error;
       throw new ConnectDataError(`Could not decode Avro data for Schema Registry ID ${schemaId}`, { cause: error });
@@ -245,7 +246,10 @@ class ConfluentSchemaRegistryClient {
   }
 }
 
-function avroSchemaFromConnect(schema: Schema, state = { nextName: 0 }): AvroSchema {
+function avroSchemaFromConnect(
+  schema: Schema,
+  state = { nextName: 0, names: new Map<string, Schema>() },
+): AvroSchema {
   let base: AvroSchema;
   switch (schema.type) {
     case 'int8':
@@ -284,9 +288,10 @@ function avroSchemaFromConnect(schema: Schema, state = { nextName: 0 }): AvroSch
     case 'map': {
       const keySchema = schema.keySchema!;
       const valueSchema = avroSchemaFromConnect(schema.valueSchema!, state);
+      const storedKeySchema = () => JSON.stringify(avroSchemaFromConnect(keySchema));
       if (keySchema.type === 'string' && !keySchema.optional && !keySchema.hasDefaultValue) {
         base = annotate({ type: 'map', values: valueSchema }, schema, {
-          'connect.map.key.schema': JSON.stringify(avroSchemaFromConnect(keySchema, state)),
+          'connect.map.key.schema': storedKeySchema(),
         });
       } else {
         const entryName = `ConnectMapEntry${state.nextName++}`;
@@ -300,13 +305,22 @@ function avroSchemaFromConnect(schema: Schema, state = { nextName: 0 }): AvroSch
               { name: 'value', type: valueSchema },
             ],
           },
-        }, schema, { 'connect.map.key.schema': JSON.stringify(avroSchemaFromConnect(keySchema, state)) });
+        }, schema, { 'connect.map.key.schema': storedKeySchema() });
       }
       break;
     }
     case 'struct': {
       const fullName = schema.name ?? `ConnectRecord${state.nextName++}`;
       const { name, namespace } = splitAvroName(fullName);
+      const previous = state.names.get(fullName);
+      if (previous !== undefined) {
+        if (!previous.withOptional(false).equals(schema.withOptional(false))) {
+          throw new ConnectDataError(`Conflicting Avro record definitions for ${fullName}`);
+        }
+        base = fullName;
+        break;
+      }
+      state.names.set(fullName, schema);
       base = annotate({
         type: 'record',
         name,
@@ -320,6 +334,44 @@ function avroSchemaFromConnect(schema: Schema, state = { nextName: 0 }): AvroSch
     }
   }
   return schema.optional ? ['null', base] : base;
+}
+
+function expandAvroNames(schema: AvroSchema): AvroSchema {
+  const names = new Map<string, AvroObject>();
+  function expand(current: AvroSchema, namespace: string, active: ReadonlySet<string>): AvroSchema {
+    if (isAvroUnion(current)) return current.map((branch) => expand(branch, namespace, active));
+    if (typeof current === 'string') {
+      const qualified = current.includes('.') || !namespace ? current : `${namespace}.${current}`;
+      const definition = names.get(qualified) ?? names.get(current);
+      if (definition === undefined) return current;
+      if (active.has(qualified)) throw new ConnectDataError(`Recursive Avro record ${qualified} cannot be represented as a Connect schema`);
+      return expand(definition, namespace, active);
+    }
+    if (!isRecord(current)) return current;
+    if (current['type'] === 'record') {
+      const rawName = stringProperty(current, 'name');
+      if (rawName === undefined) return current;
+      const declaredNamespace = stringProperty(current, 'namespace') ?? namespace;
+      const fullName = rawName.includes('.') || !declaredNamespace ? rawName : `${declaredNamespace}.${rawName}`;
+      const childNamespace = fullName.includes('.') ? fullName.slice(0, fullName.lastIndexOf('.')) : '';
+      names.set(fullName, current);
+      if (active.has(fullName)) throw new ConnectDataError(`Recursive Avro record ${fullName} cannot be represented as a Connect schema`);
+      const next = new Set(active);
+      next.add(fullName);
+      if (!Array.isArray(current['fields'])) return current;
+      return { ...current, fields: current['fields'].map((field: unknown) =>
+        isRecord(field) && isAvroSchema(field['type'])
+          ? { ...field, type: expand(field['type'], childNamespace, next) } : field) };
+    }
+    if (current['type'] === 'array' && isAvroSchema(current['items'])) {
+      return { ...current, items: expand(current['items'], namespace, active) };
+    }
+    if (current['type'] === 'map' && isAvroSchema(current['values'])) {
+      return { ...current, values: expand(current['values'], namespace, active) };
+    }
+    return current;
+  }
+  return expand(schema, '', new Set());
 }
 
 function annotate(base: AvroObject, schema: Schema, extra: Readonly<Record<string, unknown>> = {}): AvroObject {
@@ -473,7 +525,7 @@ function connectValueFromAvro(avroSchema: AvroSchema, connectSchema: Schema, val
   if (isAvroUnion(avroSchema)) {
     const nonNull = avroSchema.find((branch) => branch !== 'null');
     if (nonNull === undefined) throw new ConnectDataError('Avro union schema has no value branch');
-    return connectValueFromAvro(nonNull, withOptional(connectSchema, false), value);
+    return connectValueFromAvro(nonNull, connectSchema, value);
   }
   if (connectSchema.type === 'bytes') return Buffer.from(value as Uint8Array);
   if (connectSchema.type === 'array') {

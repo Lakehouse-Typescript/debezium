@@ -1,4 +1,5 @@
 import { ConnectDataError, Schema, Struct } from '../connect/data.js';
+import { Envelope } from '../connect/envelope.js';
 import type { SinkRecord } from '../connect/sink-record.js';
 import type { NormalizedJdbcSinkOptions } from './config.js';
 import type { JdbcChangeField, JdbcTableIdentifier } from './dialect.js';
@@ -21,7 +22,12 @@ export function resolveJdbcSinkChange(record: SinkRecord, options: NormalizedJdb
   }
 
   const originalValue = unwrapCloudEvent(record.value, record.valueSchema);
-  const envelope = asStruct(originalValue);
+  const valueStruct = asStruct(originalValue);
+  const envelope = valueStruct !== null && (Envelope.isEnvelopeSchema(valueStruct.schema) ||
+    (valueStruct.schema.field('before') !== undefined && valueStruct.schema.field('after') !== undefined &&
+      valueStruct.schema.field('source') !== undefined))
+    ? valueStruct
+    : null;
   const source = envelope !== null && envelope.schema.field('source') !== undefined ? envelope.get('source') : null;
   const table = tryResolveTable(record.topic, options, source);
   if (table === null) {

@@ -113,6 +113,31 @@ test('commits only the acknowledged prefix of each partition after a writer fail
   await offsets.close();
 });
 
+test('keeps the remaining polled records when a later write fails', async () => {
+  const records = [record(1, 'a'), record(1, 'b'), record(2, 'a'), record(2, 'b'), record(3, 'a'), record(3, 'b')];
+  const task = batchTask(records);
+  const offsets = new MemorySourceOffsetStore();
+  const failure = new Error('second write failed');
+  const writes = [];
+  const worker = new SourceWorker({
+    connector: connectorFor([task]), config: { 'max.batch.size': '2' }, offsets,
+    writer: {
+      async writeBatch(batch) {
+        writes.push([...batch]);
+        if (writes.length === 2) throw new SourceRecordWriterError([{ record: batch[0] }], failure);
+      },
+    },
+  });
+
+  await assert.rejects(worker.run(), failure);
+  assert.deepEqual(writes, [records.slice(0, 2), records.slice(2, 4)]);
+  assert.deepEqual(task.processed, [records[0], records[1], records[2]]);
+  assert.deepEqual(await offsets.getOffset({ server: 'a' }), { position: 2 });
+  assert.deepEqual(await offsets.getOffset({ server: 'b' }), { position: 1 });
+  assert.equal(task.commits.length, 0);
+  await offsets.close();
+});
+
 test('closes transformations when stopped before the worker starts', async () => {
   let closed = 0;
   const transformations = new TransformationChain([{

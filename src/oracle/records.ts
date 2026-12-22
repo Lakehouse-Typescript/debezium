@@ -739,7 +739,7 @@ function decimalParts(value: string): { readonly unscaled: bigint; readonly scal
   if (decimal === null) throw new ConnectDataError(`Oracle decimal value ${value} is invalid`);
   const scale = (decimal[3] ?? '').length;
   const magnitude = BigInt(`${decimal[2]}${decimal[3] ?? ''}`);
-  return { unscaled: decimal[1] === '-' ? -magnitude : magnitude, scale };
+  return { unscaled: match[1] === '-' ? -magnitude : magnitude, scale };
 }
 
 function scaleValue(parts: { readonly unscaled: bigint; readonly scale: number }, scale: number): bigint {

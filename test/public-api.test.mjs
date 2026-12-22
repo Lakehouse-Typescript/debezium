@@ -48,7 +48,7 @@ test('normalizes safe connector defaults', () => {
   });
 
   assert.equal(options.snapshotMode, 'initial');
-  assert.equal(options.snapshotIsolationMode, 'serializable');
+  assert.equal(options.snapshotIsolationMode, 'repeatable-read');
   assert.equal(options.publicationAutoCreateMode, 'all-tables');
   assert.equal(options.pgoutputDataFormat, 'text');
   assert.equal(options.binaryHandlingMode, 'bytes');

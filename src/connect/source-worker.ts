@@ -460,12 +460,17 @@ export class SourceWorker {
 
   private async pollTask(task: SourceTask, signal: AbortSignal, taskId: number): Promise<void> {
     let pendingRecords: readonly SourceRecord[] = Object.freeze([]);
-    let outputRecordsForPolledBatch = new Set<SourceRecord>();
+    let nextRecord = 0;
+    const outputRecordsForPolledBatch = new Set<SourceRecord>();
     let pendingCommits: SourceRecordCommit[] = [];
     while (!signal.aborted) {
       await this.pauseGate.wait(signal);
       if (signal.aborted) return;
-      if (pendingRecords.length === 0) {
+      if (nextRecord === pendingRecords.length) {
+        pendingRecords = Object.freeze([]);
+        nextRecord = 0;
+        outputRecordsForPolledBatch.clear();
+        pendingCommits = [];
         const polledRecords = await task.poll();
         if (signal.aborted) return;
         await this.pauseGate.wait(signal);
@@ -481,11 +486,10 @@ export class SourceWorker {
           throw new ConnectDataError('Source task returned the same record more than once in a batch');
         }
         pendingRecords = Object.freeze([...polledRecords]);
-        outputRecordsForPolledBatch = new Set<SourceRecord>();
-        pendingCommits = [];
       }
-      const records = pendingRecords.slice(0, this.maxBatchSize);
-      pendingRecords = pendingRecords.slice(records.length);
+      const records = pendingRecords.slice(nextRecord, nextRecord + this.maxBatchSize);
+      nextRecord += records.length;
+      const hasPendingRecords = nextRecord < pendingRecords.length;
       const outputBySource = new Map<SourceRecord, SourceRecord>();
       const sourceByOutput = new Map<SourceRecord, SourceRecord>();
       for (const record of records) {
@@ -546,7 +550,7 @@ export class SourceWorker {
       if (topics.length > 0) this.onTopicsUsed?.(Object.freeze(topics), taskId);
 
       const interruptedWrite = writerFailure !== null ||
-        (signal.aborted && (committedRecords.size !== outputRecords.length || pendingRecords.length > 0));
+        (signal.aborted && (committedRecords.size !== outputRecords.length || hasPendingRecords));
       if (!interruptedWrite && committedRecords.size !== outputRecords.length) {
         throw new ConnectDataError(`Source record writer acknowledged ${committedRecords.size} of ${outputRecords.length} records`);
       }
@@ -575,7 +579,7 @@ export class SourceWorker {
         for (const commit of orderedCommits) pendingCommits.push(commit);
         if (interruptedWrite) {
           const processed = new Set(pendingCommits.map(({ record }) => record));
-          const unprocessed = [...records, ...pendingRecords].filter((record) => !processed.has(record));
+          const unprocessed = [...records, ...pendingRecords.slice(nextRecord)].filter((record) => !processed.has(record));
           const firstUnprocessed = new Map<string, SourceRecord>();
           for (const record of unprocessed) {
             const partition = canonicalSourcePartition(record.sourcePartition);
@@ -594,7 +598,7 @@ export class SourceWorker {
             return true;
           });
         }
-        if ((interruptedWrite || pendingRecords.length === 0) && pendingCommits.length > 0) {
+        if ((interruptedWrite || !hasPendingRecords) && pendingCommits.length > 0) {
           const offsets = pendingCommits.map((commit) => ({
             partition: commit.record.sourcePartition,
             offset: commit.sourceOffset ?? commit.record.sourceOffset,
@@ -602,7 +606,7 @@ export class SourceWorker {
           if (task.commitOffsets === undefined) await this.offsets.commitBatch(offsets);
           else await task.commitOffsets(offsets);
         }
-        if (!interruptedWrite && pendingRecords.length === 0) await task.commit?.();
+        if (!interruptedWrite && !hasPendingRecords) await task.commit?.();
       } catch (commitError) {
         if (writerFailure !== null) {
           throw new AggregateError([writerFailure.originalError, commitError], 'Sink write and partial source commit both failed');

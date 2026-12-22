@@ -200,7 +200,7 @@ function postgresTypeDimensions(
     };
   }
   if (typeName === 'varchar' || typeName === 'bpchar' || typeName === 'bit' || typeName === 'varbit') {
-    const length = typeModifier - 4;
+    const length = typeName === 'bit' || typeName === 'varbit' ? typeModifier : typeModifier - 4;
     return {
       typeExpression: length >= 0 ? `${typeName}(${length})` : typeName,
       length: length >= 0 ? length : null,

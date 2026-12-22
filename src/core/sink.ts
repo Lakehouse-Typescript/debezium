@@ -17,7 +17,10 @@ export interface ChangeEventSink<Row extends JsonObject = JsonObject> {
 }
 
 export interface ChangeEventBatchMetadata {
+  /** The final offset represented by this batch. */
   readonly sourceOffset?: Readonly<Record<string, unknown>>;
+  /** Individual record offsets when a batch spans transactions. */
+  readonly sourceOffsets?: readonly Readonly<Record<string, unknown>>[];
 }
 
 export class JsonLinesFileSink implements ChangeEventSink {
@@ -130,6 +133,7 @@ function normalizeValue(value: unknown, encodeBigInt: (value: bigint) => unknown
   if (typeof value === 'bigint') {
     return encodeBigInt(value);
   }
+  if (typeof value === 'number' && !Number.isFinite(value)) return String(value);
   if (value instanceof Date) return value.toISOString();
   if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
   if (Array.isArray(value)) return value.map((member) => normalizeValue(member, encodeBigInt));

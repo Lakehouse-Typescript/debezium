@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { createConnection } from 'mysql2/promise';
 import type { ConnectionOptions, RowDataPacket } from 'mysql2';
@@ -64,6 +65,11 @@ export interface BinlogSourceConnectorOptions {
   readonly ignoreGtidOnRecovery?: boolean;
   readonly maxTransactionEvents?: number;
   readonly maxBufferedTransactions?: number;
+  readonly reconnect?: {
+    readonly initialDelayMs?: number;
+    readonly maxDelayMs?: number;
+    readonly maxRetries?: number;
+  };
   readonly signalDataCollectionList?: readonly string[];
   readonly incrementalSnapshotChunkSize?: number;
   readonly incrementalSnapshotWatermarkingStrategy?: 'insert_insert' | 'insert_delete';
@@ -101,6 +107,11 @@ interface NormalizedBinlogOptions {
   readonly ignoreGtidOnRecovery: boolean;
   readonly maxTransactionEvents: number;
   readonly maxBufferedTransactions: number;
+  readonly reconnect: {
+    readonly initialDelayMs: number;
+    readonly maxDelayMs: number;
+    readonly maxRetries: number;
+  };
   readonly signalDataCollections: readonly BinlogSignalDataCollection[];
   readonly incrementalSnapshotChunkSize: number;
   readonly incrementalSnapshotWatermarkingStrategy: 'insert_insert' | 'insert_delete';
@@ -304,6 +315,9 @@ class BinlogSourceTask implements SourceTask {
   private signalOperations: Promise<void> = Promise.resolve();
   private lastCommittedOffset: SourceOffset | null = null;
   private eventProcessing: Promise<void> = Promise.resolve();
+  private binlogResumeOptions: ReturnType<typeof offsetStartOptions> | null = null;
+  private reconnecting = false;
+  private reconnectOperation: Promise<void> | null = null;
 
   constructor(
     private readonly options: NormalizedBinlogOptions,
@@ -405,6 +419,7 @@ class BinlogSourceTask implements SourceTask {
     this.cancelSnapshotConnection();
     this.closeIncrementalSnapshotConnection();
     await this.eventProcessing;
+    await this.reconnectOperation?.catch(() => undefined);
     await this.snapshotRun?.catch(() => undefined);
     await this.incrementalSnapshotRun?.catch(() => undefined);
     await this.options.schemaHistoryStore.close?.();
@@ -428,74 +443,144 @@ class BinlogSourceTask implements SourceTask {
 
   private async startBinlog(startOptions: ReturnType<typeof offsetStartOptions>): Promise<void> {
     const signal = this.taskSignal!;
-    this.client = new optionalVlaskyZongji.default(this.options.connection);
-    this.client.on('binlog', (event) => {
+    const client = new optionalVlaskyZongji.default(this.options.connection);
+    this.client = client;
+    this.binlogResumeOptions ??= startOptions;
+    let ready = false;
+    client.on('binlog', (event) => {
+      if (this.client !== client || this.reconnecting) return;
+      // The client's GTID set can advance while earlier events await processing.
+      const gtids = client.gtidSet;
       this.eventProcessing = this.eventProcessing.then(async () => {
         if (this.finished) return;
-        await this.handleEvent(event);
+        await this.handleEvent(event, gtids);
       }).catch((error: unknown) => this.fail(asError(error)));
     });
-    this.client.on('error', (error) => this.fail(error));
-    this.client.on('stopped', () => this.finish());
+    client.on('error', (error) => {
+      if (!ready || this.client !== client || signal.aborted || this.finished) return;
+      if (isRetryableBinlogConnectionError(error)) this.beginBinlogReconnect(client, error);
+      else this.fail(error);
+    });
+    client.on('stopped', () => {
+      if (ready && this.client === client && !signal.aborted && !this.finished) {
+        this.beginBinlogReconnect(client, new Error('Binlog connection stopped unexpectedly'));
+      }
+    });
+    if (this.abortListener !== null) signal.removeEventListener('abort', this.abortListener);
     this.abortListener = () => {
       this.client?.stop();
       this.finish();
     };
     signal.addEventListener('abort', this.abortListener, { once: true });
 
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = () => signal.removeEventListener('abort', onAbort);
-      const onAbort = () => {
-        this.client?.removeListener('ready', onReady);
-        this.client?.removeListener('error', onStartError);
-        reject(signal.reason instanceof Error ? signal.reason : new Error('Binlog task stopped'));
-      };
-      const onReady = () => {
-        cleanup();
-        this.client?.removeListener('error', onStartError);
-        resolve();
-      };
-      const onStartError = (error: Error) => {
-        cleanup();
-        this.client?.removeListener('ready', onReady);
-        reject(error);
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-      this.client?.once('ready', onReady);
-      this.client?.once('error', onStartError);
-      try {
-        this.client?.start({
-          serverId: this.options.serverId,
-          includeEvents: [
-            'format',
-            'rotate',
-            'previousgtids',
-            'mariadbgtidlist',
-            'gtid',
-            'anonymousgtid',
-            'mariadbgtid',
-            'query',
-            'xid',
-            'tablemap',
-            'writerows',
-            'updaterows',
-            'deleterows',
-            'heartbeat',
-            'transactionpayload',
-            'partialupdaterows',
-          ],
-          ...startOptions,
-        });
-        if (signal.aborted) onAbort();
-      } catch (error) {
-        cleanup();
-        this.client?.removeListener('ready', onReady);
-        this.client?.removeListener('error', onStartError);
-        reject(asError(error));
-      }
-    });
-    const filename = this.client.get('filename');
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const cleanup = () => signal.removeEventListener('abort', onAbort);
+        const onAbort = () => {
+          client.removeListener('ready', onReady);
+          client.removeListener('error', onStartError);
+          reject(signal.reason instanceof Error ? signal.reason : new Error('Binlog task stopped'));
+        };
+        const onReady = () => {
+          cleanup();
+          client.removeListener('error', onStartError);
+          ready = true;
+          this.reconnecting = false;
+          const filename = client.get('filename');
+          const position = client.get('position');
+          if (startOptions.startAtEnd && typeof filename === 'string' && typeof position === 'number') {
+            this.binlogResumeOptions = { filename, position };
+          }
+          resolve();
+        };
+        const onStartError = (error: Error) => {
+          cleanup();
+          client.removeListener('ready', onReady);
+          reject(error);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        client.once('ready', onReady);
+        client.once('error', onStartError);
+        try {
+          client.start({
+            serverId: this.options.serverId,
+            includeEvents: [
+              'format',
+              'rotate',
+              'previousgtids',
+              'mariadbgtidlist',
+              'gtid',
+              'anonymousgtid',
+              'mariadbgtid',
+              'query',
+              'xid',
+              'tablemap',
+              'writerows',
+              'updaterows',
+              'deleterows',
+              'heartbeat',
+              'transactionpayload',
+              'partialupdaterows',
+            ],
+            ...startOptions,
+          });
+          if (signal.aborted) onAbort();
+        } catch (error) {
+          cleanup();
+          client.removeListener('ready', onReady);
+          client.removeListener('error', onStartError);
+          reject(asError(error));
+        }
+      });
+    } catch (error) {
+      if (this.client === client) this.client = null;
+      client.stop();
+      throw error;
+    }
+    const filename = client.get('filename');
     if (typeof filename === 'string') this.currentFilename = filename;
+  }
+
+  private beginBinlogReconnect(client: ZongJi, error: Error): void {
+    if (this.reconnecting || this.finished || this.taskSignal?.aborted) return;
+    this.reconnecting = true;
+    this.client = null;
+    client.stop();
+    let operation: Promise<void>;
+    operation = this.reconnectBinlog(error).catch((failure: unknown) => {
+      if (!this.taskSignal?.aborted) this.fail(asError(failure));
+    }).finally(() => {
+      if (this.reconnectOperation === operation) this.reconnectOperation = null;
+    });
+    this.reconnectOperation = operation;
+  }
+
+  private async reconnectBinlog(initialError: Error): Promise<void> {
+    const signal = this.taskSignal!;
+    await this.eventProcessing;
+    this.resetTransaction();
+    let error = initialError;
+    for (let attempt = 0; !signal.aborted; attempt++) {
+      if (attempt >= this.options.reconnect.maxRetries) {
+        throw new ConnectDataError(`Binlog reconnect failed after ${attempt} attempts`, { cause: error });
+      }
+      const delayMs = Math.min(
+        this.options.reconnect.initialDelayMs * (2 ** Math.min(attempt, 30)),
+        this.options.reconnect.maxDelayMs,
+      );
+      await delay(delayMs, signal);
+      if (signal.aborted) return;
+      try {
+        const resume = this.binlogResumeOptions;
+        if (resume === null) throw new ConnectDataError('Binlog has no safe resume position');
+        await this.startBinlog(resume);
+        return;
+      } catch (failure) {
+        if (signal.aborted) return;
+        error = asError(failure);
+        if (!isRetryableBinlogConnectionError(error)) throw error;
+      }
+    }
   }
 
   private async beginInitialSnapshot(signal: AbortSignal, includeDdl = this.options.includeSchemaChanges): Promise<InitialSnapshotState> {
@@ -642,7 +727,7 @@ class BinlogSourceTask implements SourceTask {
     connection.destroy();
   }
 
-  private async handleEvent(event: AnyBinlogEvent): Promise<void> {
+  private async handleEvent(event: AnyBinlogEvent, gtids: string | undefined): Promise<void> {
     if (this.finished) return;
     try {
       switch (event.getTypeName()) {
@@ -657,7 +742,7 @@ class BinlogSourceTask implements SourceTask {
           this.transactionStartTimestamp = event.timestamp;
           return;
         case 'Query':
-          await this.handleQuery(event as BinlogEventByTypeName<'Query'>);
+          await this.handleQuery(event as BinlogEventByTypeName<'Query'>, gtids);
           return;
         case 'TableMap':
           this.handleTableMap(event as BinlogEventByTypeName<'TableMap'>);
@@ -672,7 +757,7 @@ class BinlogSourceTask implements SourceTask {
           this.handleDeleteRows(event as BinlogEventByTypeName<'DeleteRows'>);
           return;
         case 'Xid':
-          await this.completeTransaction(event);
+          await this.completeTransaction(event, gtids);
           return;
         case 'TransactionPayload':
           throw new ConnectDataError(
@@ -743,7 +828,7 @@ class BinlogSourceTask implements SourceTask {
     }
   }
 
-  private async handleQuery(event: BinlogEventByTypeName<'Query'>): Promise<void> {
+  private async handleQuery(event: BinlogEventByTypeName<'Query'>, gtids: string | undefined): Promise<void> {
     const sql = event.query.trim().replace(/;+\s*$/, '');
     const query = sql.toUpperCase();
     if (/^(?:BEGIN|START\s+TRANSACTION)(?:\s|$)/.test(query)) {
@@ -753,7 +838,7 @@ class BinlogSourceTask implements SourceTask {
       return;
     }
     if (query === 'COMMIT') {
-      await this.completeTransaction(event);
+      await this.completeTransaction(event, gtids);
       return;
     }
     if (query === 'ROLLBACK') {
@@ -778,7 +863,7 @@ class BinlogSourceTask implements SourceTask {
         pos: event.nextPosition,
         row: 0,
         ...(event.gtid === undefined ? {} : { gtid: event.gtid }),
-        ...(this.client?.gtidSet === undefined ? {} : { gtids: this.client.gtidSet }),
+        ...(gtids === undefined ? {} : { gtids }),
       }),
     };
     if (metadata.filename.length === 0) {
@@ -803,7 +888,10 @@ class BinlogSourceTask implements SourceTask {
       });
       await this.options.schemaHistoryStore.append(historyRecord);
     }
-    if (!this.options.includeSchemaChanges) return;
+    if (!this.options.includeSchemaChanges) {
+      this.rememberBinlogPosition(event.nextPosition);
+      return;
+    }
 
     const records: SourceRecord[] = [];
     for (const change of changes) {
@@ -830,6 +918,7 @@ class BinlogSourceTask implements SourceTask {
         'Binlog source cannot keep up; maxBufferedTransactions=' + this.options.maxBufferedTransactions + ' was reached',
       );
     }
+    this.rememberBinlogPosition(event.nextPosition);
   }
 
   private async refreshSchemaMetadata(
@@ -1143,8 +1232,24 @@ class BinlogSourceTask implements SourceTask {
     this.transactionStartPosition ??= Math.max(0, event.nextPosition - event.size);
     this.transactionStartTimestamp ??= event.timestamp;
     const record = this.toRecord(table, event, operation, before, after, row);
-    this.transactionRecords.push(record);
+    const keyChanged = operation === 'u' && before !== null && after !== null && record.key instanceof Struct &&
+      record.key.schema.fields.some(({ name }) => !isDeepStrictEqual(before[name], after[name]));
+    if (keyChanged) {
+      this.appendRecord(this.toRecord(table, event, 'd', before, null, row), 'd');
+      this.appendRecord(this.toRecord(table, event, 'c', null, after, row), 'c');
+    } else {
+      this.appendRecord(record, operation);
+    }
     this.deduplicateIncrementalWindow(table, before, after);
+    if (this.transactionRecords.length > this.options.maxTransactionEvents) {
+      throw new ConnectDataError(
+        'Binlog transaction exceeds maxTransactionEvents=' + this.options.maxTransactionEvents,
+      );
+    }
+  }
+
+  private appendRecord(record: SourceRecord, operation: 'c' | 'u' | 'd'): void {
+    this.transactionRecords.push(record);
     if (operation === 'd' && this.options.tombstonesOnDelete) {
       this.transactionRecords.push(new SourceRecord({
         sourcePartition: record.sourcePartition,
@@ -1158,11 +1263,6 @@ class BinlogSourceTask implements SourceTask {
         timestamp: record.timestamp,
         headers: record.headers,
       }));
-    }
-    if (this.transactionRecords.length > this.options.maxTransactionEvents) {
-      throw new ConnectDataError(
-        'Binlog transaction exceeds maxTransactionEvents=' + this.options.maxTransactionEvents,
-      );
     }
   }
 
@@ -1305,7 +1405,7 @@ class BinlogSourceTask implements SourceTask {
 
   private fieldSchema(table: BinlogTable, column: ColumnSchema): Schema {
     const metadata = binlogColumnMetadata(table, column);
-    return buildRelationalFieldSchema(metadata, columnSchema(column), this.customConverters, this.columnMappers);
+    return buildRelationalFieldSchema(metadata, columnSchema(column, metadata.optional), this.customConverters, this.columnMappers);
   }
 
   private tableFor(tableMap: Record<number, TableMapEntry>, tableId: number): BinlogTable {
@@ -1738,7 +1838,7 @@ class BinlogSourceTask implements SourceTask {
       signalTable.database === database && signalTable.table === table);
   }
 
-  private async completeTransaction(event: AnyBinlogEvent): Promise<void> {
+  private async completeTransaction(event: AnyBinlogEvent, gtids: string | undefined): Promise<void> {
     const pendingSignals = this.transactionSignals;
     const pendingRecords = this.transactionRecords;
     const transactionId = this.currentTransactionId;
@@ -1748,6 +1848,7 @@ class BinlogSourceTask implements SourceTask {
       (transactionId !== null || transactionStartPosition !== null || transactionStartTimestamp !== null);
     if (pendingRecords.length === 0 && !hasTransactionMetadata && pendingSignals.length === 0) {
       this.resetTransaction();
+      this.rememberBinlogPosition(event.nextPosition);
       return;
     }
     const filename = this.currentFilename;
@@ -1756,7 +1857,7 @@ class BinlogSourceTask implements SourceTask {
       file: filename,
       pos: event.nextPosition,
       ...(this.currentTransactionId === null ? {} : { gtid: this.currentTransactionId }),
-      ...(this.client?.gtidSet === undefined ? {} : { gtids: this.client.gtidSet }),
+      ...(gtids === undefined ? {} : { gtids }),
     });
     this.lastCommittedOffset = baseOffset;
     this.resetTransaction();
@@ -1822,6 +1923,13 @@ class BinlogSourceTask implements SourceTask {
       throw new ConnectDataError(
         'Binlog source cannot keep up; maxBufferedTransactions=' + this.options.maxBufferedTransactions + ' was reached',
       );
+    }
+    this.rememberBinlogPosition(event.nextPosition);
+  }
+
+  private rememberBinlogPosition(position: number): void {
+    if (this.currentFilename !== null && Number.isSafeInteger(position) && position >= 4) {
+      this.binlogResumeOptions = { filename: this.currentFilename, position };
     }
   }
 
@@ -2064,6 +2172,22 @@ function normalizeOptions(
     throw new ConnectDataError('incrementalSnapshotWatermarkingStrategy must be insert_insert or insert_delete');
   }
   const maxTransactionEvents = options.maxTransactionEvents ?? 100_000;
+  if (options.reconnect !== undefined &&
+    (typeof options.reconnect !== 'object' || options.reconnect === null || Array.isArray(options.reconnect))) {
+    throw new ConnectDataError('reconnect must be an object');
+  }
+  const reconnect = {
+    initialDelayMs: options.reconnect?.initialDelayMs ?? 1000,
+    maxDelayMs: options.reconnect?.maxDelayMs ?? 30_000,
+    maxRetries: options.reconnect?.maxRetries ?? Number.POSITIVE_INFINITY,
+  };
+  if (!Number.isSafeInteger(reconnect.initialDelayMs) || reconnect.initialDelayMs < 0 ||
+    !Number.isSafeInteger(reconnect.maxDelayMs) || reconnect.maxDelayMs < reconnect.initialDelayMs ||
+    reconnect.maxDelayMs > 2_147_483_647 ||
+    !(Number.isSafeInteger(reconnect.maxRetries) || reconnect.maxRetries === Number.POSITIVE_INFINITY) ||
+    reconnect.maxRetries < 0) {
+    throw new ConnectDataError('reconnect requires valid delays and a non-negative maxRetries');
+  }
   const provideTransactionMetadata = options.provideTransactionMetadata ?? false;
   const includeSchemaChanges = options.includeSchemaChanges ?? true;
   const includeSchemaComments = options.includeSchemaComments ?? false;
@@ -2134,6 +2258,7 @@ function normalizeOptions(
     ignoreGtidOnRecovery: options.ignoreGtidOnRecovery ?? false,
     maxTransactionEvents,
     maxBufferedTransactions,
+    reconnect: Object.freeze(reconnect),
     signalDataCollections: parseBinlogSignalCollections(options.signalDataCollectionList),
     incrementalSnapshotChunkSize,
     incrementalSnapshotWatermarkingStrategy,
@@ -2847,8 +2972,9 @@ function schemaTableFromRows(
     primaryKeyColumnNames: Object.freeze([...primaryKeyColumnNames]),
     columns: Object.freeze(columnRows.map((column) => {
       const typeName = column.DATA_TYPE.toLowerCase();
-      const length = numericMetadata(column.CHARACTER_MAXIMUM_LENGTH) ??
+      const rawLength = numericMetadata(column.CHARACTER_MAXIMUM_LENGTH) ??
         numericMetadata(column.NUMERIC_PRECISION) ?? numericMetadata(column.DATETIME_PRECISION);
+      const length = rawLength === null ? null : Math.min(rawLength, 2_147_483_647);
       const scale = numericMetadata(column.NUMERIC_SCALE);
       return Object.freeze({
         name: column.COLUMN_NAME,
@@ -3124,12 +3250,9 @@ function parseEnumValues(columnType: string): readonly string[] | null {
   return values.length === 0 ? null : Object.freeze(values);
 }
 
-function columnSchema(column: ColumnSchema): Schema {
+function columnSchema(column: ColumnSchema, optional: boolean): Schema {
   const type = column.COLUMN_TYPE.toLowerCase();
   const unsigned = column.UNSIGNED === true || /\bunsigned\b/.test(type);
-  if (/^tinyint\s*\(\s*1\s*\)/.test(type) && !unsigned) {
-    return Schema.primitive('boolean', { optional: true });
-  }
   if (/^tinyint\b/.test(type)) return Schema.primitive('int16', { optional: true });
   if (/^smallint\b/.test(type)) return Schema.primitive(unsigned ? 'int32' : 'int16', { optional: true });
   if (/^mediumint\b/.test(type)) return Schema.primitive('int32', { optional: true });
@@ -3139,13 +3262,13 @@ function columnSchema(column: ColumnSchema): Schema {
   if (/^(double|real)\b/.test(type)) return Schema.primitive('float64', { optional: true });
   if (/^(decimal|numeric)\b/.test(type)) return decimalSchema(decimalScale(type));
   if (/^date\b/.test(type)) {
-    return Schema.primitive('int32', { name: 'io.debezium.time.Date', optional: true });
+    return Schema.primitive('int32', { name: 'io.debezium.time.Date', optional });
   }
   if (/^time\b/.test(type)) {
     return Schema.primitive('int64', { name: 'io.debezium.time.MicroTime', optional: true });
   }
   if (/^(timestamp|datetime)\b/.test(type)) {
-    return Schema.primitive('int64', { name: 'io.debezium.time.MicroTimestamp', optional: true });
+    return Schema.primitive('int64', { name: 'io.debezium.time.MicroTimestamp', optional });
   }
   if (/^(binary|varbinary|tinyblob|blob|mediumblob|longblob|bit)\b/.test(type)) {
     return Schema.primitive('bytes', { optional: true });
@@ -3186,7 +3309,8 @@ function binlogColumnMetadata(table: BinlogTable, column: ColumnSchema) {
     nativeType,
     typeName,
     typeExpression: schemaColumn?.typeExpression ?? column.COLUMN_TYPE,
-    length: schemaColumn?.length ?? mysqlColumnLength(column.COLUMN_TYPE),
+    length: typeName === 'tinyint' ? mysqlColumnLength(column.COLUMN_TYPE) :
+      schemaColumn?.length ?? mysqlColumnLength(column.COLUMN_TYPE),
     scale: schemaColumn?.scale ?? mysqlColumnScale(column.COLUMN_TYPE),
     optional: schemaColumn?.optional ?? true,
     hasDefaultValue: defaultValueExpression !== null,
@@ -3285,6 +3409,10 @@ function mapRow(
 
 function convertColumnValue(value: unknown, column: ColumnSchema, schema: Schema): unknown {
   const type = column.COLUMN_TYPE.toLowerCase();
+  if (/^(date|datetime|timestamp)\b/.test(type) && typeof value === 'string' &&
+    /^\d{4}-(?:00-\d{2}|\d{2}-00)(?:$|[ T])/.test(value)) {
+    return schema.optional ? null : /^date\b/.test(type) ? 0 : 0n;
+  }
   if (schema.type === 'boolean') {
     if (value === true || value === 1 || value === 1n || value === '1') return true;
     if (value === false || value === 0 || value === 0n || value === '0') return false;
@@ -3401,6 +3529,21 @@ function timestampToMicros(value: unknown): bigint {
 
 function tableKey(database: string, table: string): string {
   return database + '\u0000' + table;
+}
+
+function isRetryableBinlogConnectionError(error: unknown): boolean {
+  const codes = new Set([
+    'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'ETIMEDOUT',
+    'PROTOCOL_CONNECTION_LOST', 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR', 'ER_SERVER_SHUTDOWN', 'ER_CONNECTION_KILLED',
+  ]);
+  const seen = new Set<Error>();
+  let current = error;
+  while (current instanceof Error && !seen.has(current)) {
+    seen.add(current);
+    if ('code' in current && typeof current.code === 'string' && codes.has(current.code)) return true;
+    current = current.cause;
+  }
+  return false;
 }
 
 function asError(error: unknown): Error {

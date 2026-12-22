@@ -172,7 +172,7 @@ export class JsonConverter implements Converter, HeaderConverter {
 
   asJsonSchema(schema: Schema | null): JsonObject | null {
     if (schema === null) return null;
-    const json: JsonObject = { type: schema.type };
+    const json: JsonObject = { type: schema.type === 'float32' ? 'float' : schema.type === 'float64' ? 'double' : schema.type };
     switch (schema.type) {
       case 'array':
         json['items'] = this.asJsonSchema(schema.valueSchema!);
@@ -207,7 +207,7 @@ export class JsonConverter implements Converter, HeaderConverter {
       throw new ConnectDataError('Schema must contain a string type field');
     }
 
-    const type = json['type'];
+    const type = json['type'] === 'float' ? 'float32' : json['type'] === 'double' ? 'float64' : json['type'];
     const options: SchemaOptions = this.schemaOptions(json);
     let fields: SchemaFieldDefinition[] = [];
     let keySchema: Schema | undefined;
@@ -314,6 +314,9 @@ export class JsonConverter implements Converter, HeaderConverter {
     }
 
     switch (schema.type) {
+      case 'float32':
+      case 'float64':
+        return Number.isFinite(value as number) ? value : String(value);
       case 'bytes':
         return Buffer.from(value as Uint8Array).toString('base64');
       case 'array':
@@ -335,7 +338,8 @@ export class JsonConverter implements Converter, HeaderConverter {
   private toJsonWithoutSchema(value: unknown): unknown {
     if (value === null) return null;
     if (typeof value === 'bigint') return assertInt64(value);
-    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string') return value;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : String(value);
+    if (typeof value === 'boolean' || typeof value === 'string') return value;
     if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
     if (value instanceof Date) return value.toISOString();
     if (Array.isArray(value)) return value.map((member) => this.toJsonWithoutSchema(member));
@@ -665,6 +669,7 @@ function jsonInteger(value: unknown, name: string): bigint {
 }
 
 function jsonNumber(value: unknown, name: string): number {
+  if (value === 'NaN' || value === 'Infinity' || value === '-Infinity') return Number(value);
   if (value instanceof JsonNumber) {
     const number = Number(value.value);
     if (!Number.isFinite(number)) throw new ConnectDataError(`${name} is outside the supported number range`);

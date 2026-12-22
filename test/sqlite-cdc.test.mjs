@@ -47,6 +47,104 @@ function operation(record) {
   return record.valueSchema?.field('op') === undefined ? 'schema' : record.value.get('op');
 }
 
+test('SQLite preserves temporal text and full REAL precision in snapshots and changes', async () => {
+  const fixture = await databaseFixture();
+  const offsets = new MemorySourceOffsetStore();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error('Capture timed out')), 8000);
+  const rows = [];
+  let running;
+  try {
+    fixture.database.exec('CREATE TABLE readings (id INTEGER PRIMARY KEY, day DATE, stamp DATETIME, amount REAL)');
+    const insert = fixture.database.prepare('INSERT INTO readings VALUES (?, ?, ?, ?)');
+    insert.run(1, '2024-02-29', '2024-02-29 12:34:56.123456', 0.10000000000000002);
+    running = workerFor(fixture.path, offsets, {
+      async writeBatch(records) {
+        for (const record of records) {
+          if (!['r', 'c'].includes(operation(record)) || record.value.get('source').get('table') !== 'readings') continue;
+          const after = record.value.get('after');
+          rows.push([after.get('day'), after.get('stamp'), after.get('amount')]);
+          if (operation(record) === 'r') insert.run(2, '2025-01-01', '2025-01-01 01:02:03.987654', 1.2345678901234567);
+          else setImmediate(() => controller.abort());
+        }
+      },
+    }).run({ signal: controller.signal });
+    await running;
+    assert.deepEqual(rows, [
+      ['2024-02-29', '2024-02-29 12:34:56.123456', 0.10000000000000002],
+      ['2025-01-01', '2025-01-01 01:02:03.987654', 1.2345678901234567],
+    ]);
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+    await running?.catch(() => undefined);
+    await offsets.close();
+    await fixture.close();
+  }
+});
+
+test('SQLite waits asynchronously for an active writer before taking a snapshot', async () => {
+  const fixture = await databaseFixture();
+  const offsets = new MemorySourceOffsetStore();
+  let released = false;
+  fixture.database.exec("BEGIN IMMEDIATE; INSERT INTO items VALUES (4, 'four')");
+  const release = setTimeout(() => {
+    fixture.database.exec('COMMIT');
+    released = true;
+  }, 50);
+  const rows = [];
+  try {
+    await workerFor(fixture.path, offsets, {
+      async writeBatch(records) {
+        rows.push(...records.filter((record) => operation(record) === 'r').map((record) => record.key.get('id')));
+      },
+    }, { snapshotMode: 'initial_only' }).run();
+    assert.equal(released, true);
+    assert.deepEqual(rows, [1n, 2n, 3n, 4n]);
+  } finally {
+    clearTimeout(release);
+    if (!released) fixture.database.exec('ROLLBACK');
+    await offsets.close();
+    await fixture.close();
+  }
+});
+
+test('SQLite captures both changes from REPLACE when recursive triggers are enabled', async () => {
+  const fixture = await databaseFixture();
+  const offsets = new MemorySourceOffsetStore();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error('Capture timed out')), 8000);
+  const received = [];
+  let running;
+  try {
+    fixture.database.exec('PRAGMA recursive_triggers = ON');
+    running = workerFor(fixture.path, offsets, {
+      async writeBatch(records) {
+        for (const record of records) {
+          received.push(record);
+          if (operation(record) === 'c') setImmediate(() => controller.abort());
+        }
+      },
+    }).run({ signal: controller.signal });
+    void running.catch(() => undefined);
+    while ((await offsets.getOffset({ server: 'app' }))?.snapshot !== 'last') {
+      controller.signal.throwIfAborted();
+      await delay(10);
+    }
+    fixture.database.exec("INSERT OR REPLACE INTO items VALUES (1, 'replacement')");
+    await running;
+    assert.deepEqual(received.map(operation).slice(-3), ['d', 'tombstone', 'c']);
+    assert.equal(received.at(-3).value.get('before').get('name'), 'one');
+    assert.equal(received.at(-1).value.get('after').get('name'), 'replacement');
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+    await running?.catch(() => undefined);
+    await offsets.close();
+    await fixture.close();
+  }
+});
+
 test('SQLite emits nested row fields in JSON', async () => {
   const fixture = await databaseFixture();
   const offsets = new MemorySourceOffsetStore();
@@ -198,7 +296,7 @@ test('SQLite detects schema changes while a capture is stopped', async () => {
     await workerFor(fixture.path, offsets, { async writeBatch() {} }, { snapshotMode: 'initial_only' }).run();
     fixture.database.exec('ALTER TABLE items RENAME COLUMN name TO title');
     await assert.rejects(
-      workerFor(fixture.path, offsets, { async writeBatch() {} }).run(),
+      workerFor(fixture.path, offsets, { async writeBatch() {} }, { schemaChangeMode: 'fail' }).run(),
       /capture schema changed while stopped/,
     );
   } finally {

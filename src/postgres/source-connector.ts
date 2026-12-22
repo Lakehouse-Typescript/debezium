@@ -167,7 +167,7 @@ class PostgresSourceTask implements SourceTask {
 
 interface PendingRecordBatch {
   readonly records: readonly SourceRecord[];
-  readonly processed: Set<SourceRecord>;
+  readonly remaining: Set<SourceRecord>;
   readonly resolve: () => void;
   readonly reject: (error: unknown) => void;
   settled: boolean;
@@ -200,14 +200,19 @@ class PostgresSourceRecordQueue implements ChangeEventSink<JsonObject> {
   ): Promise<void> {
     if (this.closed) throw new ConnectDataError('PostgreSQL source record queue is closed');
     if (records.length === 0) return;
-    const sourceRecords = Object.freeze(records.map((record) => this.toSourceRecord(record, metadata)));
+    if (metadata?.sourceOffsets !== undefined && metadata.sourceOffsets.length !== records.length) {
+      throw new ConnectDataError('PostgreSQL source offsets must match the number of records');
+    }
+    const sourceRecords = Object.freeze(records.map((record, index) => this.toSourceRecord(
+      record, metadata?.sourceOffsets?.[index] ?? metadata?.sourceOffset,
+    )));
     let resolve!: () => void;
     let reject!: (error: unknown) => void;
     const written = new Promise<void>((resolvePromise, rejectPromise) => {
       resolve = resolvePromise;
       reject = rejectPromise;
     });
-    this.pending.push({ records: sourceRecords, processed: new Set(), resolve, reject, settled: false });
+    this.pending.push({ records: sourceRecords, remaining: new Set(sourceRecords), resolve, reject, settled: false });
     this.wakeReaders();
     await written;
   }
@@ -227,18 +232,19 @@ class PostgresSourceRecordQueue implements ChangeEventSink<JsonObject> {
 
   markProcessed(record: SourceRecord): void {
     const batch = this.active;
-    if (batch === null || !batch.records.includes(record)) {
+    if (batch === null) {
       throw new ConnectDataError('PostgreSQL source task received a commit for a record outside the active batch');
     }
-    if (batch.processed.has(record)) throw new ConnectDataError('PostgreSQL source task record was committed more than once');
-    batch.processed.add(record);
+    if (batch.remaining.delete(record)) return;
+    if (batch.records.includes(record)) throw new ConnectDataError('PostgreSQL source task record was committed more than once');
+    throw new ConnectDataError('PostgreSQL source task received a commit for a record outside the active batch');
   }
 
   commitActiveBatch(): void {
     const batch = this.active;
     if (batch === null) throw new ConnectDataError('PostgreSQL source task has no active record batch to commit');
-    if (batch.processed.size !== batch.records.length) {
-      throw new ConnectDataError(`PostgreSQL source task committed ${batch.processed.size} of ${batch.records.length} records`);
+    if (batch.remaining.size !== 0) {
+      throw new ConnectDataError(`PostgreSQL source task committed ${batch.records.length - batch.remaining.size} of ${batch.records.length} records`);
     }
     this.active = null;
     this.settle(batch, null);
@@ -271,13 +277,13 @@ class PostgresSourceRecordQueue implements ChangeEventSink<JsonObject> {
     this.abort(new ConnectDataError('PostgreSQL source record queue closed'));
   }
 
-  private toSourceRecord(record: ChangeRecord, metadata?: ChangeEventBatchMetadata): SourceRecord {
+  private toSourceRecord(record: ChangeRecord, offset?: Readonly<Record<string, unknown>>): SourceRecord {
     const value = record.value;
     const source = isRecord(value) && isRecord(value.source) ? value.source : null;
     const snapshot = source?.snapshot === true;
     const incrementalSnapshot = source?.snapshot === 'incremental';
     const sourceOffset = connectSourceOffset(
-      metadata?.sourceOffset ?? inferredOffset(source),
+      offset ?? inferredOffset(source),
       source,
       value,
       incrementalSnapshot ? 'incremental' : snapshot,

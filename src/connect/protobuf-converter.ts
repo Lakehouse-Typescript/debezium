@@ -538,8 +538,8 @@ function connectSchemaForProtoField(field: protobuf.Field, intForEnums: boolean)
   }
   if (field.repeated) return Schema.array(protoBaseSchema(field, intForEnums));
   const options: SchemaOptions = {
-    optional: field.hasPresence && field.optional && !field.required,
-    ...(field.defaultValue === undefined ? {} : { defaultValue: field.defaultValue }),
+    optional: field.resolvedType instanceof protobuf.Type || (field.hasPresence && field.optional && !field.required),
+    ...(field.options?.['default'] === undefined ? {} : { defaultValue: field.defaultValue }),
   };
   const typeSchema = protoBaseSchema(field, intForEnums);
   return withSchemaOptions(typeSchema, options);
@@ -551,7 +551,7 @@ function protoBaseSchema(field: protobuf.Field, intForEnums: boolean): Schema {
   const resolved = field.resolvedType;
   if (resolved instanceof protobuf.Type) {
     return Schema.struct(resolved.fieldsArray.map((nestedField) => ({
-      name: nestedField.name,
+      name: protobufFieldMetadata(nestedField).connectName,
       schema: connectSchemaForProtoField(nestedField, intForEnums),
     })), { name: resolved.fullName.replace(/^\./, '') });
   }
@@ -606,7 +606,7 @@ function connectValueFromProto(
     if (connectField === undefined) continue;
     const raw = value[field.name];
     const decoded = protoValueToConnect(field, connectField.schema, raw, intForEnums);
-    result.put(field.name, decoded);
+    result.put(metadata.connectName, decoded);
   }
   return result;
 }
