@@ -6,7 +6,7 @@ import {
   type KafkaConfig,
   type KafkaMessage,
 } from 'kafkajs';
-import { ConnectDataError } from './data.js';
+import { ConnectDataError, Schema } from './data.js';
 import {
   toConnectDataAsync,
   toConnectHeaderAsync,
@@ -17,14 +17,20 @@ import {
   createConnectConverterSet,
   ConverterRegistry,
 } from './converter-registry.js';
+import type { ConnectConversionStage } from './error-handling.js';
 import type { RecordHeader } from './record.js';
-import type { SinkRecordSource, SinkRecordSourceHandlers, SinkSubscription } from './sink-worker.js';
+import type {
+  SinkRecordSource,
+  SinkRecordSourceHandlers,
+  SinkSubscription,
+} from './sink-worker.js';
 import { SinkRecord, type SinkTimestampType } from './sink-record.js';
 import type { SinkPartitionOffset, TopicPartition } from './sink-connector.js';
 
 export interface KafkaJsSinkRecordSourceOptions {
   readonly kafka: KafkaConfig;
   readonly consumer: ConsumerConfig;
+  /** Where a group without committed offsets starts. Defaults to true, like Kafka Connect. */
   readonly fromBeginning?: boolean;
   readonly heartbeatIntervalMs?: number;
   readonly converterConfig?: Readonly<Record<string, unknown>>;
@@ -54,6 +60,8 @@ export class KafkaJsSinkRecordSource implements SinkRecordSource {
   private stopOperation: Promise<void> | null = null;
   private closeOperation: Promise<void> | null = null;
   private runError: unknown;
+  private readonly groupErrors = new WeakSet<object>();
+  private revocation: 'none' | 'revoked' | 'lost' = 'none';
   private hasRunError = false;
   private connectionAttempted = false;
   private connected = false;
@@ -76,7 +84,7 @@ export class KafkaJsSinkRecordSource implements SinkRecordSource {
     this.keyConverter = converters.key;
     this.valueConverter = converters.value;
     this.headerConverter = converters.header;
-    this.fromBeginning = options.fromBeginning ?? false;
+    this.fromBeginning = options.fromBeginning ?? true;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 3000;
     validateHeartbeatInterval(this.heartbeatIntervalMs);
     this.stoppedSignal = new Promise((resolve) => {
@@ -94,13 +102,22 @@ export class KafkaJsSinkRecordSource implements SinkRecordSource {
 
   async commitOffsets(offsets: readonly SinkPartitionOffset[]): Promise<void> {
     if (!this.connected || this.closed) throw new ConnectDataError('Kafka sink record source is not connected');
-    if (offsets.length === 0) return;
-    await this.consumer.commitOffsets(offsets.map(({ partition, offset }) => ({
-      topic: partition.topic,
-      partition: partition.partition,
-      offset: offset.offset.toString(),
-      ...(offset.metadata === undefined ? {} : { metadata: offset.metadata }),
-    })));
+    // Another member may already own and have advanced lost partitions.
+    if (offsets.length === 0 || this.revocation === 'lost') return;
+    try {
+      await this.consumer.commitOffsets(offsets.map(({ partition, offset }) => ({
+        topic: partition.topic,
+        partition: partition.partition,
+        offset: offset.offset.toString(),
+        ...(offset.metadata === undefined ? {} : { metadata: offset.metadata }),
+      })));
+    } catch (error) {
+      if (!isGroupError(error)) throw error;
+      // The next owner reads the uncommitted records again.
+      if (this.revocation === 'revoked' || this.stopped) return;
+      this.groupErrors.add(error);
+      throw error;
+    }
   }
 
   pause(partitions: readonly TopicPartition[]): void {
@@ -182,7 +199,10 @@ export class KafkaJsSinkRecordSource implements SinkRecordSource {
 
   private async subscribe(subscription: SinkSubscription): Promise<void> {
     if (subscription.topicPattern !== undefined) {
-      await this.consumer.subscribe({ topic: new RegExp(subscription.topicPattern), fromBeginning: this.fromBeginning });
+      await this.consumer.subscribe({
+        topic: new RegExp(`^(?!${INTERNAL_TOPICS}$)(?:${subscription.topicPattern})$`),
+        fromBeginning: this.fromBeginning,
+      });
       return;
     }
     if (subscription.topics.length === 0) throw new ConnectDataError('Kafka sink subscription requires at least one topic');
@@ -191,22 +211,31 @@ export class KafkaJsSinkRecordSource implements SinkRecordSource {
 
   private installLifecycleHandlers(handlers: SinkRecordSourceHandlers): void {
     this.eventRemovers.push(this.consumer.on(this.consumer.events.REBALANCING, () => {
-      void this.enqueueLifecycle(async () => {
-        const revoked = [...this.assignment.values()];
-        this.assignment.clear();
-        if (revoked.length > 0) await handlers.onPartitionsRevoked(Object.freeze(revoked));
-      }).catch(() => undefined);
+      void this.enqueueLifecycle(() => this.revokeAssignment(handlers, 'revoked')).catch(() => undefined);
     }));
     this.eventRemovers.push(this.consumer.on(this.consumer.events.GROUP_JOIN, ({ payload }) => {
       void this.enqueueLifecycle(async () => {
+        // KafkaJS emits no REBALANCING event when the coordinator forgot this member or the consumer restarted.
+        await this.revokeAssignment(handlers, 'lost');
         const assigned = Object.entries(payload.memberAssignment)
           .flatMap(([topic, partitions]) => partitions.map((partition) => Object.freeze({ topic, partition })))
           .sort(comparePartitions);
         if (assigned.length > 0) await handlers.onPartitionsAssigned(Object.freeze(assigned));
-        this.assignment.clear();
         for (const partition of assigned) this.assignment.set(partitionKey(partition), partition);
       }).catch(() => undefined);
     }));
+  }
+
+  private async revokeAssignment(handlers: SinkRecordSourceHandlers, reason: 'revoked' | 'lost'): Promise<void> {
+    const revoked = [...this.assignment.values()];
+    this.assignment.clear();
+    if (revoked.length === 0) return;
+    this.revocation = reason;
+    try {
+      await handlers.onPartitionsRevoked(Object.freeze(revoked));
+    } finally {
+      this.revocation = 'none';
+    }
   }
 
   private async handleBatch(
@@ -218,37 +247,46 @@ export class KafkaJsSinkRecordSource implements SinkRecordSource {
       await this.enqueueLifecycle(async () => {
         if (this.hasRunError) throw this.runError;
         if (signal.aborted || !payload.isRunning() || payload.isStale() || payload.batch.messages.length === 0) return;
-        const records = await Promise.all(payload.batch.messages.map((message) => this.toSinkRecord(
-          payload.batch.topic,
-          payload.batch.partition,
-          message,
-        )));
-        await this.processWithHeartbeats(records, payload, handlers);
+        await this.processWithHeartbeats(payload, handlers);
         if (!signal.aborted && payload.isRunning() && !payload.isStale()) {
           for (const message of payload.batch.messages) payload.resolveOffset(message.offset);
         }
       });
     } catch (error) {
-      this.fail(error);
+      this.failUnlessGroupError(error);
       throw error;
     }
   }
 
-  private async processWithHeartbeats(
-    records: readonly SinkRecord[],
-    payload: EachBatchPayload,
-    handlers: SinkRecordSourceHandlers,
-  ): Promise<void> {
+  private async processWithHeartbeats(payload: EachBatchPayload, handlers: SinkRecordSourceHandlers): Promise<void> {
+    const batchSignal = new AbortController();
     let heartbeatError: unknown;
     let heartbeatOperation = Promise.resolve();
     const heartbeatTimer = setInterval(() => {
       heartbeatOperation = heartbeatOperation.then(() => payload.heartbeat()).catch((error: unknown) => {
-        heartbeatError ??= error;
-        this.fail(error);
+        if (heartbeatError !== undefined) return;
+        heartbeatError = error;
+        if (!isGroupError(error)) this.fail(error);
+        else {
+          this.groupErrors.add(error);
+          batchSignal.abort(error);
+        }
       });
     }, this.heartbeatIntervalMs);
     try {
-      await handlers.processRecords(Object.freeze([...records]));
+      const { topic, partition, messages } = payload.batch;
+      const records: SinkRecord[] = [];
+      const skippedRecords: SinkRecord[] = [];
+      for (const message of messages) {
+        const raw = rawSinkRecord(topic, partition, message);
+        const record = await this.toSinkRecord(raw, message, handlers);
+        if (record === undefined) skippedRecords.push(raw);
+        else records.push(record);
+      }
+      await handlers.processRecords(Object.freeze(records), {
+        signal: batchSignal.signal,
+        ...(skippedRecords.length === 0 ? {} : { skippedRecords: Object.freeze(skippedRecords) }),
+      });
     } finally {
       clearInterval(heartbeatTimer);
       await heartbeatOperation;
@@ -256,40 +294,37 @@ export class KafkaJsSinkRecordSource implements SinkRecordSource {
     if (heartbeatError !== undefined) throw heartbeatError;
   }
 
-  private async toSinkRecord(topic: string, partition: number, message: KafkaMessage): Promise<SinkRecord> {
-    const offset = parseOffset(message.offset);
-    const [key, value, headers] = await Promise.all([
-      toConnectDataAsync(this.keyConverter, topic, message.key),
-      toConnectDataAsync(this.valueConverter, topic, message.value),
-      readHeaders(topic, message, this.headerConverter),
-    ]);
-    const timestamp = parseTimestamp(message.timestamp);
-    const timestampType: SinkTimestampType = timestamp === null
-      ? 'NO_TIMESTAMP_TYPE'
-      : (message.attributes & 0x08) === 0 ? 'CREATE_TIME' : 'LOG_APPEND_TIME';
-    return new SinkRecord({
-      topic,
-      kafkaPartition: partition,
-      keySchema: key.schema,
-      key: key.value,
-      valueSchema: value.schema,
-      value: value.value,
-      kafkaOffset: offset,
-      timestamp,
-      timestampType,
-      headers,
-      originalTopic: topic,
-      originalKafkaPartition: partition,
-      originalKafkaOffset: offset,
-    });
+  private async toSinkRecord(
+    raw: SinkRecord,
+    message: KafkaMessage,
+    handlers: SinkRecordSourceHandlers,
+  ): Promise<SinkRecord | undefined> {
+    const convert = async <T>(stage: ConnectConversionStage, operation: () => Promise<T>) =>
+      handlers.convert === undefined ? { value: await operation() } : handlers.convert(raw, stage, operation);
+    const key = await convert('KEY_CONVERTER', () => toConnectDataAsync(this.keyConverter, raw.topic, message.key));
+    if (key === undefined) return undefined;
+    const value = await convert('VALUE_CONVERTER', () => toConnectDataAsync(this.valueConverter, raw.topic, message.value));
+    if (value === undefined) return undefined;
+    const headers = await convert('HEADER_CONVERTER', () => readHeaders(raw.topic, message, this.headerConverter));
+    if (headers === undefined) return undefined;
+    return raw.newRecord(
+      raw.topic, raw.kafkaPartition, key.value.schema, key.value.value, value.value.schema, value.value.value,
+      raw.timestamp, headers.value,
+    );
   }
 
   private enqueueLifecycle(operation: () => Promise<void>): Promise<void> {
     const next = this.lifecycle.then(operation);
     this.lifecycle = next.catch((error: unknown) => {
-      this.fail(error);
+      this.failUnlessGroupError(error);
     });
     return next;
+  }
+
+  private failUnlessGroupError(error: unknown): void {
+    // KafkaJS rejoins the group or restarts the consumer, which then reads the uncommitted batch again.
+    if (error instanceof Error && this.groupErrors.has(error)) return;
+    this.fail(error);
   }
 
   private fail(error: unknown): void {
@@ -325,16 +360,41 @@ export class KafkaJsSinkRecordSource implements SinkRecordSource {
   }
 }
 
+function rawSinkRecord(topic: string, partition: number, message: KafkaMessage): SinkRecord {
+  const offset = parseOffset(message.offset);
+  const timestamp = parseTimestamp(message.timestamp);
+  const timestampType: SinkTimestampType = timestamp === null
+    ? 'NO_TIMESTAMP_TYPE'
+    : (message.attributes & 0x08) === 0 ? 'CREATE_TIME' : 'LOG_APPEND_TIME';
+  return new SinkRecord({
+    topic,
+    kafkaPartition: partition,
+    keySchema: message.key === null ? null : Schema.BYTES_SCHEMA,
+    key: message.key,
+    valueSchema: message.value === null ? null : Schema.BYTES_SCHEMA,
+    value: message.value,
+    kafkaOffset: offset,
+    timestamp,
+    timestampType,
+    headers: rawHeaders(message).map(([key, value]) => ({
+      key, schema: value === null ? null : Schema.BYTES_SCHEMA, value,
+    })),
+    originalTopic: topic,
+    originalKafkaPartition: partition,
+    originalKafkaOffset: offset,
+  });
+}
+
+function rawHeaders(message: KafkaMessage): readonly (readonly [string, Uint8Array | null])[] {
+  return Object.entries(message.headers ?? {}).flatMap(([key, value]) =>
+    (Array.isArray(value) ? value : [value]).map((member) => [key, toBytes(member)] as const));
+}
+
 async function readHeaders(topic: string, message: KafkaMessage, converter: HeaderConverter): Promise<readonly RecordHeader[]> {
-  const rawHeaders = message.headers;
-  if (rawHeaders === undefined) return Object.freeze([]);
   const headers: RecordHeader[] = [];
-  for (const [key, rawValue] of Object.entries(rawHeaders)) {
-    const values = Array.isArray(rawValue) ? rawValue : [rawValue];
-    for (const value of values) {
-      const decoded = await toConnectHeaderAsync(converter, topic, key, toBytes(value));
-      headers.push(Object.freeze({ key, schema: decoded.schema, value: decoded.value }));
-    }
+  for (const [key, value] of rawHeaders(message)) {
+    const decoded = await toConnectHeaderAsync(converter, topic, key, value);
+    headers.push(Object.freeze({ key, schema: decoded.schema, value: decoded.value }));
   }
   return Object.freeze(headers);
 }
@@ -342,6 +402,17 @@ async function readHeaders(topic: string, message: KafkaMessage, converter: Head
 function toBytes(value: Buffer | string | undefined): Uint8Array | null {
   if (value === undefined) return null;
   return typeof value === 'string' ? Buffer.from(value, 'utf8') : value;
+}
+
+const INTERNAL_TOPICS = '(?:__consumer_offsets|__transaction_state|__share_group_state)';
+const REJOIN_ERROR_TYPES = new Set(['REBALANCE_IN_PROGRESS', 'ILLEGAL_GENERATION', 'UNKNOWN_MEMBER_ID']);
+
+/** Whether KafkaJS recovers from a heartbeat or commit failure by rejoining the group or reconnecting. */
+function isGroupError(error: unknown): error is Error {
+  if (!(error instanceof Error) || !error.name.startsWith('KafkaJS')) return false;
+  if (error.name === 'KafkaJSNumberOfRetriesExceeded') return isGroupError(error.cause);
+  return ('retriable' in error && error.retriable === true) ||
+    ('type' in error && REJOIN_ERROR_TYPES.has(String(error.type)));
 }
 
 function parseOffset(offset: string): bigint {

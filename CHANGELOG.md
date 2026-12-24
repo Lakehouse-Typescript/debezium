@@ -1,5 +1,91 @@
 # Changelog
 
+## Unreleased
+
+This release corrects how the connectors read and describe data. Compared with 0.3.0, several schemas, record keys, and defaults change to match Debezium. Read "Changes that can affect consumers" before you upgrade, and try the upgrade on a copy of your setup first.
+
+### Changes that can affect consumers
+
+**PostgreSQL**
+
+- `NOT NULL` columns are now required fields and carry their column default. They were optional before.
+- Through Connect properties, `TRUNCATE` is skipped unless `skipped.operations=none`, as in Debezium. The TypeScript `PostgresConnector` still emits truncates by default.
+- Transactions no longer have a default size limit. Set `max.transaction.events` to keep one.
+- With nanosecond precision, a timestamp outside the supported range is null in a nullable column, and the nearest value in a required one.
+
+**MySQL and MariaDB**
+
+- `TIMESTAMP` is a `ZonedTimestamp` string in UTC. `DATETIME` with up to three fractional digits is in milliseconds.
+- `BIT`, `YEAR`, `ENUM`, `SET`, and geometry columns use Debezium's types.
+- `NOT NULL` columns are required fields.
+- The envelope's `ts_ms` is the time of processing. The time of the change is in `source.ts_ms`.
+- Offsets include GTIDs when the server uses them.
+- Truncates are skipped by default. Deletes from tables without a key are followed by a tombstone.
+- TLS is used when the server offers it, both by the connector and by the JDBC sink. In Connect properties, `database.ssl.mode=required` encrypts without checking the certificate, as in Debezium. Use `verify_ca` or `verify_identity` to check it.
+
+**SQLite**
+
+- Record keys follow the declared primary key, and required columns carry their defaults.
+- The connector stops with an error when the database file was replaced with an older copy.
+
+**MongoDB**
+
+- Record keys, numbers, dates, special characters, and the spaces in JSON text are written like Debezium writes them. A key that was `{"$oid":"…"}` is now `{"$oid": "…"}`, and one that was `{"$numberLong":"8"}` can be `8`. Topics hold two keys for a document if they contain records from 0.3.0.
+- The sink stores record positions in `__connect_topic`, `__connect_partition`, and `__connect_offset`.
+
+**SQL Server, Oracle, and CockroachDB**
+
+- SQL Server time types carry schema version 1.
+- Oracle `DATE` and `TIMESTAMP` are integers in Debezium's time types, and `INTEGER` is a decimal.
+- CockroachDB events have `before` set to null unless the changefeed uses `diff`. Heartbeats go to their own topic.
+
+**Connect, sinks, and transforms**
+
+- JSON converters write numbers and text like Java. `replace.null.with.default` defaults to `true`.
+- The Kafka sink uses `acks=all` and an idempotent producer.
+- A new sink group starts at the beginning of its topics.
+- The SQS and SNS sinks skip tombstones.
+- The Elasticsearch sink writes dates and times as ISO strings.
+- `TimezoneConverter` applies offsets in the correct direction. It subtracted them before.
+- `TimestampRouter` defaults to `yyyyMMdd`, `InsertHeader` infers the type of its value, and 64-bit integers in script transforms are numbers.
+
+### Added
+
+- PostgreSQL: schema filters, `message.key.columns`, `skipped.operations`, `time.precision.mode`, snapshot query overrides, heartbeat queries, and connection retries. Options can change while an offset is kept.
+- MySQL: table changes read from the binary log, incremental snapshots, reconnects, TLS modes, column filters, snapshot query overrides, heartbeats, and handling modes for decimals, unsigned integers, and binary values.
+- SQL Server: `database.names`, `errors.max.retries`, `max.transaction.events`, and a check for changes lost to CDC cleanup. Oracle: `max.transaction.events`. MongoDB: `errors.max.retries`.
+- A warning, `DEBEZIUM_UNUSED_OPTIONS`, that names configured options without an effect.
+- File locks show that their owner is alive, so another host can take over a lock that has been silent for 60 seconds.
+
+### Fixed
+
+- MySQL transactions larger than memory buffers, long-running snapshots, and rows written before a table change no longer lose or misread data.
+- PostgreSQL unchanged TOAST values, domains, enums, special numbers, infinite dates, and out-of-range timestamps are kept or marked like Debezium does it.
+- The MySQL connector and the JDBC sink can log in to accounts that use `caching_sha2_password`, the default since MySQL 8.0.
+- PostgreSQL waits for a replication slot that a stopped connection still holds.
+- PostgreSQL can restart when its offsets are stored in Kafka, Redis, or a Java offset file. It rejected its own saved position before. Oracle continues inside a transaction with these stores.
+- The embedded Engine and the Server use `offset.storage` and `offset.storage.file.filename`. They ignored them and kept offsets in memory, so every start took a new snapshot.
+- PostgreSQL starts again after it was killed before its first position was saved. It takes a new snapshot and keeps the slot, and also accepts a slot that was created in advance. It refused to start before.
+- A signal that cannot be carried out no longer stops a connector. It is ignored with a `DEBEZIUM_SIGNAL_IGNORED` warning, and a snapshot that fails before its first row is skipped with a `DEBEZIUM_SNAPSHOT_SKIPPED` warning.
+- PostgreSQL and Oracle read the next table from its first row after an incremental snapshot of another table was stopped. They skipped rows before.
+- PostgreSQL incremental snapshots read a chunk again when their connection is lost. Its rows could be missing before. Read-only snapshots no longer hold back changes and signals until a table is finished.
+- Incremental snapshots continue at the same row after any number of restarts. A stop signal applies to the tables requested before it, and they stay stopped after a restart.
+- MySQL stops with an error at a snapshot row that cannot be converted. It waited forever before.
+- SQL Server incremental snapshots continue after a column was dropped, streaming no longer keeps the isolation level of the snapshot, and `when_needed_no_data` continues without a snapshot when the saved position is gone.
+- Oracle reconnects after more kinds of lost connections, and warns with `DEBEZIUM_ORACLE_RAC` on clusters, which are not supported.
+- CockroachDB rereads its tables completely after an expired cursor, and a relative cursor such as `-1h30m` keeps its time across reconnects. Other relative forms, such as `-1 day`, are rejected.
+- The MongoDB sink keeps the digits and types of numbers in plain JSON, and fields named `__proto__`.
+
+### Performance
+
+- Snapshots and streaming are faster for PostgreSQL and MySQL. In a local test with 100,000 rows, PostgreSQL snapshots went from about 43,000 to 70,000 rows per second, and streaming from about 23,000 to 46,000.
+- JSON conversion with schemas is about three times faster, because the text of each schema is written once.
+
+### Packaging
+
+- Dependency ranges now have an upper limit, so a new major version of a client cannot break an installation.
+- Continuous integration runs the PostgreSQL and MySQL tests against real servers.
+
 ## 0.3.0
 
 - Added isolated SQLite capture logs, capture identifiers, single-owner locks, explicit adoption of legacy logs, and safe offset-based log compaction.
@@ -203,8 +289,6 @@
 - Corrected PostgreSQL replication-option quoting, publication metadata parsing, and imported-snapshot isolation.
 - Added tests for PostgreSQL replay and publication preservation, SQLite snapshot and change capture, and lifecycle shutdown.
 - Reworked the README and guides with a quick start and task-based documentation.
-
-## Unreleased
 
 ## 0.1.0
 

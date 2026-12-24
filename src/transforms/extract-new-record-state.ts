@@ -108,7 +108,7 @@ export class ExtractNewRecordState<R extends ConnectRecord<R>> implements Transf
           value = before;
           valueSchema = beforeSchema;
           if (value instanceof Struct) {
-            const updated = addDeletedField(value, true);
+            const updated = addDeletedField(value, true, this.replaceNullWithDefault);
             value = updated.value;
             valueSchema = updated.schema;
           }
@@ -118,7 +118,7 @@ export class ExtractNewRecordState<R extends ConnectRecord<R>> implements Transf
       value = after;
       valueSchema = afterSchema;
       if ((this.deleteMode === 'rewrite' || this.deleteMode === 'rewrite-with-tombstone') && value instanceof Struct) {
-        const updated = addDeletedField(value, false);
+        const updated = addDeletedField(value, false, this.replaceNullWithDefault);
         value = updated.value;
         valueSchema = updated.schema;
       }
@@ -148,6 +148,12 @@ export class ExtractNewRecordState<R extends ConnectRecord<R>> implements Transf
       const updated = addMetadataFields(value, envelope, this.addFields, this.replaceNullWithDefault);
       value = updated.value;
       valueSchema = updated.schema;
+    }
+
+    if (value instanceof Struct && value.schema.optional) {
+      // The row is no longer a nullable envelope field. Avro converters would write an optional schema as a union with null.
+      valueSchema = requiredSchema(value.schema);
+      value = copyStruct(value, valueSchema, false);
     }
 
     let result = record.newRecord(
@@ -288,16 +294,16 @@ function resolveSchemaPath(schema: Schema, value: unknown, path: readonly string
   return fieldSchema === null ? null : { schema: fieldSchema, value };
 }
 
-function addDeletedField(value: Struct, deleted: boolean): { readonly schema: Schema; readonly value: Struct } {
+function addDeletedField(value: Struct, deleted: boolean, replaceNullWithDefault: boolean): { readonly schema: Schema; readonly value: Struct } {
   const currentField = value.schema.field(DELETE_FIELD);
   if (currentField !== undefined && currentField.schema.type !== 'string') {
     throw new ConnectDataError(`${DELETE_FIELD} must use a string schema`);
   }
-  const fieldSchema = currentField?.schema ?? Schema.STRING_SCHEMA;
+  const fieldSchema = currentField?.schema ?? Schema.STRING_SCHEMA.withOptional();
   const schema = extendStructSchema(value.schema, currentField === undefined
     ? [{ name: DELETE_FIELD, schema: fieldSchema }]
     : []);
-  const updated = copyStruct(value, schema, true);
+  const updated = copyStruct(value, schema, replaceNullWithDefault);
   updated.put(DELETE_FIELD, deleted ? 'true' : 'false');
   return { schema, value: updated };
 }
@@ -326,7 +332,7 @@ function addMetadataFields(
   }
   if (additions.length === 0) return { schema: value.schema, value };
   const schema = extendStructSchema(value.schema, additions.map((addition) => addition.field));
-  const updated = copyStruct(value, schema, replaceNullWithDefault);
+  const updated = copyStruct(value, schema, false);
   for (const addition of additions) updated.put(addition.reference.outputName, addition.value);
   return { schema, value: updated };
 }
@@ -364,7 +370,18 @@ function extendStructSchema(
     fields.push(field);
     names.add(field.name);
   }
-  return Schema.struct(fields, schemaOptions(base));
+  return Schema.struct(fields, { ...schemaOptions(base), optional: false });
+}
+
+const requiredSchemas = new WeakMap<Schema, Schema>();
+
+function requiredSchema(schema: Schema): Schema {
+  let required = requiredSchemas.get(schema);
+  if (required === undefined) {
+    required = schema.withOptional(false);
+    requiredSchemas.set(schema, required);
+  }
+  return required;
 }
 
 function schemaOptions(schema: Schema): SchemaOptions {
@@ -383,7 +400,7 @@ function copyStruct(value: Struct, schema: Schema, replaceNullWithDefault: boole
     const rawValue = value.get(field.name);
     const fieldValue = rawValue === null && replaceNullWithDefault && field.schema.hasDefaultValue &&
       field.schema.defaultValue !== null ? field.schema.defaultValue : rawValue;
-    result.put(field.name, fieldValue);
+    if (fieldValue !== null || value.has(field.name)) result.put(field.name, fieldValue);
   }
   return result;
 }

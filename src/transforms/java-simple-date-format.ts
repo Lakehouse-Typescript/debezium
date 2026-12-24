@@ -36,15 +36,17 @@ export class JavaSimpleDateFormat {
     if (typeof value !== 'string') throw new ConnectDataError('Timestamp string must be a string');
     const captures: TokenPart[] = [];
     let expression = '^';
-    for (const part of this.parts) {
+    this.parts.forEach((part, index) => {
       if (part.kind === 'literal') {
         expression += escapeRegExp(part.value);
-        continue;
+        return;
       }
-      expression += capturePattern(part.symbol, part.count);
+      // Like Java, a number that touches the next number has exactly as many digits as pattern letters.
+      const next = this.parts[index + 1];
+      const adjacent = next?.kind === 'token' && isNumeric(part) && isNumeric(next);
+      expression += `[ \\t]*${adjacent ? `(\\d{${part.count}})` : capturePattern(part.symbol, part.count)}`;
       captures.push(part);
-    }
-    expression += '$';
+    });
     const match = new RegExp(expression, 'i').exec(value);
     if (match === null) throw new ConnectDataError(`Timestamp ${value} does not match format ${this.pattern}`);
 
@@ -64,7 +66,7 @@ export class JavaSimpleDateFormat {
         case 'y':
         case 'Y': {
           let year = Number(raw);
-          if (part.count === 2 && raw.length <= 2) {
+          if (part.count <= 2 && raw.length === 2) {
             const currentYear = new Date().getUTCFullYear();
             const pivot = currentYear - 80;
             const century = Math.floor(pivot / 100) * 100;
@@ -196,12 +198,15 @@ function formatToken(symbol: string, count: number, date: Date, p: DateParts, zo
       const shown = count === 2 ? year % 100 : year;
       return pad(shown, count);
     }
-    case 'Y': return pad(isoWeekYear(date, zone), count);
+    case 'Y': {
+      const year = weekYear(p);
+      return pad(count === 2 ? year % 100 : year, count);
+    }
     case 'M':
     case 'L': return count === 1 ? String(p.month) : count === 2 ? pad(p.month, 2)
       : count === 3 ? SHORT_MONTHS[p.month - 1]! : count === 4 ? LONG_MONTHS[p.month - 1]! : LONG_MONTHS[p.month - 1]![0]!;
-    case 'w': return pad(weekOfYear(date, zone), count);
-    case 'W': return pad(Math.floor((p.day - 1 + firstWeekOffset(date, zone)) / 7) + 1, count);
+    case 'w': return pad(weekYear(p) > p.year ? 1 : weekNumber(dayOfYear(date, zone), p.weekday), count);
+    case 'W': return pad(weekNumber(p.day, p.weekday), count);
     case 'D': return pad(dayOfYear(date, zone), count);
     case 'd': return pad(p.day, count);
     case 'F': return pad(Math.floor((p.day - 1) / 7) + 1, count);
@@ -240,21 +245,24 @@ function dateParts(date: Date, zone: Zone): DateParts {
   };
 }
 
+function isNumeric(part: TokenPart): boolean {
+  return !'GEazZX'.includes(part.symbol) && !('ML'.includes(part.symbol) && part.count >= 3);
+}
+
 function capturePattern(symbol: string, count: number): string {
   switch (symbol) {
     case 'G': return '(AD|BC|Anno Domini|Before Christ)';
     case 'M':
-    case 'L': return count >= 3 ? '([A-Za-z.]+)' : '(\\d{1,2})';
+    case 'L': return count >= 3 ? '([A-Za-z.]+)' : '(\\d{1,2})(?!\\d)';
     case 'E': return '([A-Za-z.]+)';
     case 'a': return '(AM|PM)';
     case 'z': return '((?:GMT)?(?:Z|[+-]\\d{1,2}(?::?\\d{2})?)|[A-Za-z_]+(?:/[A-Za-z_]+)*)';
     case 'Z': return '(Z|[+-]\\d{4})';
-    case 'X': return count === 1 ? '(Z|[+-]\\d{2})'
+    case 'X': return count === 1 ? '(Z|[+-]\\d{2})(?!:?(?!00)\\d)'
       : count === 2 ? '(Z|[+-]\\d{4})' : '(Z|[+-]\\d{2}:\\d{2})';
     case 'y':
-    case 'Y': return count === 2 ? '(\\d{2})' : '([+-]?\\d{1,6})';
-    case 'S': return '(\\d{1,3})';
-    default: return '(\\d{1,3})';
+    case 'Y': return '([+-]?\\d{1,6})(?!\\d)';
+    default: return '(\\d{1,3})(?!\\d)';
   }
 }
 
@@ -313,20 +321,13 @@ function dayOfYear(date: Date, zone: Zone): number {
   return Math.floor((date.getTime() - start.getTime()) / 86_400_000) + 1;
 }
 
-function firstWeekOffset(date: Date, zone: Zone): number {
-  const first = makeDate({ year: zone === 'UTC' ? date.getUTCFullYear() : date.getFullYear(),
-    month: 1, day: 1, hour: 0, minute: 0, second: 0, millisecond: 0 }, zone);
-  return -dateParts(first, zone).weekday;
+/** Counts weeks that start on Sunday, where the week with the first day of the period is week 1. */
+function weekNumber(dayOfPeriod: number, weekday: number): number {
+  return Math.floor((dayOfPeriod - 1 - weekday + 6) / 7) + 1;
 }
 
-function weekOfYear(date: Date, zone: Zone): number {
-  return Math.floor((dayOfYear(date, zone) - 1 + firstWeekOffset(date, zone)) / 7) + 1;
-}
-
-function isoWeekYear(date: Date, zone: Zone): number {
-  const p = dateParts(date, zone);
-  const adjusted = makeDate({ year: p.year, month: p.month, day: p.day + (4 - (p.weekday || 7)), hour: 0, minute: 0, second: 0, millisecond: 0 }, zone);
-  return zone === 'UTC' ? adjusted.getUTCFullYear() : adjusted.getFullYear();
+function weekYear(p: DateParts): number {
+  return p.month === 12 && p.day - p.weekday + 6 > 31 ? p.year + 1 : p.year;
 }
 
 function pad(value: number, width: number): string {

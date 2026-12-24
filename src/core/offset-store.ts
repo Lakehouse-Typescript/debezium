@@ -28,6 +28,10 @@ export interface SourceIdentity {
   readonly intervalHandlingMode?: 'numeric' | 'string';
   readonly decimalHandlingMode?: 'precise' | 'string' | 'double';
   readonly moneyFractionDigits?: number;
+  readonly schemaIncludeList?: readonly string[];
+  readonly schemaExcludeList?: readonly string[];
+  readonly messageKeyColumns?: string;
+  readonly skippedOperations?: readonly string[];
   readonly tableIncludeList?: readonly string[];
   readonly tableExcludeList?: readonly string[];
   readonly snapshotIncludeCollectionList?: readonly string[];
@@ -250,7 +254,13 @@ function validateCheckpoint(value: unknown): asserts value is Checkpoint {
   if (identity.publishViaPartitionRoot !== undefined && typeof identity.publishViaPartitionRoot !== 'boolean') {
     throw new CheckpointError('Checkpoint partition-root publication setting is invalid');
   }
+  if (identity.messageKeyColumns !== undefined && typeof identity.messageKeyColumns !== 'string') {
+    throw new CheckpointError('Checkpoint messageKeyColumns must be a string');
+  }
   for (const key of [
+    'schemaIncludeList',
+    'schemaExcludeList',
+    'skippedOperations',
     'tableIncludeList',
     'tableExcludeList',
     'snapshotIncludeCollectionList',

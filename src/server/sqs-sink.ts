@@ -94,7 +94,9 @@ export class SqsServerSink implements DebeziumServerSink<SqsServerRecord> {
     if (this.closed) throw new ConnectDataError('SQS server sink is closed');
     if (!this.started) throw new ConnectDataError('SQS server sink has not started');
     for (const record of records) {
-      await this.sendWithRetries(record);
+      // SQS rejects empty messages.
+      const body = messageBody(record);
+      if (body.length > 0) await this.sendWithRetries(body);
       acknowledgeRecord?.(record);
     }
   }
@@ -110,18 +112,18 @@ export class SqsServerSink implements DebeziumServerSink<SqsServerRecord> {
     this.client.destroy();
   }
 
-  private async sendWithRetries(record: SqsServerRecord): Promise<void> {
+  private async sendWithRetries(body: string): Promise<void> {
     let lastFailure: unknown;
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
       try {
         await this.client.send(new optionalAwsSdkClientSqs.SendMessageCommand({
           QueueUrl: this.queueUrl,
-          MessageBody: messageBody(record),
+          MessageBody: body,
           ...(this.queueUrl.endsWith('.fifo') ? { MessageGroupId: this.fifoMessageGroupId } : {}),
         }));
         return;
       } catch (error) {
-        if (hasServiceResponse(error)) throw error;
+        if (isRejectedRequest(error)) throw error;
         lastFailure = error;
         if (attempt < this.maxAttempts) await delay(this.retryIntervalMs);
       }
@@ -148,8 +150,15 @@ function messageBody(record: SqsServerRecord): string {
   return String(value);
 }
 
-function hasServiceResponse(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && '$metadata' in error;
+/** The AWS SDK adds `$metadata` to every error, including connection failures. */
+function isRejectedRequest(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const { name = '', $metadata, $retryable } = error as {
+    name?: string; $metadata?: { httpStatusCode?: number }; $retryable?: object;
+  };
+  const status = $metadata?.httpStatusCode ?? 0;
+  return status >= 400 && status < 500 && status !== 408 && status !== 429 &&
+    $retryable === undefined && !/throttl|overlimit/i.test(name);
 }
 
 function configString(value: unknown, name: string, required = false): string | undefined {

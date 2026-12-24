@@ -8,6 +8,8 @@ import { createSnapshotterForMode, type Snapshotter, type SnapshotterProperties 
 import type { ColumnMappers } from '../relational/column-mappers.js';
 import type { CustomConverter } from '../relational/column-metadata.js';
 import type { CustomConverterFactoryRegistry } from '../relational/custom-converters.js';
+import { parseMessageKeyColumns, type MessageKeyColumnMapping } from '../relational/message-key-columns.js';
+import { assertTemporalPrecisionMode, type TemporalPrecisionMode } from '../relational/temporal-precision.js';
 import { SchemaTopicNamingStrategy, type TopicNamingStrategy } from '../relational/topic-naming-strategy.js';
 
 export type HstoreHandlingMode = 'json' | 'map' | 'raw';
@@ -38,11 +40,12 @@ export type PublicationAutoCreateMode = 'disabled' | 'all-tables' | 'filtered' |
 export const DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER = '__debezium_unavailable_value';
 export const DEFAULT_HEARTBEAT_TOPIC_PREFIX = '__debezium-heartbeat';
 export const DEFAULT_POSTGRES_STREAMING_BATCH_SIZE = 128;
-export const DEFAULT_POSTGRES_MAX_TRANSACTION_EVENTS = 1_000_000;
-export const DEFAULT_POSTGRES_MAX_TRANSACTION_BYTES = 64 * 1024 * 1024;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const DEFAULT_CONNECTION_TIMEOUT_MS = 10_000;
 const DEFAULT_SNAPSHOT_LOCK_TIMEOUT_MS = 10_000;
+
+export type PostgresSkippedOperation = 'c' | 'u' | 'd' | 't';
+const SKIPPABLE_OPERATIONS: ReadonlySet<unknown> = new Set<PostgresSkippedOperation>(['c', 'u', 'd', 't']);
 
 export interface PostgresConnectionOptions {
   readonly host?: string;
@@ -84,11 +87,19 @@ export interface PostgresConnectorOptions {
   readonly snapshotterProperties?: SnapshotterProperties;
   readonly snapshotIsolationMode?: SnapshotIsolationMode;
   readonly snapshotDelayMs?: number;
+  /** Replaces the rows a snapshot reads from a table, by `schema.table` name. The query must return every captured column. */
+  readonly snapshotSelectStatementOverrides?: Readonly<Record<string, string>>;
+  readonly schemaIncludeList?: readonly string[];
+  readonly schemaExcludeList?: readonly string[];
   readonly tableIncludeList?: readonly string[];
   readonly tableExcludeList?: readonly string[];
   readonly snapshotIncludeCollectionList?: readonly string[];
   readonly columnIncludeList?: readonly string[];
   readonly columnExcludeList?: readonly string[];
+  /** Key columns by table, as `<table-pattern>:<column>[,<column>...][;...]`. Other tables use their primary key. */
+  readonly messageKeyColumns?: string;
+  /** Streamed operations to leave out. `PostgresConnector` captures all by default; Connect properties skip truncates. */
+  readonly skippedOperations?: readonly PostgresSkippedOperation[];
   readonly skipMessagesWithoutChange?: boolean;
   readonly messagePrefixIncludeList?: readonly string[];
   readonly messagePrefixExcludeList?: readonly string[];
@@ -99,7 +110,9 @@ export interface PostgresConnectorOptions {
   readonly snapshotBatchSize?: number;
   readonly snapshotLockingMode?: 'none' | 'shared';
   readonly snapshotLockTimeoutMs?: number;
+  /** Stops the connector when one transaction has more events. Unlimited by default. */
   readonly maxTransactionEvents?: number;
+  /** Stops the connector when the events of one transaction take more JSON bytes. Unlimited by default. */
   readonly maxTransactionBytes?: number;
   readonly tombstonesOnDelete?: boolean;
   readonly provideTransactionMetadata?: boolean;
@@ -111,8 +124,12 @@ export interface PostgresConnectorOptions {
   readonly pgoutputOrigin?: PgoutputOrigin;
   readonly intervalHandlingMode?: IntervalHandlingMode;
   readonly decimalHandlingMode?: DecimalHandlingMode;
+  /** Representation of dates, times, and timestamps in Connect records. */
+  readonly timePrecisionMode?: TemporalPrecisionMode;
   readonly moneyFractionDigits?: number;
   readonly heartbeatIntervalMs?: number;
+  /** Statement run in the source database with every heartbeat. */
+  readonly heartbeatActionQuery?: string;
   readonly heartbeatTopicPrefix?: string;
   readonly unavailableValuePlaceholder?: string;
   readonly customConverters?: readonly CustomConverter[];
@@ -153,11 +170,16 @@ export interface NormalizedPostgresConnectorOptions {
   readonly snapshotter: Snapshotter;
   readonly snapshotIsolationMode: SnapshotIsolationMode;
   readonly snapshotDelayMs: number;
+  readonly snapshotSelectStatementOverrides: Readonly<Record<string, string>>;
+  readonly schemaIncludeList: readonly string[];
+  readonly schemaExcludeList: readonly string[];
   readonly tableIncludeList: readonly string[];
   readonly tableExcludeList: readonly string[];
   readonly snapshotIncludeCollectionList: readonly string[];
   readonly columnIncludeList: readonly string[];
   readonly columnExcludeList: readonly string[];
+  readonly messageKeyColumns: readonly MessageKeyColumnMapping[];
+  readonly skippedOperations: ReadonlySet<PostgresSkippedOperation>;
   readonly skipMessagesWithoutChange: boolean;
   readonly messagePrefixIncludeList: readonly string[];
   readonly messagePrefixExcludeList: readonly string[];
@@ -168,8 +190,8 @@ export interface NormalizedPostgresConnectorOptions {
   readonly snapshotBatchSize: number;
   readonly snapshotLockingMode: 'none' | 'shared';
   readonly snapshotLockTimeoutMs: number;
-  readonly maxTransactionEvents: number;
-  readonly maxTransactionBytes: number;
+  readonly maxTransactionEvents: number | null;
+  readonly maxTransactionBytes: number | null;
   readonly tombstonesOnDelete: boolean;
   readonly provideTransactionMetadata: boolean;
   readonly includeSchemaChanges: boolean;
@@ -180,8 +202,10 @@ export interface NormalizedPostgresConnectorOptions {
   readonly pgoutputOrigin: PgoutputOrigin;
   readonly intervalHandlingMode: IntervalHandlingMode;
   readonly decimalHandlingMode: DecimalHandlingMode;
+  readonly timePrecisionMode: TemporalPrecisionMode;
   readonly moneyFractionDigits: number;
   readonly heartbeatIntervalMs: number;
+  readonly heartbeatActionQuery: string | null;
   readonly heartbeatTopicPrefix: string;
   readonly unavailableValuePlaceholder: string;
   readonly reconnect: {
@@ -233,6 +257,23 @@ export function normalizePostgresOptions(
   if (publicationAutoCreateMode !== 'disabled' && publicationAutoCreateMode !== 'all-tables' &&
     publicationAutoCreateMode !== 'filtered' && publicationAutoCreateMode !== 'no-tables') {
     throw new ConfigurationError('publicationAutoCreateMode must be disabled, all-tables, filtered, or no-tables');
+  }
+  const schemaIncludeList = normalizeTableFilter(options.schemaIncludeList, 'schemaIncludeList');
+  const schemaExcludeList = normalizeTableFilter(options.schemaExcludeList, 'schemaExcludeList');
+  if (schemaIncludeList.length && schemaExcludeList.length) {
+    throw new ConfigurationError('schemaIncludeList and schemaExcludeList cannot both be set');
+  }
+  const messageKeyColumns = parseMessageKeyColumns(options.messageKeyColumns);
+  const skippedOperations = options.skippedOperations ?? [];
+  if (!Array.isArray(skippedOperations) || skippedOperations.some((operation) => !SKIPPABLE_OPERATIONS.has(operation))) {
+    throw new ConfigurationError('skippedOperations must contain only c, u, d, or t');
+  }
+  const timePrecisionMode = options.timePrecisionMode ?? 'adaptive';
+  assertTemporalPrecisionMode(timePrecisionMode, 'timePrecisionMode');
+  const snapshotSelectStatementOverrides = options.snapshotSelectStatementOverrides ?? {};
+  if (typeof snapshotSelectStatementOverrides !== 'object' || Array.isArray(snapshotSelectStatementOverrides) ||
+    Object.values(snapshotSelectStatementOverrides).some((query) => typeof query !== 'string' || query.trim().length === 0)) {
+    throw new ConfigurationError('snapshotSelectStatementOverrides must map schema.table names to SELECT statements');
   }
   const tableIncludeList = normalizeTableFilter(options.tableIncludeList, 'tableIncludeList');
   const tableExcludeList = normalizeTableFilter(options.tableExcludeList, 'tableExcludeList');
@@ -438,13 +479,13 @@ export function normalizePostgresOptions(
     snapshotLockTimeoutMs > MAX_TIMER_DELAY_MS) {
     throw new ConfigurationError('snapshotLockTimeoutMs must be an integer between 1 and 2147483647');
   }
-  const maxTransactionEvents = options.maxTransactionEvents ?? DEFAULT_POSTGRES_MAX_TRANSACTION_EVENTS;
-  if (!Number.isSafeInteger(maxTransactionEvents) || maxTransactionEvents < 1) {
+  const maxTransactionEvents = options.maxTransactionEvents ?? null;
+  if (maxTransactionEvents !== null && (!Number.isSafeInteger(maxTransactionEvents) || maxTransactionEvents < 1)) {
     throw new ConfigurationError('maxTransactionEvents must be a positive safe integer');
   }
-  const maxTransactionBytes = options.maxTransactionBytes ?? DEFAULT_POSTGRES_MAX_TRANSACTION_BYTES;
-  if (!Number.isInteger(maxTransactionBytes) || maxTransactionBytes < 1 || maxTransactionBytes > 2_147_483_647) {
-    throw new ConfigurationError('maxTransactionBytes must be an integer between 1 and 2147483647');
+  const maxTransactionBytes = options.maxTransactionBytes ?? null;
+  if (maxTransactionBytes !== null && (!Number.isSafeInteger(maxTransactionBytes) || maxTransactionBytes < 1)) {
+    throw new ConfigurationError('maxTransactionBytes must be a positive safe integer');
   }
   const snapshotMode = options.snapshotMode ?? 'initial';
   if (snapshotMode !== 'initial' && snapshotMode !== 'initial-only' &&
@@ -470,6 +511,10 @@ export function normalizePostgresOptions(
   const decimalHandlingMode = options.decimalHandlingMode ?? 'precise';
   const moneyFractionDigits = options.moneyFractionDigits ?? 2;
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 0;
+  const heartbeatActionQuery = options.heartbeatActionQuery ?? null;
+  if (heartbeatActionQuery !== null && (typeof heartbeatActionQuery !== 'string' || heartbeatActionQuery.trim().length === 0)) {
+    throw new ConfigurationError('heartbeatActionQuery must be a non-empty string');
+  }
   const heartbeatTopicPrefix = options.heartbeatTopicPrefix ?? DEFAULT_HEARTBEAT_TOPIC_PREFIX;
 
   const reconnect = {
@@ -519,6 +564,11 @@ export function normalizePostgresOptions(
     snapshotter: options.snapshotter ?? createSnapshotterForMode(snapshotMode, options.snapshotterProperties),
     snapshotIsolationMode,
     snapshotDelayMs,
+    snapshotSelectStatementOverrides: Object.freeze({ ...snapshotSelectStatementOverrides }),
+    schemaIncludeList,
+    schemaExcludeList,
+    messageKeyColumns,
+    skippedOperations: new Set(skippedOperations),
     tableIncludeList,
     tableExcludeList,
     snapshotIncludeCollectionList,
@@ -546,8 +596,10 @@ export function normalizePostgresOptions(
     pgoutputOrigin,
     intervalHandlingMode,
     decimalHandlingMode,
+    timePrecisionMode,
     moneyFractionDigits,
     heartbeatIntervalMs,
+    heartbeatActionQuery,
     heartbeatTopicPrefix,
     unavailableValuePlaceholder,
     reconnect,
@@ -563,6 +615,10 @@ export function normalizePostgresOptions(
       topicPrefix: options.topicPrefix,
       snapshotMode,
       snapshotIsolationMode,
+      ...(schemaIncludeList.length === 0 ? {} : { schemaIncludeList }),
+      ...(schemaExcludeList.length === 0 ? {} : { schemaExcludeList }),
+      ...(options.messageKeyColumns === undefined ? {} : { messageKeyColumns: options.messageKeyColumns }),
+      ...(skippedOperations.length === 0 ? {} : { skippedOperations: [...new Set(skippedOperations)].sort() }),
       tableIncludeList,
       tableExcludeList,
       snapshotIncludeCollectionList,

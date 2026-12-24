@@ -13,7 +13,9 @@ The package supports these offset stores:
 | Kafka | Shared progress for services that use Kafka |
 | Redis | Shared progress for services that use Redis |
 
-The embedded Engine uses memory by default. The PostgreSQL command-line runner uses a local file. The Connect worker uses Kafka by default and also supports file, memory, Redis, and custom stores. See the [Connect worker guide](connect-worker.md) for its offset settings.
+The embedded Engine and the Server use memory unless `offset.storage` or `offset.storage.file.filename` is set. The PostgreSQL command-line runner uses a local file. The Connect worker uses Kafka by default and also supports file, memory, Redis, and custom stores. See the [Connect worker guide](connect-worker.md) for its offset settings.
+
+A file store is locked by the process that uses it. When you pass your own `FileOffsetStore` through the embedded Engine’s `offsets` option, await `store.close()` after the engine stops to release the lock before reopening the file in the same process. The engine closes stores it creates from configuration. The lock is released when the process ends, also after a crash. On a shared file system, another host can take over a lock whose owner has been silent for 60 seconds.
 
 ## MySQL and MariaDB schema history
 

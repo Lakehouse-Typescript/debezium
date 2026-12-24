@@ -7,6 +7,8 @@ const DEFAULT_DLQ_REPLICATION_FACTOR = 3;
 
 export type ConnectErrorTolerance = 'none' | 'all';
 
+export type ConnectConversionStage = 'KEY_CONVERTER' | 'VALUE_CONVERTER' | 'HEADER_CONVERTER';
+
 export interface ConnectErrorHandlingSettings {
   readonly tolerance: ConnectErrorTolerance;
   readonly retryTimeoutMs: number;

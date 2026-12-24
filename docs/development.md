@@ -36,6 +36,18 @@ DEBEZIUM_TEST_MYSQL_PASSWORD=replace-me \
 npm test
 ```
 
-Set `DEBEZIUM_TEST_MYSQL_PORT` for a nondefault port. These tests create and
-remove a uniquely named database, then verify snapshot, streaming, restart,
-and partial-transaction replay behavior.
+Set `DEBEZIUM_TEST_MYSQL_PORT` for a nondefault port. The tests create and
+remove uniquely named databases. They cover snapshots, streaming, restarts,
+table changes, incremental snapshots, value types, and transactions that were
+only partly delivered. Run them once with `binlog_row_metadata=FULL` and once
+with `MINIMAL`, because the connector reads table definitions differently.
+
+Set `DEBEZIUM_TEST_MONGODB_URI` to a replica set to include the MongoDB test.
+
+The continuous integration workflow runs the PostgreSQL and MySQL tests
+against PostgreSQL 14 and 18 and MySQL 8.0 and 8.4. The SQL Server, Oracle,
+CockroachDB, MariaDB, and Elasticsearch tests use stand-ins for the server, so
+try changes to those connectors against a real one.
+
+`npm run test:clean-install` packs the package, installs it without optional
+clients in a temporary folder, and checks its imports and type declarations.

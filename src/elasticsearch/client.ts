@@ -2,6 +2,7 @@ import { optionalDependency } from '../core/optional-dependency.js';
 import type { ClientOptions } from '@elastic/elasticsearch';
 import { ConnectDataError } from '../connect/data.js';
 import type { NormalizedElasticsearchOptions } from './config.js';
+import { isObject } from './json-values.js';
 import { resolveElasticsearchSinkOperation, type ElasticsearchSinkOperation } from './records.js';
 import type { SinkRecord } from '../connect/sink-record.js';
 
@@ -12,6 +13,7 @@ export interface ElasticsearchBulkClient {
   close(): Promise<void>;
   indices: {
     exists(request: { readonly index: string }): Promise<unknown>;
+    refresh?(request: { readonly index: string }): Promise<unknown>;
     create(request: { readonly index: string; readonly mappings?: Readonly<Record<string, unknown>> }): Promise<unknown>;
     delete(request: { readonly index: string }): Promise<unknown>;
     createDataStream?(request: { readonly name: string }): Promise<unknown>;
@@ -125,8 +127,11 @@ export class ElasticsearchDocumentWriter {
       this.ensuredResources.add(name);
       return;
     }
-    const exists = await this.client.indices.exists({ index: name });
-    if (exists === true || isObjectWithBoolean(exists, 'body', true)) return;
+    const exists = await this.request(() => this.client.indices.exists({ index: name }));
+    if (exists === true || isObjectWithBoolean(exists, 'body', true)) {
+      this.ensuredResources.add(name);
+      return;
+    }
     try {
       await this.client.indices.create({ index: name, mappings: { dynamic: true } });
     } catch (error) {
@@ -141,7 +146,13 @@ export class ElasticsearchDocumentWriter {
     }
     if (this.options.truncateMode === 'delete_by_query') {
       if (this.client.deleteByQuery === undefined) throw new ConnectDataError('The configured Elasticsearch client does not support delete_by_query');
-      await this.client.deleteByQuery({ index: name, query: { match_all: {} }, refresh: true, conflicts: 'abort' });
+      try {
+        // The query only finds documents that are visible to searches, which the latest writes are not yet.
+        await this.client.indices.refresh?.({ index: name });
+        await this.client.deleteByQuery({ index: name, query: { match_all: {} }, refresh: true, conflicts: 'abort' });
+      } catch (error) {
+        if (!isNotFound(error)) throw error;
+      }
       return;
     }
     if (this.options.truncateMode === 'recreate') {
@@ -163,31 +174,55 @@ export class ElasticsearchDocumentWriter {
   private async sendSegment(actions: readonly WriteAction[]): Promise<void> {
     if (actions.length === 0) return;
     const deduplicated = deduplicateActions(actions);
+    const uncertain = new Set<WriteAction>();
     for (const group of groupByPipeline(deduplicated)) {
       let pending = group;
       for (let attempt = 0; pending.length > 0; attempt++) {
-        pending = await this.sendActions(pending, attempt);
+        pending = await this.sendActions(pending, attempt, uncertain);
       }
     }
   }
 
-  private async sendActions(actions: readonly WriteAction[], attempt: number): Promise<WriteAction[]> {
+  /** Repeats a request that did not reach Elasticsearch, was rejected as a whole, or got no response. */
+  private async request<T>(send: () => Promise<T>, onRetry?: () => void): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await send();
+      } catch (error) {
+        if (attempt >= this.options.maxRetries || !isTransientFailure(error)) throw error;
+        onRetry?.();
+      }
+      await delay(retryDelay(attempt, this.options.retryBackoffMs, this.options.retryBackoffMaxMs));
+    }
+  }
+
+  private async sendActions(
+    actions: readonly WriteAction[],
+    attempt: number,
+    uncertain: Set<WriteAction>,
+  ): Promise<WriteAction[]> {
     const pipelines = new Set(actions.flatMap((action) => action.operation.type === 'write' && action.operation.pipeline !== undefined
       ? [action.operation.pipeline]
       : []));
     const pipeline = pipelines.values().next().value as string | undefined;
-    const result = await this.client.bulk({
+    const result = await this.request(() => this.client.bulk({
       operations: actions.flatMap((action) => action.lines),
       refresh: this.options.refresh,
       ...(pipeline === undefined ? {} : { pipeline }),
-    }) as BulkResponseLike;
+    }), () => actions.forEach((action) => uncertain.add(action))) as BulkResponseLike;
     if (!Array.isArray(result.items) || result.items.length !== actions.length) {
       throw new ConnectDataError('Elasticsearch returned an incomplete bulk response');
     }
     const retry: WriteAction[] = [];
+    const retriedKeys = new Set<string>();
     const failures: string[] = [];
     for (let index = 0; index < actions.length; index++) {
       const action = actions[index]!;
+      if (action.dedupKey !== undefined && retriedKeys.has(action.dedupKey)) {
+        // Repeating only the earlier operation would undo this one.
+        retry.push(action);
+        continue;
+      }
       const item = result.items[index];
       const outcome = item?.[action.resultKey];
       if (outcome === undefined) {
@@ -197,8 +232,12 @@ export class ElasticsearchDocumentWriter {
       const status = outcome.status ?? 0;
       if (status >= 200 && status < 300) continue;
       if (action.operation.type === 'delete' && status === 404) continue;
+      // The document is this record's own when an attempt without a response wrote it, or when its ID is the record's position.
+      if (action.resultKey === 'create' && status === 409 &&
+        (uncertain.has(action) || (this.options.primaryKeyMode === 'kafka' && action.dedupKey !== undefined))) continue;
       if (isTransientStatus(status) && attempt < this.options.maxRetries) {
         retry.push(action);
+        if (action.dedupKey !== undefined) retriedKeys.add(action.dedupKey);
         continue;
       }
       const reason = outcome.error?.reason ?? outcome.error?.type ?? 'HTTP ' + status;
@@ -252,11 +291,26 @@ function deduplicateActions(actions: readonly WriteAction[]): WriteAction[] {
       continue;
     }
     const previous = latest.get(action.dedupKey);
-    if (previous !== undefined) result[previous] = undefined;
+    if (previous !== undefined && replaces(action, result[previous]!)) result[previous] = undefined;
     latest.set(action.dedupKey, result.length);
     result.push(action);
   }
   return result.filter((action): action is WriteAction => action !== undefined);
+}
+
+/** Tells whether the document ends up the same without the previous operation on it. */
+function replaces(action: WriteAction, previous: WriteAction): boolean {
+  switch (action.resultKey) {
+    case 'delete':
+    case 'index': return true;
+    case 'create': return previous.resultKey !== 'delete';
+  }
+  if (action.operation.type !== 'write' || previous.operation.type !== 'write' ||
+    action.operation.method !== previous.operation.method) return false;
+  // Elasticsearch merges partial documents, and also the objects in them.
+  const document = action.operation.document as Readonly<Record<string, unknown>>;
+  return Object.keys(previous.operation.document as object)
+    .every((name) => Object.hasOwn(document, name) && !isObject(document[name]));
 }
 
 function groupByPipeline(actions: readonly WriteAction[]): WriteAction[][] {
@@ -285,6 +339,12 @@ function isAllowedResource(name: string, patterns: readonly string[]): boolean {
 
 function isTransientStatus(status: number): boolean {
   return status === 429 || status === 408 || status >= 500;
+}
+
+function isTransientFailure(error: unknown): boolean {
+  const status = statusCode(error);
+  if (status !== undefined) return isTransientStatus(status);
+  return error instanceof Error && ['ConnectionError', 'NoLivingConnectionsError', 'TimeoutError'].includes(error.name);
 }
 
 function retryDelay(attempt: number, initial: number, maximum: number): number {

@@ -5,16 +5,19 @@ import {
   type ServerResponse,
 } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { JsonConverter, JsonNumber, parseConnectJson, stringifyConnectJson } from './converter.js';
 import { ConnectConflictError, ConnectDataError, ConnectNotFoundError } from './data.js';
 import { ConfigValidationError } from '../config/configuration.js';
 import {
   ConnectWorker,
+  type ConnectConnectorInfo,
   type ConnectorPluginConfigKeyInfo,
   type ConnectorPluginConfigValidation,
   type ConnectorRuntimeState,
+  type SourceOffsetChange,
 } from './worker.js';
 import type { WorkerTaskState } from './worker-state.js';
-import type { SourceOffsetEntry } from './offset-store.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
 
 const DEFAULT_PORT = 8083;
 const MAX_REQUEST_BYTES = 1_048_576;
@@ -61,7 +64,7 @@ export class ConnectRestApi {
     this.worker = worker;
     this.host = options.host ?? '127.0.0.1';
     this.port = options.port ?? DEFAULT_PORT;
-    this.version = options.version ?? '0.1.0';
+    this.version = options.version ?? DEBEZIUM_VERSION;
     this.commit = options.commit;
     this.kafkaClusterId = options.kafkaClusterId;
     this.loggerControl = options.loggerControl;
@@ -133,22 +136,32 @@ export class ConnectRestApi {
       });
       return;
     }
+    if (segments[0] === 'health' && segments.length === 1 && method === 'GET') {
+      this.sendJson(response, 200, {
+        status: 'healthy',
+        message: 'Worker has completed startup and is ready to handle requests.',
+      });
+      return;
+    }
     if (segments[0] === 'connectors' && segments.length === 1) {
       if (method === 'GET') {
-        this.sendJson(response, 200, this.worker.listConnectors());
+        const expansions = url.searchParams.getAll('expand');
+        this.sendJson(response, 200, expansions.length === 0
+          ? this.worker.listConnectors()
+          : this.expandConnectors(expansions));
         return;
       }
       if (method === 'POST') {
         const body = await readJsonObject(request);
         const name = requireString(body.name, 'name');
-        const config = parseConfig(body.config);
+        const config = namedConfig(name, parseConfig(body.config));
         const initialState = parseInitialState(body.initial_state);
         const created = await this.worker.addConnector({
           name,
           config,
           ...(initialState === undefined ? {} : { initialState }),
         });
-        this.sendJson(response, 201, { name: created.name, config: created.config });
+        this.sendCreated(response, created);
         return;
       }
     }
@@ -159,7 +172,7 @@ export class ConnectRestApi {
     if (segments[0] === 'connector-plugins' && segments.length === 3 && segments[2] === 'config' && method === 'GET') {
       const version = url.searchParams.get('version') ?? 'latest';
       const definition = this.worker.getConnectorPluginConfigDefinition(segments[1]!, version);
-      this.sendJson(response, 200, definition.map(connectConfigKeyInfo));
+      this.sendJson(response, 200, definition.map((field) => connectConfigKeyInfo(field)));
       return;
     }
     if (segments[0] === 'connector-plugins' && segments.length === 4 && segments[2] === 'config' &&
@@ -190,13 +203,7 @@ export class ConnectRestApi {
     const resource = segments[2];
     if (segments.length === 2) {
       if (method === 'GET') {
-        const connector = this.worker.getConnector(name);
-        this.sendJson(response, 200, {
-          name: connector.name,
-          config: connector.config,
-          tasks: connector.tasks.map((task) => ({ connector: connector.name, task: task.id })),
-          type: connector.type,
-        });
+        this.sendJson(response, 200, connectorInfo(this.worker.getConnector(name)));
         return;
       }
       if (method === 'DELETE') {
@@ -212,13 +219,18 @@ export class ConnectRestApi {
         return;
       }
       if (method === 'PUT') {
-        const updated = await this.worker.updateConnectorConfig(name, parseConfig(await readJsonObject(request)));
-        this.sendJson(response, 200, updated.config);
+        const config = namedConfig(name, parseConfig(await readJsonObject(request)));
+        if (this.worker.listConnectors().includes(name)) {
+          this.sendJson(response, 200, connectorInfo(await this.worker.updateConnectorConfig(name, config)));
+        } else {
+          this.sendCreated(response, await this.worker.addConnector({ name, config }));
+        }
         return;
       }
       if (method === 'PATCH') {
-        const updated = await this.worker.patchConnectorConfig(name, parseConfigPatch(await readJsonObject(request)));
-        this.sendJson(response, 200, updated.config);
+        const patch = parseConfigPatch(await readJsonObject(request));
+        if (patch.name !== undefined && patch.name !== name) throw nameMismatch(patch.name, name);
+        this.sendJson(response, 200, connectorInfo(await this.worker.patchConnectorConfig(name, patch)));
         return;
       }
     }
@@ -242,6 +254,11 @@ export class ConnectRestApi {
       this.sendJson(response, 200, taskStatus(task));
       return;
     }
+    if (resource === 'tasks' && segments.length === 5 && segments[4] === 'restart' && method === 'POST') {
+      await this.worker.restartTask(name, parseTaskId(segments[3]!));
+      sendEmpty(response, 204);
+      return;
+    }
     if (resource === 'topics' && segments.length === 3 && method === 'GET') {
       const info = Object.freeze({ connector: name, topics: this.worker.getConnectorTopics(name) });
       this.sendJson(response, 200, { [name]: info });
@@ -257,16 +274,15 @@ export class ConnectRestApi {
       if (resource === 'pause') await this.worker.pauseConnector(name);
       else if (resource === 'resume') await this.worker.resumeConnector(name);
       else await this.worker.stopConnector(name);
-      response.statusCode = 202;
-      response.end();
+      sendEmpty(response, resource === 'stop' ? 204 : 202);
       return;
     }
     if (resource === 'restart' && segments.length === 3 && method === 'POST') {
       const includeTasks = parseBooleanQuery(url.searchParams.get('includeTasks'), false);
       const onlyFailed = parseBooleanQuery(url.searchParams.get('onlyFailed'), false);
-      await this.worker.restartConnector(name, { includeTasks, onlyFailed });
-      response.statusCode = 202;
-      response.end();
+      const connector = await this.worker.restartConnector(name, { includeTasks, onlyFailed });
+      if (includeTasks || onlyFailed) this.sendJson(response, 202, connectorStatus(connector));
+      else sendEmpty(response, 204);
       return;
     }
     if (resource === 'offsets' && segments.length === 3 && ['GET', 'PATCH', 'DELETE'].includes(method)) {
@@ -275,13 +291,12 @@ export class ConnectRestApi {
         return;
       }
       if (method === 'DELETE') {
-        await this.worker.resetConnectorOffsets(name);
-        this.sendJson(response, 200, { offsets: [] });
+        await requireStopped(this.worker.resetConnectorOffsets(name));
+        this.sendJson(response, 200, { message: 'The offsets for this connector have been reset successfully' });
         return;
       }
-      const body = await readJsonObject(request);
-      await this.worker.alterConnectorOffsets(name, parseOffsets(body.offsets));
-      this.sendJson(response, 200, { offsets: await this.worker.getConnectorOffsets(name) });
+      await requireStopped(this.worker.alterConnectorOffsets(name, parseOffsets(await readBody(request))));
+      this.sendJson(response, 200, { message: 'The offsets for this connector have been altered successfully' });
       return;
     }
     throw new RestApiError(404, 'Endpoint does not exist');
@@ -317,8 +332,25 @@ export class ConnectRestApi {
     throw new RestApiError(404, 'Endpoint does not exist');
   }
 
+  private expandConnectors(expansions: readonly string[]): Readonly<Record<string, unknown>> {
+    const result: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    for (const name of this.worker.listConnectors()) {
+      const connector = this.worker.getConnector(name);
+      result[name] = {
+        ...(expansions.includes('status') ? { status: connectorStatus(connector) } : {}),
+        ...(expansions.includes('info') ? { info: connectorInfo(connector) } : {}),
+      };
+    }
+    return result;
+  }
+
+  private sendCreated(response: ServerResponse, connector: ConnectConnectorInfo): void {
+    response.setHeader('location', `/connectors/${encodeURIComponent(connector.name)}`);
+    this.sendJson(response, 201, connectorInfo(connector));
+  }
+
   private sendJson(response: ServerResponse, status: number, body: unknown): void {
-    const serialized = JSON.stringify(jsonSafe(body));
+    const serialized = stringifyConnectJson(jsonSafe(body));
     response.statusCode = status;
     response.setHeader('content-type', 'application/json; charset=utf-8');
     response.setHeader('content-length', Buffer.byteLength(serialized));
@@ -352,7 +384,30 @@ class RestApiError extends Error {
   }
 }
 
-async function readJsonObject(request: IncomingMessage): Promise<Record<string, unknown>> {
+function sendEmpty(response: ServerResponse, status: number): void {
+  response.statusCode = status;
+  response.end();
+}
+
+function nameMismatch(configured: string | null, name: string): RestApiError {
+  return new RestApiError(400, `Connector name configuration (${configured}) doesn't match connector name in the URL (${name})`);
+}
+
+function namedConfig(name: string, config: Readonly<Record<string, string>>): Readonly<Record<string, string>> {
+  if (config.name !== undefined && config.name !== name) throw nameMismatch(config.name, name);
+  return Object.freeze({ ...config, name });
+}
+
+async function requireStopped(operation: Promise<void>): Promise<void> {
+  try {
+    await operation;
+  } catch (error) {
+    if (error instanceof ConnectConflictError) throw new RestApiError(400, error.message);
+    throw error;
+  }
+}
+
+async function readBody(request: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let length = 0;
   for await (const chunk of request) {
@@ -361,10 +416,15 @@ async function readJsonObject(request: IncomingMessage): Promise<Record<string, 
     if (length > MAX_REQUEST_BYTES) throw new RestApiError(413, 'Request body exceeds the maximum size');
     chunks.push(buffer);
   }
-  if (length === 0) return {};
+  return Buffer.concat(chunks);
+}
+
+async function readJsonObject(request: IncomingMessage): Promise<Record<string, unknown>> {
+  const body = await readBody(request);
+  if (body.length === 0) return {};
   let parsed: unknown;
   try {
-    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+    parsed = parseConnectJson(body);
   } catch {
     throw new RestApiError(400, 'Request body must contain valid JSON');
   }
@@ -380,8 +440,7 @@ function parseConfig(value: unknown): Readonly<Record<string, string>> {
   }
   const config: Record<string, string> = {};
   for (const [key, member] of Object.entries(value)) {
-    if (typeof member !== 'string') throw new RestApiError(400, `Configuration field ${key} must be a string`);
-    config[key] = member;
+    if (member !== null) config[key] = configText(key, member);
   }
   return Object.freeze(config);
 }
@@ -389,14 +448,30 @@ function parseConfig(value: unknown): Readonly<Record<string, string>> {
 function parseConfigPatch(value: Record<string, unknown>): Readonly<Record<string, string | null>> {
   const patch: Record<string, string | null> = {};
   for (const [key, member] of Object.entries(value)) {
-    if (member !== null && typeof member !== 'string') throw new RestApiError(400, `Configuration field ${key} must be a string or null`);
-    patch[key] = member;
+    patch[key] = member === null ? null : configText(key, member);
   }
   return Object.freeze(patch);
 }
 
-function parseOffsets(value: unknown): readonly SourceOffsetEntry[] {
-  if (!Array.isArray(value)) throw new RestApiError(400, 'offsets must be an array');
+function configText(key: string, value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'boolean') return String(value);
+  if (value instanceof JsonNumber) return value.value;
+  throw new RestApiError(400, `Configuration field ${key} must be a string`);
+}
+
+function parseOffsets(body: Buffer): readonly SourceOffsetChange[] {
+  let parsed: unknown;
+  try {
+    // Decoded like a stored offset, so an int64 keeps its exact value.
+    parsed = new JsonConverter({ schemasEnable: false }).toConnectData('', body).value;
+  } catch {
+    throw new RestApiError(400, 'Request body must contain valid JSON');
+  }
+  const value = typeof parsed === 'object' && parsed !== null && 'offsets' in parsed ? parsed.offsets : undefined;
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new RestApiError(400, 'Partitions / offsets need to be provided for an alter offsets request');
+  }
   return Object.freeze(value.map((item, index) => {
     if (typeof item !== 'object' || item === null || Array.isArray(item)) {
       throw new RestApiError(400, `offsets[${index}] must be an object`);
@@ -405,19 +480,20 @@ function parseOffsets(value: unknown): readonly SourceOffsetEntry[] {
     if (typeof entry.partition !== 'object' || entry.partition === null || Array.isArray(entry.partition)) {
       throw new RestApiError(400, `offsets[${index}].partition must be an object`);
     }
-    if (typeof entry.offset !== 'object' || entry.offset === null || Array.isArray(entry.offset)) {
-      throw new RestApiError(400, `offsets[${index}].offset must be an object`);
+    if (typeof entry.offset !== 'object' || Array.isArray(entry.offset)) {
+      throw new RestApiError(400, `offsets[${index}].offset must be an object or null`);
     }
     return Object.freeze({
       partition: Object.freeze({ ...(entry.partition as Record<string, unknown>) }),
-      offset: Object.freeze({ ...(entry.offset as Record<string, unknown>) }),
+      offset: entry.offset === null ? null : Object.freeze({ ...(entry.offset as Record<string, unknown>) }),
     });
   }));
 }
 
 function parseInitialState(value: unknown): 'PAUSED' | 'RUNNING' | 'STOPPED' | undefined {
-  if (value === undefined) return undefined;
-  if (value === 'PAUSED' || value === 'RUNNING' || value === 'STOPPED') return value;
+  if (value === undefined || value === null) return undefined;
+  const state = typeof value === 'string' ? value.toUpperCase() : value;
+  if (state === 'PAUSED' || state === 'RUNNING' || state === 'STOPPED') return state;
   throw new RestApiError(400, 'initial_state must be RUNNING, PAUSED, or STOPPED');
 }
 
@@ -440,15 +516,19 @@ function parseBooleanQuery(value: string | null, defaultValue: boolean): boolean
   throw new RestApiError(400, 'Query parameter must be true or false');
 }
 
-function connectConfigKeyInfo(field: ConnectorPluginConfigKeyInfo): Readonly<Record<string, unknown>> {
+function connectConfigKeyInfo(field: ConnectorPluginConfigKeyInfo, order = -1): Readonly<Record<string, unknown>> {
   return Object.freeze({
     name: field.name,
     type: field.type.toUpperCase(),
     required: field.required,
-    ...(field.defaultValue === undefined ? {} : { default_value: field.defaultValue }),
-    ...(field.documentation === undefined ? {} : { documentation: field.documentation }),
-    ...(field.group === undefined ? {} : { group: field.group }),
-    ...(field.importance === undefined ? {} : { importance: field.importance.toUpperCase() }),
+    default_value: field.defaultValue ?? null,
+    importance: (field.importance ?? 'medium').toUpperCase(),
+    documentation: field.documentation ?? '',
+    group: field.group ?? null,
+    width: 'NONE',
+    display_name: field.name,
+    dependents: [],
+    order,
   });
 }
 
@@ -458,8 +538,8 @@ function connectorConfigValidationInfo(validation: ConnectorPluginConfigValidati
   const configs = validation.fields.map((field) => {
     const group = field.group ?? '';
     if (group.length > 0) groups.add(group);
-    const orderInGroup = groupOrders.get(group) ?? 0;
-    groupOrders.set(group, orderInGroup + 1);
+    const orderInGroup = (groupOrders.get(group) ?? 0) + 1;
+    groupOrders.set(group, orderInGroup);
     const definition = connectConfigKeyInfo({
       name: field.name,
       type: field.type,
@@ -470,12 +550,12 @@ function connectorConfigValidationInfo(validation: ConnectorPluginConfigValidati
       ...(field.documentation === undefined ? {} : { documentation: field.documentation }),
       ...(field.group === undefined ? {} : { group: field.group }),
       ...(field.importance === undefined ? {} : { importance: field.importance }),
-    });
+    }, group.length === 0 ? -1 : orderInGroup);
     return Object.freeze({
-      definition: Object.freeze({ ...definition, order_in_group: orderInGroup }),
+      definition,
       value: Object.freeze({
         name: field.name,
-        ...(field.value === undefined || field.value === null ? {} : { value: configString(field.value) }),
+        value: field.value === undefined || field.value === null ? null : configString(field.value),
         errors: field.errors,
         recommended_values: field.sensitive ? [] : (field.allowedValues ?? []).map(configString),
         visible: true,
@@ -495,7 +575,16 @@ function configString(value: unknown): string {
   return String(value);
 }
 
-function connectorStatus(info: ReturnType<ConnectWorker['getConnector']>): unknown {
+function connectorInfo(connector: ConnectConnectorInfo): unknown {
+  return {
+    name: connector.name,
+    config: connector.config,
+    tasks: connector.tasks.map((task) => ({ connector: connector.name, task: task.id })),
+    type: connector.type,
+  };
+}
+
+function connectorStatus(info: ConnectConnectorInfo): unknown {
   return {
     name: info.name,
     connector: {
@@ -518,11 +607,10 @@ function taskStatus(task: { readonly id: number; readonly state: string; readonl
 }
 
 function restState(state: ConnectorRuntimeState | WorkerTaskState): string {
-  return state === 'STARTING' ? 'STARTING' : state;
+  return state === 'STARTING' || state === 'STOPPING' ? 'RESTARTING' : state;
 }
 
 function jsonSafe(value: unknown): unknown {
-  if (typeof value === 'bigint') return value.toString();
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(jsonSafe);
   const jsonValue = (value as { toJSON?: () => unknown }).toJSON;

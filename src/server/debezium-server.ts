@@ -2,7 +2,6 @@ import { ConnectDataError } from '../connect/data.js';
 import { ConnectorRegistry } from '../connect/connector-registry.js';
 import { createBuiltInConnectorRegistry } from '../connect/builtin-connector-registry.js';
 import type { SourceOffsetStore } from '../connect/offset-store.js';
-import { MemorySourceOffsetStore } from '../connect/offset-store.js';
 import type { SourceConnector } from '../connect/connector.js';
 import type { ConverterRegistry } from '../connect/converter-registry.js';
 import type { TransformationChain } from '../connect/transforms.js';
@@ -29,13 +28,16 @@ export interface DebeziumServerSink<R> {
   writeBatch(records: readonly R[], acknowledgeRecord?: DebeziumServerBatchAcknowledger<R>): Promise<void>;
   engineFormatSelection?(): EngineFormatSelection;
   supportsTombstoneEvents?(): boolean;
+  /** Called when the server begins to stop, while a batch may still be in progress. */
+  stopRequested?(): void;
   close(): Promise<void> | void;
 }
 
 export interface DebeziumServerOptions<R> {
   readonly connector: SourceConnector;
   readonly config: ConnectorConfig;
-  readonly offsets: SourceOffsetStore;
+  /** Stays open when the server stops. Without it, the server uses the `offset.storage` properties, or else memory. */
+  readonly offsets?: SourceOffsetStore;
   readonly sink: DebeziumServerSink<R>;
   readonly formatRecord?: (record: SourceRecord) => R | null;
   readonly format?: EngineFormatSelection;
@@ -107,7 +109,7 @@ export class DebeziumServer<R = SourceRecord> {
     this.engine = new DebeziumEngine({
       connector: options.connector,
       config: options.config,
-      offsets: options.offsets,
+      ...(options.offsets === undefined ? {} : { offsets: options.offsets }),
       consumer,
       ...(options.formatRecord === undefined ? {} : { formatRecord: options.formatRecord }),
       ...(format === undefined ? {} : { format }),
@@ -178,6 +180,7 @@ export class DebeziumServer<R = SourceRecord> {
     }
     this.stopRequested = true;
     this.currentState = 'stopping';
+    this.sink.stopRequested?.();
     if (this.engineStarted) await this.engine.stop();
     if (this.runOperation !== null) {
       await this.runOperation;
@@ -200,6 +203,8 @@ export class DebeziumServer<R = SourceRecord> {
   private async runOnce(options: DebeziumEngineRunOptions): Promise<void> {
     let runError: unknown;
     let runFailed = false;
+    const onAbort = (): void => this.sink.stopRequested?.();
+    options.signal?.addEventListener('abort', onAbort, { once: true });
     try {
       await this.sink.start?.();
       if (!this.stopRequested) {
@@ -213,6 +218,8 @@ export class DebeziumServer<R = SourceRecord> {
     } catch (error) {
       runFailed = true;
       runError = error;
+    } finally {
+      options.signal?.removeEventListener('abort', onAbort);
     }
 
     const closeErrors: unknown[] = [];
@@ -252,7 +259,7 @@ export class DebeziumServerBuilder<R = SourceRecord> {
   private readonly connectorName: string | undefined;
   private readonly registry: ConnectorRegistry;
   private config: ConnectorConfig;
-  private offsets: SourceOffsetStore;
+  private offsets: SourceOffsetStore | undefined;
   private sink: DebeziumServerSink<R>;
   private formatRecord: ((record: SourceRecord) => R | null) | undefined;
   private format: EngineFormatSelection | undefined;
@@ -271,7 +278,7 @@ export class DebeziumServerBuilder<R = SourceRecord> {
     this.connectorName = 'connectorName' in options ? options.connectorName : undefined;
     this.registry = options.registry ?? createBuiltInConnectorRegistry();
     this.config = Object.freeze({ ...(options.config ?? {}) });
-    this.offsets = options.offsets ?? new MemorySourceOffsetStore();
+    this.offsets = options.offsets;
     if (options.sink !== undefined) {
       this.sink = options.sink;
     } else {
@@ -383,7 +390,7 @@ export class DebeziumServerBuilder<R = SourceRecord> {
     const server = new DebeziumServer({
       connector,
       config: this.config,
-      offsets: this.offsets,
+      ...(this.offsets === undefined ? {} : { offsets: this.offsets }),
       sink: this.sink,
       ...(this.formatRecord === undefined ? {} : { formatRecord: this.formatRecord }),
       ...(this.format === undefined ? {} : { format: this.format }),

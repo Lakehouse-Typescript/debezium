@@ -1,6 +1,9 @@
 import iconvLite from 'iconv-lite';
 import { ConnectDataError, Schema, Struct } from './data.js';
-import type { Converter, HeaderConverter, SchemaAndValue } from './converter.js';
+import {
+  decimalFromBytes, decimalScale, javaFloatText, type Converter, type HeaderConverter, type SchemaAndValue,
+} from './converter.js';
+import { DECIMAL_SCHEMA_NAME, decimalSchema } from './decimal.js';
 
 export interface StringConverterOptions {
   readonly encoding?: string;
@@ -24,9 +27,9 @@ export class StringConverter implements Converter, HeaderConverter {
     this.decodeWith = readEncoding(config[`${keyOrValue}.deserializer.encoding`] ?? converterEncoding);
   }
 
-  fromConnectData(_topic: string, _schema: Schema | null, value: unknown): Uint8Array | null {
+  fromConnectData(_topic: string, schema: Schema | null, value: unknown): Uint8Array | null {
     if (value === null) return null;
-    return encodeText(connectObjectString(value), this.encodeWith);
+    return encodeText(connectObjectString(value, schema), this.encodeWith);
   }
 
   toConnectData(_topic: string, value: Uint8Array | null): SchemaAndValue {
@@ -78,22 +81,28 @@ export class ByteArrayConverter implements Converter, HeaderConverter {
 export class SimpleHeaderConverter implements HeaderConverter {
   configure(_config: Readonly<Record<string, unknown>>): void {}
 
-  fromConnectHeader(_topic: string, _headerKey: string, _schema: Schema | null, value: unknown): Uint8Array | null {
+  fromConnectHeader(_topic: string, _headerKey: string, schema: Schema | null, value: unknown): Uint8Array | null {
     if (value === null) return null;
-    return Buffer.from(formatHeaderValue(value), 'utf8');
+    return Buffer.from(formatHeaderValue(value, schema), 'utf8');
   }
 
   toConnectHeader(_topic: string, _headerKey: string, value: Uint8Array | null): SchemaAndValue {
     if (value === null) return Object.freeze({ schema: null, value: null });
+    const text = Buffer.from(value).toString('utf8');
     try {
-      return parseHeaderValue(Buffer.from(value).toString('utf8'));
+      return parseHeaderValue(text);
     } catch {
-      return Object.freeze({ schema: Schema.BYTES_SCHEMA, value });
+      return Object.freeze({ schema: Schema.STRING_SCHEMA, value: text });
     }
   }
 
   close(): void {}
 }
+
+const DATE_NAME = 'org.apache.kafka.connect.data.Date';
+const TIME_NAME = 'org.apache.kafka.connect.data.Time';
+const TIMESTAMP_NAME = 'org.apache.kafka.connect.data.Timestamp';
+const UNQUOTED_TIME = /(?:\d{4}-\d{2}-\d{2}T)?\d{2}:\d{2}:\d{2}\.\d{3}Z/y;
 
 type TextEncoding = import('iconv-lite').Encoding;
 
@@ -115,18 +124,21 @@ function decodeText(value: Uint8Array, encoding: TextEncoding): string {
   return iconvLite.decode(Buffer.from(value), encoding, { stripBOM: false });
 }
 
-function connectObjectString(value: unknown): string {
+function connectObjectString(value: unknown, schema: Schema | null = null): string {
   if (typeof value === 'string') return value;
+  const special = numberText(value, schema);
+  if (special !== null) return special;
   if (typeof value === 'bigint' || typeof value === 'number' || typeof value === 'boolean') return String(value);
   if (value instanceof Uint8Array) return `[${[...value].join(', ')}]`;
-  if (Array.isArray(value)) return `[${value.map(connectObjectString).join(', ')}]`;
+  if (Array.isArray(value)) return `[${value.map((member) => connectObjectString(member, schema?.valueSchema)).join(', ')}]`;
   if (value instanceof Map) {
-    return `{${[...value].map(([key, member]) => `${connectObjectString(key)}=${connectObjectString(member)}`).join(', ')}}`;
+    return `{${[...value].map(([key, member]) =>
+      `${connectObjectString(key, schema?.keySchema)}=${connectObjectString(member, schema?.valueSchema)}`).join(', ')}}`;
   }
   if (value instanceof Struct) {
     const entries = value.schema.fields.flatMap((field) => {
       const member = value.get(field.name);
-      return member === null ? [] : [`${field.name}=${connectObjectString(member)}`];
+      return member === null ? [] : [`${field.name}=${connectObjectString(member, field.schema)}`];
     });
     return `Struct{${entries.join(',')}}`;
   }
@@ -135,6 +147,15 @@ function connectObjectString(value: unknown): string {
     return `{${Object.entries(value).map(([key, member]) => `${key}=${connectObjectString(member)}`).join(', ')}}`;
   }
   return String(value);
+}
+
+/** The text of a value whose JavaScript form does not show it as Java does: floats and Decimal bytes. */
+function numberText(value: unknown, schema: Schema | null | undefined): string | null {
+  if (typeof value === 'number' && (schema?.type === 'float32' || schema?.type === 'float64')) {
+    return javaFloatText(value, schema.type);
+  }
+  if (value instanceof Uint8Array && schema?.name === DECIMAL_SCHEMA_NAME) return decimalFromBytes(value, decimalScale(schema));
+  return null;
 }
 
 interface ParsedHeaderValue {
@@ -169,6 +190,7 @@ class HeaderValueParser {
     this.skipWhitespace();
     const result = this.parseValue();
     this.skipWhitespace();
+    if (this.index < this.source.length) throw new ConnectDataError('Header value has text after its end');
     return result;
   }
 
@@ -203,7 +225,7 @@ class HeaderValueParser {
       if (this.peek() === ']') throw new ConnectDataError('Array has an empty element');
     }
     const elementSchema = commonSchema(elements);
-    if (elementSchema === null) throw new ConnectDataError('Array values have no common schema');
+    if (elementSchema === null) return { schema: null, value: elements.map(schemalessValue) };
     const schema = elementSchema.withOptional(elements.some((element) => element.value === null));
     return {
       schema: Schema.array(schema),
@@ -223,7 +245,7 @@ class HeaderValueParser {
     }
     while (true) {
       const key = this.parseValue();
-      if (key.value === null || key.schema === null) throw new ConnectDataError('Map keys cannot be null');
+      if (key.value === null) throw new ConnectDataError('Map keys cannot be null');
       this.skipWhitespace();
       if (!this.consume(':')) throw new ConnectDataError('Map entry is missing a colon');
       const member = this.parseValue();
@@ -236,7 +258,9 @@ class HeaderValueParser {
     }
     const keySchema = commonSchema(entries.map(([key]) => key));
     const valueSchema = commonSchema(entries.map(([, member]) => member));
-    if (keySchema === null || valueSchema === null) throw new ConnectDataError('Map values have no common schema');
+    if (keySchema === null || valueSchema === null) {
+      return { schema: null, value: new Map(entries.map(([key, member]) => [schemalessValue(key), schemalessValue(member)])) };
+    }
     const optionalValueSchema = valueSchema.withOptional(entries.some(([, member]) => member.value === null));
     const schema = Schema.map(keySchema, optionalValueSchema);
     const value = new Map<unknown, unknown>(entries.map(([key, member]) => [
@@ -274,6 +298,12 @@ class HeaderValueParser {
 
   private readToken(): string {
     const start = this.index;
+    UNQUOTED_TIME.lastIndex = start;
+    const time = UNQUOTED_TIME.exec(this.source)?.[0];
+    if (time !== undefined) {
+      this.index += time.length;
+      return time;
+    }
     let escaped = false;
     while (this.index < this.source.length) {
       const character = this.source[this.index]!;
@@ -301,15 +331,17 @@ class HeaderValueParser {
 }
 
 function parseHeaderNumber(value: string): ParsedHeaderValue | null {
-  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value)) return null;
+  if (!/^[+-]?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?$/.test(value)) return null;
   const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(value);
   if (match === null) return null;
   const fraction = match[3] ?? '';
   const exponent = Number(match[4] ?? '0');
   const scale = fraction.length - exponent;
   const unscaled = BigInt(`${match[1] === '-' ? '-' : ''}${match[2] || '0'}${fraction}`);
-  const integer = scale <= 0 || unscaled === 0n || unscaled % (10n ** BigInt(scale)) === 0n;
-  if (integer) {
+  if (unscaled === 0n) return { schema: Schema.INT8_SCHEMA, value: 0 };
+  const digits = match[2]!.length + fraction.length;
+  const mayBeInteger = scale <= digits && digits - scale < 1_000;
+  if (mayBeInteger && (scale <= 0 || unscaled % (10n ** BigInt(scale)) === 0n)) {
     const integral = scale > 0 ? unscaled / (10n ** BigInt(scale)) : unscaled * (10n ** BigInt(-scale));
     if (integral >= -(1n << 63n) && integral <= (1n << 63n) - 1n) {
       if (integral >= -128n && integral <= 127n) return { schema: Schema.INT8_SCHEMA, value: Number(integral) };
@@ -323,10 +355,7 @@ function parseHeaderNumber(value: string): ParsedHeaderValue | null {
 
   if (scale === 0) {
     return {
-      schema: Schema.primitive('bytes', {
-        name: 'org.apache.kafka.connect.data.Decimal',
-        parameters: { scale: String(scale) },
-      }),
+      schema: decimalSchema(scale),
       value: decimalToBytes(value, scale),
     };
   }
@@ -336,16 +365,14 @@ function parseHeaderNumber(value: string): ParsedHeaderValue | null {
   if (Number.isFinite(float64)) return { schema: Schema.FLOAT64_SCHEMA, value: float64 };
   const decimalBytes = decimalToBytes(value, scale);
   return {
-    schema: Schema.primitive('bytes', {
-      name: 'org.apache.kafka.connect.data.Decimal',
-      parameters: { scale: String(scale) },
-    }),
+    schema: decimalSchema(scale),
     value: decimalBytes,
   };
 }
 
 function commonSchema(values: readonly ParsedHeaderValue[]): Schema | null {
   const present = values.filter((value): value is ParsedHeaderValue & { schema: Schema } => value.schema !== null);
+  if (values.some((value) => value.schema === null && value.value !== null)) return null;
   if (present.length === 0) return Schema.primitive('string');
   const schemas = present.map((value) => value.schema);
   const first = schemas[0]!;
@@ -432,9 +459,34 @@ function coerceHeaderValue(parsed: ParsedHeaderValue, schema: Schema): unknown {
   return parsed.value;
 }
 
-function formatHeaderValue(value: unknown, embedded = false): string {
+/** Lists and maps with values of different types have no schema, so their members must be readable without one. */
+function schemalessValue({ schema, value }: ParsedHeaderValue): unknown {
+  if (schema === null || value === null) return value;
+  switch (schema.name) {
+    case DECIMAL_SCHEMA_NAME: {
+      const text = decimalFromBytes(value as Uint8Array, decimalScale(schema));
+      return /^-?\d+$/.test(text) ? BigInt(text) : text;
+    }
+    case DATE_NAME: return new Date((value as number) * 86_400_000);
+    case TIME_NAME:
+    case TIMESTAMP_NAME: return new Date(Number(value));
+  }
+  switch (schema.type) {
+    case 'int8': case 'int16': case 'int32': return BigInt(value as number);
+    case 'float32': return Number(javaFloatText(value as number, 'float32'));
+    case 'array': return (value as unknown[]).map((member) => schemalessValue({ schema: schema.valueSchema!, value: member }));
+    case 'map': return new Map([...value as Map<unknown, unknown>].map(([key, member]) => [
+      schemalessValue({ schema: schema.keySchema!, value: key }), schemalessValue({ schema: schema.valueSchema!, value: member }),
+    ]));
+    default: return value;
+  }
+}
+
+function formatHeaderValue(value: unknown, schema: Schema | null | undefined, embedded = false): string {
   if (value === null) return 'null';
   if (typeof value === 'string') return embedded ? `"${escapeHeaderString(value)}"` : value;
+  const text = numberText(value, schema) ?? temporalText(value, schema);
+  if (text !== null) return text;
   if (typeof value === 'boolean' || typeof value === 'number' || typeof value === 'bigint') return String(value);
   if (value instanceof Uint8Array) {
     const encoded = Buffer.from(value).toString('base64');
@@ -443,18 +495,31 @@ function formatHeaderValue(value: unknown, embedded = false): string {
   if (value instanceof Date) return formatHeaderDate(value);
   if (value instanceof Struct) {
     return `{${value.schema.fields.map((field) =>
-      `${formatHeaderValue(field.name, true)}:${formatHeaderValue(value.get(field.name), true)}`).join(',')}}`;
+      `${formatHeaderValue(field.name, null, true)}:${formatHeaderValue(value.get(field.name), field.schema, true)}`).join(',')}}`;
   }
-  if (Array.isArray(value)) return `[${value.map((member) => formatHeaderValue(member, true)).join(',')}]`;
+  if (Array.isArray(value)) return `[${value.map((member) => formatHeaderValue(member, schema?.valueSchema, true)).join(',')}]`;
   if (value instanceof Map) {
     return `{${[...value.entries()].map(([key, member]) =>
-      `${formatHeaderValue(key, true)}:${formatHeaderValue(member, true)}`).join(',')}}`;
+      `${formatHeaderValue(key, schema?.keySchema, true)}:${formatHeaderValue(member, schema?.valueSchema, true)}`).join(',')}}`;
   }
   if (typeof value === 'object') {
     return `{${Object.entries(value).map(([key, member]) =>
-      `${formatHeaderValue(key, true)}:${formatHeaderValue(member, true)}`).join(',')}}`;
+      `${formatHeaderValue(key, null, true)}:${formatHeaderValue(member, schema?.valueSchema, true)}`).join(',')}}`;
   }
   throw new ConnectDataError(`Cannot serialize header value of type ${typeof value}`);
+}
+
+function temporalText(value: unknown, schema: Schema | null | undefined): string | null {
+  if (typeof value !== 'number' && typeof value !== 'bigint') return null;
+  switch (schema?.name) {
+    case DATE_NAME: return new Date(Number(value) * 86_400_000).toISOString().slice(0, 10);
+    case TIME_NAME: return new Date(Number(value)).toISOString().slice(11);
+    case TIMESTAMP_NAME: {
+      const iso = new Date(Number(value)).toISOString();
+      return iso.endsWith('T00:00:00.000Z') ? iso.slice(0, 10) : iso;
+    }
+    default: return null;
+  }
 }
 
 function escapeHeaderString(value: string): string {

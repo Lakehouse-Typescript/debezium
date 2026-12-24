@@ -1,5 +1,12 @@
 import { ConnectDataError, type Schema } from '../connect/data.js';
 import type { JdbcInsertMode } from './config.js';
+import {
+  mySqlColumnDefinition,
+  postgresColumnDefinition,
+  type JdbcColumnContext,
+  type JdbcColumnDefinition,
+} from './schema-evolution.js';
+import { bindJdbcValue, type JdbcFlavor } from './values.js';
 
 export interface JdbcChangeField {
   readonly name: string;
@@ -11,8 +18,25 @@ export interface JdbcTableIdentifier {
   readonly name: string;
 }
 
+export interface JdbcTargetColumn {
+  readonly name: string;
+  /** Database type name, with domains and aliases resolved to their base type. */
+  readonly type: string;
+  /** Element type when the column is a database array. */
+  readonly elementType?: string;
+}
+
+export interface JdbcTargetTable {
+  readonly table: JdbcTableIdentifier;
+  readonly columns: ReadonlyMap<string, JdbcTargetColumn>;
+}
+
 export interface JdbcDialect {
   readonly name: string;
+  /** Whether DDL can run inside the transaction that writes records. */
+  readonly transactionalDdl?: boolean;
+  /** Applies the case that the database gives to unquoted names. */
+  foldIdentifier?(identifier: string): string;
   quoteIdentifier(identifier: string, force?: boolean): string;
   placeholder(index: number): string;
   insertStatement(table: JdbcTableIdentifier, columns: readonly string[]): string;
@@ -20,20 +44,33 @@ export interface JdbcDialect {
   updateStatement(table: JdbcTableIdentifier, columns: readonly string[], keyColumns: readonly string[]): string | null;
   deleteStatement(table: JdbcTableIdentifier, keyColumns: readonly string[]): string;
   truncateStatement(table: JdbcTableIdentifier): string;
+  /** Converts a Connect value for the target column. Without it, providers receive the Connect value unchanged. */
+  bindValue?(field: JdbcChangeField, column: JdbcTargetColumn | undefined, timeZone: string): unknown;
+  /** Describes a column for a field. Dialects without it do not support schema.evolution=basic. */
+  columnDefinition?(field: JdbcChangeField, context: JdbcColumnContext): JdbcColumnDefinition;
+  createTableStatement?(table: JdbcTableIdentifier, columns: readonly JdbcColumnDefinition[], keyColumns: readonly string[]): string;
+  addColumnsStatement?(table: JdbcTableIdentifier, columns: readonly JdbcColumnDefinition[]): string;
 }
 
 export interface JdbcSinkClient {
   begin(): Promise<void>;
   execute(sql: string, parameters: readonly unknown[]): Promise<void>;
+  /** Returns null when the table does not exist. */
+  describeTable?(table: JdbcTableIdentifier, exactNames: boolean): Promise<JdbcTargetTable | null>;
   commit(): Promise<void>;
   rollback(): Promise<void>;
   close(): Promise<void>;
 }
 
+/** `retriable` errors keep the connection, `disconnected` errors need a new one. */
+export type JdbcErrorKind = 'retriable' | 'disconnected' | 'permanent';
+
 export interface JdbcSinkClientProvider {
   readonly name: string;
   readonly schemes: readonly string[];
   readonly dialect: JdbcDialect;
+  /** Classifies errors that can succeed on a new attempt. Without it, every error is permanent. */
+  classifyError?(error: unknown): JdbcErrorKind;
   connect(options: {
     readonly connectionUrl: string;
     readonly username?: string;
@@ -110,11 +147,12 @@ function createDialect(
   quote: '"' | '`' | '[]',
   placeholder: (index: number) => string,
   quoteAll: boolean,
-  upsertFlavor: 'postgres' | 'mysql' | 'sqlserver' | 'oracle',
+  upsertFlavor: JdbcFlavor,
 ): JdbcDialect {
   const quoteIdentifier = (identifier: string, force = quoteAll): string => {
     if (identifier.length === 0) throw new ConnectDataError('JDBC identifiers must be non-empty');
-    if (!force && /^[a-z][a-z0-9_]*$/.test(identifier)) return identifier;
+    // Only Oracle folds simple lowercase names to another case. Elsewhere quoting them also allows reserved words.
+    if (!force && upsertFlavor === 'oracle' && /^[a-z][a-z0-9_]*$/.test(identifier)) return identifier;
     if (quote === '[]') return `[${identifier.replaceAll(']', ']]')}]`;
     const escaped = identifier.replaceAll(quote, quote + quote);
     return quote === '"' ? `"${escaped}"` : `\`${escaped}\``;
@@ -190,6 +228,25 @@ function createDialect(
       return `DELETE FROM ${table(identifier)} WHERE ${where(keyColumns, 0)}`;
     },
     truncateStatement(identifier: JdbcTableIdentifier) { return `TRUNCATE TABLE ${table(identifier)}`; },
+    ...(upsertFlavor === 'postgres' ? { foldIdentifier: foldPostgresIdentifier } : {}),
+    bindValue: (field, column, timeZone) => bindJdbcValue(upsertFlavor, field, column, timeZone),
+    ...(upsertFlavor === 'postgres' || upsertFlavor === 'mysql' ? {
+      transactionalDdl: upsertFlavor === 'postgres',
+      columnDefinition: upsertFlavor === 'postgres' ? postgresColumnDefinition : mySqlColumnDefinition,
+      createTableStatement(identifier: JdbcTableIdentifier, columns: readonly JdbcColumnDefinition[], keyColumns: readonly string[]) {
+        const definitions = columns.map((column) => `${quoteIdentifier(column.name)} ${column.definition}`);
+        if (keyColumns.length > 0) definitions.push(`PRIMARY KEY (${columnsSql(keyColumns)})`);
+        return `CREATE TABLE IF NOT EXISTS ${table(identifier)} (${definitions.join(', ')})`;
+      },
+      addColumnsStatement(identifier: JdbcTableIdentifier, columns: readonly JdbcColumnDefinition[]) {
+        return `ALTER TABLE ${table(identifier)} ${columns.map((column) =>
+          `ADD COLUMN ${quoteIdentifier(column.name)} ${column.definition}`).join(', ')}`;
+      },
+    } : {}),
   };
   return Object.freeze(dialect);
+}
+
+export function foldPostgresIdentifier(identifier: string): string {
+  return identifier.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }

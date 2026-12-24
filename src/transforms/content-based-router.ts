@@ -2,6 +2,7 @@ import { createContext, Script } from 'node:vm';
 import { ConnectDataError, Struct } from '../connect/data.js';
 import type { ConnectRecord } from '../connect/record.js';
 import type { Transformation } from '../connect/transforms.js';
+import { compileJavaFullMatch } from './regex-router.js';
 
 export interface ScriptBindings {
   readonly key: unknown;
@@ -154,6 +155,8 @@ function scriptBindings<R extends ConnectRecord<R>>(record: R): ScriptBindings {
 }
 
 function toScriptValue(value: unknown, seen = new WeakMap<object, unknown>()): unknown {
+  // As in Graal.js, an INT64 is a number in expressions, so that === and arithmetic with literals work.
+  if (typeof value === 'bigint') return Number.isSafeInteger(Number(value)) ? Number(value) : value;
   if (value === null || typeof value !== 'object' || value instanceof Date || value instanceof Uint8Array) return value;
   const previous = seen.get(value);
   if (previous !== undefined) return previous;
@@ -207,17 +210,14 @@ function readTopicPattern(value: unknown): RegExp | undefined {
   if (value === undefined || value === null || value === '') return undefined;
   if (typeof value !== 'string') throw new ConnectDataError('topic.regex must be a string');
   try {
-    return new RegExp(value);
+    return compileJavaFullMatch(value);
   } catch (error) {
     throw new ConnectDataError('topic.regex is invalid', { cause: error });
   }
 }
 
 function matchesTopic(pattern: RegExp, topic: string | null): boolean {
-  if (topic === null) return false;
-  pattern.lastIndex = 0;
-  const match = pattern.exec(topic);
-  return match !== null && match.index === 0 && match[0] === topic;
+  return topic !== null && pattern.test(topic);
 }
 
 function errorMessage(error: unknown): string {

@@ -19,9 +19,6 @@ export class ReplaceField<R extends ConnectRecord<R>> implements Transformation<
   configure(config: Readonly<Record<string, unknown>>): void {
     const include = readList(config, 'include', 'whitelist');
     const exclude = readList(config, 'exclude', 'blacklist');
-    if (include.length > 0 && exclude.length > 0) {
-      throw new ConnectDataError('include and exclude cannot both contain fields');
-    }
     this.include = new Set(include);
     this.exclude = new Set(exclude);
     this.renames = readRenames(config['renames']);
@@ -134,8 +131,7 @@ function transformSchemaless(
 }
 
 function included(name: string, include: ReadonlySet<string>, exclude: ReadonlySet<string>): boolean {
-  if (include.size > 0) return include.has(name);
-  return !exclude.has(name);
+  return !exclude.has(name) && (include.size === 0 || include.has(name));
 }
 
 function readList(config: Readonly<Record<string, unknown>>, name: string, legacyName: string): readonly string[] {

@@ -16,7 +16,7 @@ export class RegexRouter<R extends ConnectRecord<R>> implements Transformation<R
     if (typeof pattern !== 'string') throw new ConnectDataError('regex must be a string');
     if (typeof replacement !== 'string') throw new ConnectDataError('replacement must be a string');
     try {
-      this.pattern = new RegExp(pattern);
+      this.pattern = compileJavaFullMatch(pattern);
     } catch (error) {
       throw new ConnectDataError(`regex is invalid: ${pattern}`, { cause: error });
     }
@@ -28,7 +28,7 @@ export class RegexRouter<R extends ConnectRecord<R>> implements Transformation<R
     const pattern = this.pattern;
     if (pattern === null) throw new ConnectDataError('RegexRouter has not been configured');
     const match = pattern.exec(record.topic);
-    if (match === null || match.index !== 0 || match[0].length !== record.topic.length) return record;
+    if (match === null) return record;
     const topic = applyJavaRegexReplacement(match, this.replacement);
     return record.newRecord(
       topic,
@@ -43,6 +43,15 @@ export class RegexRouter<R extends ConnectRecord<R>> implements Transformation<R
   }
 
   close(): void {}
+}
+
+/** Compiles a Java pattern so that it matches like Matcher.matches(), which tries every alternative against the whole input. */
+export function compileJavaFullMatch(pattern: string): RegExp {
+  const inlineFlags = /^\(\?([is]+)\)/.exec(pattern);
+  const source = inlineFlags === null ? pattern : pattern.slice(inlineFlags[0].length);
+  const flags = inlineFlags === null ? '' : [...new Set(inlineFlags[1])].join('');
+  new RegExp(source, flags);
+  return new RegExp(`^(?:${source})$`, flags);
 }
 
 export function applyJavaRegexReplacement(

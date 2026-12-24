@@ -22,6 +22,7 @@ import {
   ConverterRegistry,
 } from '../connect/converter-registry.js';
 import { SourceRecord } from '../connect/record.js';
+import type { SourceConversionHandler } from '../connect/source-worker.js';
 import {
   createBuiltInKafkaProducerInterceptorRegistry,
   KafkaProducerInterceptorRegistry,
@@ -83,9 +84,13 @@ export function createKafkaJsServerSinkFromConfig(config: ConnectorConfig): Kafk
     else throw new ConnectDataError(`Unsupported Kafka SASL mechanism '${mechanism ?? ''}'`);
   }
 
+  const acksValue = get('acks') ?? 'all';
+  const acks = acksValue.toLowerCase() === 'all' ? -1 : Number(acksValue);
+  if (![-1, 0, 1].includes(acks)) throw new ConnectDataError(`${prefix}acks must be -1, 0, 1, or all`);
+  // Like the Java producer, idempotence is on unless another setting rules it out.
+  const canBeIdempotent = acks === -1 && Number(get('retries') ?? 1) !== 0;
   const producer: ProducerConfig = {
-    allowAutoTopicCreation: false,
-    idempotent: booleanProperty(get('enable.idempotence'), false, `${prefix}enable.idempotence`),
+    idempotent: booleanProperty(get('enable.idempotence'), canBeIdempotent, `${prefix}enable.idempotence`),
     ...(get('max.in.flight.requests.per.connection') === undefined ? {} : {
       maxInFlightRequests: positiveNumber(get('max.in.flight.requests.per.connection')!, `${prefix}max.in.flight.requests.per.connection`),
     }),
@@ -96,9 +101,6 @@ export function createKafkaJsServerSinkFromConfig(config: ConnectorConfig): Kafk
       },
     }),
   };
-  const acksValue = get('acks') ?? '1';
-  const acks = acksValue.toLowerCase() === 'all' ? -1 : Number(acksValue);
-  if (![-1, 0, 1].includes(acks)) throw new ConnectDataError(`${prefix}acks must be -1, 0, 1, or all`);
   const waitTimeout = nonNegativeNumber(config['debezium.sink.kafka.wait.message.delivery.timeout.ms'] ?? '0',
     'debezium.sink.kafka.wait.message.delivery.timeout.ms');
   const interceptorClasses = parseProducerInterceptorClasses(
@@ -123,6 +125,7 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
   private readonly headerConverter: HeaderConverter;
   private readonly producerInterceptors: readonly KafkaProducerInterceptor[];
   private readonly maxBatchBytes: number;
+  private conversionHandler: SourceConversionHandler | undefined;
   private connectionAttempted = false;
   private connected = false;
   private closed = false;
@@ -135,7 +138,7 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
     }
     const kafka = new Kafka(options.kafka);
     this.producer = kafka.producer({
-      allowAutoTopicCreation: false,
+      allowAutoTopicCreation: true,
       idempotent: true,
       ...options.producer,
     });
@@ -151,6 +154,10 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
     this.keyConverter = converters.key;
     this.valueConverter = converters.value;
     this.headerConverter = converters.header;
+  }
+
+  useConversionHandler(handler: SourceConversionHandler): void {
+    this.conversionHandler = handler;
   }
 
   async start(): Promise<void> {
@@ -178,6 +185,7 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
         ? this.convertFormattedEvent(record, sourceRecord)
         : this.convertSourceRecord(sourceRecord);
       const message = converting instanceof Promise ? await converting : converting;
+      if (message === undefined) continue;
       const messages = messagesByTopic.get(topic);
       if (messages === undefined) messagesByTopic.set(topic, [message]);
       else messages.push(message);
@@ -219,9 +227,9 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
     return this.closeOperation;
   }
 
-  private convertSourceRecord(record: SourceRecord): Message | Promise<Message> {
+  private convertSourceRecord(record: SourceRecord): Message | Promise<Message | undefined> {
     if (record.topic === null) throw new ConnectDataError('Kafka output requires each source record to have a topic');
-    if (record.headers.length > 0 || this.keyConverter.fromConnectDataAsync || this.valueConverter.fromConnectDataAsync) {
+    if (this.conversionHandler !== undefined || record.headers.length > 0 || this.keyConverter.fromConnectDataAsync || this.valueConverter.fromConnectDataAsync) {
       return this.convertSourceRecordAsync(record);
     }
     return {
@@ -232,14 +240,27 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
     };
   }
 
-  private async convertSourceRecordAsync(record: SourceRecord): Promise<Message> {
-    if (record.topic === null) throw new ConnectDataError('Kafka output requires each source record to have a topic');
+  private async convertSourceRecordAsync(record: SourceRecord): Promise<Message | undefined> {
+    const { topic } = record;
+    if (topic === null) throw new ConnectDataError('Kafka output requires each source record to have a topic');
+    const convert: SourceConversionHandler = this.conversionHandler
+      ?? (async (_record, _stage, operation) => ({ value: await operation() }));
+    const key = await convert(record, 'KEY_CONVERTER', async () =>
+      fromConnectDataAsync(this.keyConverter, topic, record.keySchema, record.key, record.headers));
+    if (key === undefined) return undefined;
+    const value = await convert(record, 'VALUE_CONVERTER', async () =>
+      fromConnectDataAsync(this.valueConverter, topic, record.valueSchema, record.value, record.headers));
+    if (value === undefined) return undefined;
+    const headers = record.headers.length === 0
+      ? { value: undefined }
+      : await convert(record, 'HEADER_CONVERTER', () => this.convertSourceHeaders(record));
+    if (headers === undefined) return undefined;
     return {
-      key: toKafkaBytes(await fromConnectDataAsync(this.keyConverter, record.topic, record.keySchema, record.key, record.headers)),
-      value: toKafkaBytes(await fromConnectDataAsync(this.valueConverter, record.topic, record.valueSchema, record.value, record.headers)),
+      key: toKafkaBytes(key.value),
+      value: toKafkaBytes(value.value),
       ...(record.kafkaPartition === null ? {} : { partition: record.kafkaPartition }),
       ...(record.timestamp === null ? {} : { timestamp: String(record.timestamp) }),
-      ...(record.headers.length === 0 ? {} : { headers: await this.convertSourceHeaders(record) }),
+      ...(headers.value === undefined ? {} : { headers: headers.value }),
     };
   }
 

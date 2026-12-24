@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import type { Type as AvroType } from 'avsc';
-import { ConnectDataError, Schema, Struct, type SchemaOptions } from './data.js';
-import type { Converter, SchemaAndValue } from './converter.js';
+import { ConnectDataError, RetriableConnectError, Schema, Struct, type SchemaOptions } from './data.js';
+import { stringifyConnectJson, type Converter, type SchemaAndValue } from './converter.js';
 import type { RecordHeader } from './record.js';
 
 const avsc = createRequire(import.meta.url)('avsc') as typeof import('avsc');
@@ -83,7 +83,7 @@ export class AvroConverter implements Converter {
     } catch (error) {
       throw new ConnectDataError('Could not encode the Connect value as Avro', { cause: error });
     }
-    const schemaText = JSON.stringify(avroSchema);
+    const schemaText = stringifyConnectJson(avroSchema);
     const subject = subjectFor(topic, schema, avroSchema, this.isKey, this.subjectNameStrategy);
     const schemaId = await this.requireRegistry().registerSchema(subject, schemaText, {
       autoRegister: this.autoRegisterSchemas,
@@ -240,7 +240,7 @@ class ConfluentSchemaRegistryClient {
         throw new ConnectDataError(`Schema Registry ${url} returned invalid JSON`, { cause: error });
       }
     }
-    throw new ConnectDataError('Could not reach a configured Schema Registry URL', {
+    throw new RetriableConnectError('Could not reach a configured Schema Registry URL', {
       cause: errors.length === 1 ? errors[0] : new AggregateError(errors),
     });
   }
@@ -325,15 +325,58 @@ function avroSchemaFromConnect(
         type: 'record',
         name,
         ...(namespace === undefined ? {} : { namespace }),
-        fields: schema.fields.map((field) => ({
-          name: field.name,
-          type: avroSchemaFromConnect(field.schema, state),
-        })),
+        fields: schema.fields.map((field) => {
+          const defaultValue = avroDefault(field.schema, hasNonNullDefault(field.schema) ? field.schema.defaultValue : null);
+          return {
+            name: field.name,
+            type: avroSchemaFromConnect(field.schema, state),
+            ...(defaultValue === undefined ? {} : { default: defaultValue }),
+          };
+        }),
       }, schema);
       break;
     }
   }
-  return schema.optional ? ['null', base] : base;
+  if (!schema.optional) return base;
+  // An Avro default has to match the first branch of its union.
+  return hasNonNullDefault(schema) ? [base, 'null'] : ['null', base];
+}
+
+function hasNonNullDefault(schema: Schema): boolean {
+  return schema.hasDefaultValue && schema.defaultValue !== null;
+}
+
+/** Returns the Avro JSON form of a default, or undefined when Avro cannot express it. */
+function avroDefault(schema: Schema, value: unknown): unknown {
+  if (value === null) return schema.optional && !hasNonNullDefault(schema) ? null : undefined;
+  if (schema.optional && !hasNonNullDefault(schema)) return undefined;
+  switch (schema.type) {
+    case 'int64': return toBigInt(value, 'Connect default');
+    case 'float32':
+    case 'float64': return Number.isFinite(value) ? value : undefined;
+    case 'bytes': return Buffer.from(value as Uint8Array).toString('latin1');
+    case 'array': {
+      const members = (value as readonly unknown[]).map((member) => avroDefault(schema.valueSchema!, member));
+      return members.includes(undefined) ? undefined : members;
+    }
+    case 'map': {
+      const members = value instanceof Map ? [...value.entries()] : Object.entries(value as Record<string, unknown>);
+      return members.length > 0
+        ? undefined
+        : schema.keySchema!.type === 'string' && !schema.keySchema!.optional && !schema.keySchema!.hasDefaultValue ? {} : [];
+    }
+    case 'struct': {
+      const struct = value as Struct;
+      const members = schema.fields.map((field) => [
+        field.name,
+        avroDefault(field.schema, struct.has(field.name)
+          ? struct.get(field.name)
+          : hasNonNullDefault(field.schema) ? field.schema.defaultValue : null),
+      ] as const);
+      return members.some(([, member]) => member === undefined) ? undefined : Object.fromEntries(members);
+    }
+    default: return value;
+  }
 }
 
 function expandAvroNames(schema: AvroSchema): AvroSchema {
@@ -416,9 +459,27 @@ function inferAvroSchema(value: unknown): AvroSchema {
   throw new ConnectDataError(`Avro cannot infer a schema for ${typeof value}`);
 }
 
+// Defaults only matter to schema resolution, and avsc cannot read an int64 default beyond 2^53.
+function withoutFieldDefaults(schema: AvroSchema): AvroSchema {
+  if (isAvroUnion(schema)) return schema.map(withoutFieldDefaults);
+  if (!isRecord(schema)) return schema;
+  const result: AvroObject = { ...schema };
+  if (isAvroSchema(schema['type'])) result['type'] = withoutFieldDefaults(schema['type']);
+  if (isAvroSchema(schema['items'])) result['items'] = withoutFieldDefaults(schema['items']);
+  if (isAvroSchema(schema['values'])) result['values'] = withoutFieldDefaults(schema['values']);
+  if (Array.isArray(schema['fields'])) {
+    result['fields'] = schema['fields'].map((field: unknown) => {
+      if (!isRecord(field) || !isAvroSchema(field['type'])) return field;
+      const { default: _default, ...definition } = field;
+      return { ...definition, type: withoutFieldDefaults(field['type']) };
+    });
+  }
+  return result;
+}
+
 function createAvroType(schema: AvroSchema): AvroType {
   try {
-    return Type.forSchema(schema as never, {
+    return Type.forSchema(withoutFieldDefaults(schema) as never, {
       wrapUnions: false,
       typeHook: (candidate: unknown) => {
         if (candidate === 'long' || (isRecord(candidate) && candidate['type'] === 'long')) return BIGINT_LONG_TYPE;

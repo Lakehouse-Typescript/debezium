@@ -9,7 +9,8 @@ import {
   type ProducerConfig,
 } from 'kafkajs';
 import { ConnectDataError } from './data.js';
-import { JsonConverter } from './converter.js';
+import { fetchTopicOffsets } from './kafka-topic.js';
+import { connectJsonInteger, JsonConverter } from './converter.js';
 import type { ConnectorConfig } from './connector.js';
 
 export type ConnectTargetState = 'PAUSED' | 'STARTED' | 'STOPPED';
@@ -70,6 +71,8 @@ export class KafkaJsConnectConfigBackingStore {
   private readonly taskReconfigurationAcknowledgements = new Map<string, string>();
   private readonly listeners = new Set<(change: ConnectConfigChange) => void>();
   private readonly writes = new AsyncMutex();
+  private position = 0n;
+  private pendingRead: { readonly end: bigint; resolve(): void; reject(error: unknown): void } | undefined;
   private adminConnected = false;
   private producerConnected = false;
   private consumerConnected = false;
@@ -160,7 +163,6 @@ export class KafkaJsConnectConfigBackingStore {
       if (!this.connectors.has(name)) throw new ConnectDataError(`Connector ${name} does not exist in the config backing store`);
       const value = this.serializeValue({ request_id: requestId });
       await this.send([{ key: `${RECONFIGURATION_REQUEST_PREFIX}${name}`, value }]);
-      this.applyTaskReconfigurationRequest(name, requestId);
     });
     return requestId;
   }
@@ -175,7 +177,6 @@ export class KafkaJsConnectConfigBackingStore {
       if (this.taskReconfigurationRequests.get(name) !== requestId) return;
       const value = this.serializeValue({ request_id: requestId });
       await this.send([{ key: `${RECONFIGURATION_ACK_PREFIX}${name}`, value }]);
-      this.taskReconfigurationAcknowledgements.set(name, requestId);
     });
   }
 
@@ -198,8 +199,6 @@ export class KafkaJsConnectConfigBackingStore {
       if (targetState !== undefined) messages.push({ key: targetStateKey(name), value: this.serializeTargetState(targetState) });
       messages.push({ key: connectorKey(name), value: this.serializeProperties(config) });
       await this.send(messages);
-      if (targetState !== undefined) this.applyTargetStateRecord(name, targetState);
-      this.applyConnectorRecord(name, config);
     });
   }
 
@@ -208,7 +207,6 @@ export class KafkaJsConnectConfigBackingStore {
     this.assertOpen();
     await this.writes.run(async () => {
       await this.send([{ key: targetStateKey(name), value: this.serializeTargetState(targetState) }]);
-      this.applyTargetStateRecord(name, targetState);
     });
   }
 
@@ -216,17 +214,12 @@ export class KafkaJsConnectConfigBackingStore {
     validateConnectorName(name);
     this.assertOpen();
     await this.writes.run(async () => {
-      await this.producer.send({
-        topic: this.topic,
-        messages: [
-          { key: connectorKey(name), value: null },
-          { key: targetStateKey(name), value: null },
-          { key: `${RECONFIGURATION_REQUEST_PREFIX}${name}`, value: null },
-          { key: `${RECONFIGURATION_ACK_PREFIX}${name}`, value: null },
-        ],
-      });
-      this.applyConnectorDeletion(name);
-      this.targetStates.delete(name);
+      await this.send([
+        { key: connectorKey(name), value: null },
+        { key: targetStateKey(name), value: null },
+        { key: `${RECONFIGURATION_REQUEST_PREFIX}${name}`, value: null },
+        { key: `${RECONFIGURATION_ACK_PREFIX}${name}`, value: null },
+      ]);
     });
   }
 
@@ -243,7 +236,6 @@ export class KafkaJsConnectConfigBackingStore {
       if (messages.length > 0) await this.send(messages);
       const taskCount = this.serializeValue({ tasks: configs.length });
       await this.send([{ key: `${COMMIT_TASKS_PREFIX}${name}`, value: taskCount }]);
-      this.applyTaskCommit(name, configs.length);
     });
   }
 
@@ -270,7 +262,7 @@ export class KafkaJsConnectConfigBackingStore {
         }],
       });
     }
-    const partitions = await this.admin.fetchTopicOffsets(this.topic);
+    const partitions = await fetchTopicOffsets(this.admin, this.topic);
     if (partitions.length !== 1 || partitions[0]?.partition !== 0) {
       throw new ConnectDataError(`Kafka config topic ${this.topic} must have exactly one partition`);
     }
@@ -291,31 +283,35 @@ export class KafkaJsConnectConfigBackingStore {
     });
     void snapshotReady.catch(() => undefined);
     this.removeCrashListener = this.consumer.on(this.consumer.events.CRASH, ({ payload }) => {
-      if (!payload.restart) {
-        this.failure = payload.error;
-        this.failed = true;
-        this.rejectBarrier?.(payload.error);
-      }
+      if (!payload.restart) this.fail(payload.error);
     });
 
     this.consumerRunning = true;
     this.runOperation = this.consumer.run({
       autoCommit: true,
       partitionsConsumedConcurrently: 1,
-      eachMessage: async ({ message }) => this.readConfigRecord(message.key, message.value),
+      eachMessage: async ({ message }) => {
+        const offset = BigInt(message.offset);
+        // A restarted consumer reads again what it had not committed yet.
+        if (offset < this.position) return;
+        try {
+          this.readConfigRecord(message.key, message.value);
+        } catch (error) {
+          // As in Kafka Connect, a record that cannot be parsed must not keep every worker from starting.
+          if (!(error instanceof ConnectDataError)) throw error;
+        }
+        this.position = offset + 1n;
+        if (this.pendingRead !== undefined && this.position >= this.pendingRead.end) this.pendingRead.resolve();
+      },
     });
-    void this.runOperation.catch((error: unknown) => {
-      this.failure = error;
-      this.failed = true;
-      this.rejectBarrier?.(error);
-    });
+    void this.runOperation.catch((error: unknown) => this.fail(error));
 
     const barrierValue = this.serializeTargetState('PAUSED');
     await this.send([{ key: barrierKey, value: barrierValue }]);
     await waitForBarrier(snapshotReady, this.snapshotTimeoutMs, this.topic);
     this.resolveBarrier = undefined;
     this.rejectBarrier = undefined;
-    await this.producer.send({ topic: this.topic, messages: [{ key: barrierKey, value: null }] });
+    await this.send([{ key: barrierKey, value: null }]);
   }
 
   private readConfigRecord(keyBytes: Buffer | null, valueBytes: Buffer | null): void {
@@ -394,9 +390,8 @@ export class KafkaJsConnectConfigBackingStore {
       const name = key.slice(COMMIT_TASKS_PREFIX.length);
       if (name.length === 0 || valueBytes === null) return;
       const value = this.converter.toConnectData(this.topic, valueBytes).value;
-      if (isRecord(value) && Number.isSafeInteger(value['tasks']) && (value['tasks'] as number) >= 0) {
-        this.applyTaskCommit(name, value['tasks'] as number);
-      }
+      const taskCount = isRecord(value) ? connectJsonInteger(value['tasks']) : null;
+      if (taskCount !== null) this.applyTaskCommit(name, taskCount);
     }
   }
 
@@ -484,16 +479,36 @@ export class KafkaJsConnectConfigBackingStore {
     return Buffer.from(serialized);
   }
 
-  private async send(messages: readonly { readonly key: string; readonly value: Buffer }[]): Promise<void> {
+  /** Writes records and waits until this store has read them, so state only ever changes in log order. */
+  private async send(messages: readonly { readonly key: string; readonly value: Buffer | null }[]): Promise<void> {
+    let baseOffset: string | undefined;
     try {
-      await this.producer.send({
+      const [metadata] = await this.producer.send({
         topic: this.topic,
         acks: -1,
         messages: messages.map(({ key, value }) => ({ key, value })),
       });
+      baseOffset = metadata?.baseOffset;
     } catch (error) {
       throw new ConnectDataError(`Could not write Kafka Connect config topic ${this.topic}`, { cause: error });
     }
+    if (baseOffset === undefined) throw new ConnectDataError(`Kafka returned no offset for config topic ${this.topic}`);
+    const end = BigInt(baseOffset) + BigInt(messages.length);
+    if (this.position >= end) return;
+    if (this.failed) throw this.failure;
+    const read = new Promise<void>((resolve, reject) => { this.pendingRead = { end, resolve, reject }; });
+    try {
+      await waitForBarrier(read, this.snapshotTimeoutMs, this.topic);
+    } finally {
+      this.pendingRead = undefined;
+    }
+  }
+
+  private fail(error: unknown): void {
+    this.failure = error;
+    this.failed = true;
+    this.rejectBarrier?.(error);
+    this.pendingRead?.reject(error);
   }
 
   private assertOpen(): void {

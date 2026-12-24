@@ -9,6 +9,7 @@ import {
   type DecimalHandlingMode,
   type HstoreHandlingMode,
   type IntervalHandlingMode,
+  type NormalizedPostgresConnectorOptions,
   type PgoutputOrigin,
   type PgoutputDataFormat,
 } from './config.js';
@@ -39,8 +40,9 @@ const INT64_MIN = -(1n << 63n);
 const INT64_MAX = (1n << 63n) - 1n;
 const POSTGRES_DATE_NEGATIVE_INFINITY = -2_147_472_691;
 const POSTGRES_DATE_POSITIVE_INFINITY = 2_146_033_979;
-const POSTGRES_TIMESTAMP_NEGATIVE_INFINITY_US = -9_223_372_036_832_400_000n;
-const POSTGRES_TIMESTAMP_POSITIVE_INFINITY_US = 9_223_372_036_825_200_000n;
+// Debezium reports infinite timestamps as the pgjdbc sentinels in milliseconds and as the int64 limits in microseconds.
+const POSTGRES_TIMESTAMP_NEGATIVE_INFINITY_MS = -9_223_372_036_832_400_000n;
+const POSTGRES_TIMESTAMP_POSITIVE_INFINITY_MS = 9_223_372_036_825_200_000n;
 const DECODERBUFS_TIMESTAMP_MIN_US = -211_813_488_000_000_000n;
 const DECODERBUFS_TIMESTAMP_MAX_US = 9_223_371_331_200_000_000n;
 const DECODERBUFS_DATE_POSITIVE_INFINITY = -2_147_472_692;
@@ -155,6 +157,7 @@ export interface PostgresTypeMappings {
   readonly rangeSubtypeTypeOids: ReadonlyMap<number, number>;
   readonly multirangeRangeTypeOids: ReadonlyMap<number, number>;
   readonly enumTypeOids?: ReadonlySet<number>;
+  readonly enumLabels?: ReadonlyMap<number, readonly string[]>;
   readonly lcMonetary?: string;
   readonly moneyScale?: number;
 }
@@ -323,6 +326,14 @@ function fillUnavailableToastValues(
     const unchangedColumns = new Set<string>();
     for (const column of message.relation.columns) {
       if (Object.hasOwn(tuple, column.name) && tuple[column.name] === undefined) {
+        // The old row or key, when PostgreSQL sends one, still has the value that did not change.
+        const previous: unknown = tuple === message.new
+          ? message.old?.[column.name] ?? message.key?.[column.name]
+          : undefined;
+        if (previous !== undefined && previous !== null) {
+          tuple[column.name] = previous;
+          continue;
+        }
         tuple[column.name] = placeholder;
         unchangedColumns.add(column.name);
       }
@@ -335,11 +346,18 @@ export function isUnchangedToastColumn(row: Record<string, unknown>, column: str
   return unchangedToastColumns.get(row)?.has(column) ?? false;
 }
 
+/** Carries the unchanged-TOAST marks over to a copy of the row, such as one with filtered columns. */
+export function copyUnchangedToastColumns(source: Record<string, unknown>, target: Record<string, unknown>): void {
+  const columns = unchangedToastColumns.get(source);
+  if (columns !== undefined) unchangedToastColumns.set(target, columns);
+}
+
 export function markUnchangedToastColumns(
   row: Record<string, unknown>,
   columns: readonly string[],
 ): void {
   if (columns.length > 0) unchangedToastColumns.set(row, new Set(columns));
+  else unchangedToastColumns.delete(row);
 }
 
 export function parseDecoderbufsTemporalValue(
@@ -412,6 +430,30 @@ export function parsePostgresTextValue(
     moneyFractionDigits,
   );
   return parser === null ? fallback(value) : parser(value);
+}
+
+/** Resolves the text parser of a column once, so reading many rows does not repeat the type lookup. */
+export function createPostgresTextParser(
+  typeOid: number,
+  typeMod: number,
+  mappings: PostgresTypeMappings,
+  options: Pick<
+    NormalizedPostgresConnectorOptions,
+    'hstoreHandlingMode' | 'binaryHandlingMode' | 'intervalHandlingMode' | 'decimalHandlingMode' | 'moneyFractionDigits'
+  >,
+): (value: string) => unknown {
+  const fallback = optionalPg.types.getTypeParser(typeOid, 'text');
+  return textParser(
+    typeOid,
+    typeMod,
+    fallback,
+    mappings,
+    options.hstoreHandlingMode,
+    options.binaryHandlingMode,
+    options.intervalHandlingMode,
+    options.decimalHandlingMode,
+    options.moneyFractionDigits,
+  ) ?? fallback;
 }
 
 export function configureRelationTextParsers(
@@ -493,17 +535,18 @@ function textParser(
   const domainBaseTypeOid = mappings.domainBaseTypeOids.get(typeOid);
   if (domainBaseTypeOid !== undefined) {
     const domainTypeMod = mappings.domainTypeModifiers.get(typeOid);
+    const baseFallback = optionalPg.types.getTypeParser(domainBaseTypeOid, 'text');
     return textParser(
       domainBaseTypeOid,
       domainTypeMod !== undefined && domainTypeMod >= 0 ? domainTypeMod : typeMod,
-      optionalPg.types.getTypeParser(domainBaseTypeOid, 'text'),
+      baseFallback,
       mappings,
       hstoreHandlingMode,
       binaryHandlingMode,
       intervalHandlingMode,
       decimalHandlingMode,
       moneyFractionDigits,
-    ) ?? fallback;
+    ) ?? baseFallback;
   }
 
   if (mappings.hstoreTypeOids.has(typeOid)) {
@@ -1120,8 +1163,8 @@ function binaryValue(
     case 1186:
       if (value.length !== 16) return value;
       if (intervalHandlingMode === 'string') return binaryIntervalString(value);
-      return BigInt(value.readInt32BE(12)) * MICROSECONDS_PER_MONTH +
-        BigInt(value.readInt32BE(8)) * MICROSECONDS_PER_DAY + value.readBigInt64BE(0);
+      return clampInt64(BigInt(value.readInt32BE(12)) * MICROSECONDS_PER_MONTH +
+        BigInt(value.readInt32BE(8)) * MICROSECONDS_PER_DAY + value.readBigInt64BE(0));
     case 1114: {
       if (value.length !== 8) return value;
       const postgresUs = value.readBigInt64BE();
@@ -1941,8 +1984,8 @@ function intervalTextComponents(value: string): IntervalComponents | null {
 }
 
 function intervalComponentsMicroseconds(components: IntervalComponents): bigint {
-  return components.months * MICROSECONDS_PER_MONTH + components.days * MICROSECONDS_PER_DAY +
-    components.microseconds;
+  return clampInt64(components.months * MICROSECONDS_PER_MONTH + components.days * MICROSECONDS_PER_DAY +
+    components.microseconds);
 }
 
 function intervalComponentsIsoString(components: IntervalComponents): string {
@@ -2259,12 +2302,12 @@ function formatTimeWithTimeZoneMicroseconds(microseconds: bigint, precision: num
   const day = 86_400_000_000n;
   const normalized = ((microseconds % day) + day) % day;
   const wholeSeconds = normalized / 1_000_000n;
-  const fraction = (normalized % 1_000_000n).toString().padStart(6, '0');
+  const fraction = (normalized % 1_000_000n).toString().padStart(6, '0').slice(0, precision).replace(/0+$/u, '');
   const hours = wholeSeconds / 3600n;
   const minutes = wholeSeconds / 60n % 60n;
   const seconds = wholeSeconds % 60n;
   const clock = [hours, minutes, seconds].map((part) => part.toString().padStart(2, '0')).join(':');
-  return `${clock}${precision === 0 ? '' : `.${fraction.slice(0, precision)}`}Z`;
+  return `${clock}${fraction === '' ? '' : `.${fraction}`}Z`;
 }
 
 function finiteFloat(value: number): number | string {
@@ -2417,11 +2460,9 @@ function formatIsoYear(year: bigint): string {
   return `+${year}`;
 }
 
-function timestampInfinityValue(positive: boolean, precision: number): bigint | number {
-  const microseconds = positive
-    ? POSTGRES_TIMESTAMP_POSITIVE_INFINITY_US
-    : POSTGRES_TIMESTAMP_NEGATIVE_INFINITY_US;
-  return precision > 3 ? microseconds : preciseInteger(floorDivide(microseconds, 1_000n));
+function timestampInfinityValue(positive: boolean, precision: number): bigint {
+  if (precision > 3) return positive ? INT64_MAX : INT64_MIN;
+  return positive ? POSTGRES_TIMESTAMP_POSITIVE_INFINITY_MS : POSTGRES_TIMESTAMP_NEGATIVE_INFINITY_MS;
 }
 
 function timeValue(microseconds: bigint, precision: number): bigint | number {
@@ -2437,6 +2478,11 @@ function preciseInteger(value: bigint): bigint | number {
   return value < BigInt(Number.MIN_SAFE_INTEGER) || value > BigInt(Number.MAX_SAFE_INTEGER)
     ? value
     : Number(value);
+}
+
+/** PostgreSQL intervals reach 178 million years, far beyond what int64 microseconds can hold. */
+function clampInt64(value: bigint): bigint {
+  return value > INT64_MAX ? INT64_MAX : value < INT64_MIN ? INT64_MIN : value;
 }
 
 function floorDivide(value: bigint, divisor: bigint): bigint {

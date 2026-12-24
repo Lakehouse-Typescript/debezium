@@ -133,6 +133,11 @@ export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
     for (const record of records) {
       const destination = destinationOf(record);
       const topicArn = this.resolveTopicArn(destination);
+      // SNS rejects empty messages.
+      if (messageBody(record, sourceRecordOf(record)).length === 0) {
+        acknowledgeRecord?.(record);
+        continue;
+      }
       const group = grouped.get(topicArn);
       if (group === undefined) grouped.set(topicArn, [record]);
       else group.push(record);
@@ -147,7 +152,7 @@ export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
         while (offset < destinationRecords.length && batch.length < MAX_BATCH_SIZE) {
           const record = destinationRecords[offset]!;
           const entry = this.buildEntry(record, String(batch.length), isFifo);
-          const messageSize = Buffer.byteLength(entry.Message ?? '', 'utf8');
+          const messageSize = entrySize(entry);
           if (batch.length > 0 && batchSizeBytes + messageSize > MAX_BATCH_SIZE_BYTES) break;
           batch.push({ record, entry });
           batchSizeBytes += messageSize;
@@ -250,6 +255,14 @@ function messageBody(record: SnsServerRecord, sourceRecord: SourceRecord): strin
   const formattedValue = record instanceof EngineChangeEvent ? record.value : rawValue;
   const value = formattedValue instanceof SourceRecord ? formattedValue.value : formattedValue;
   return asString(value);
+}
+
+function entrySize(entry: PublishBatchRequestEntry): number {
+  let size = Buffer.byteLength(entry.Message ?? '', 'utf8');
+  for (const [name, { DataType = '', StringValue = '' }] of Object.entries(entry.MessageAttributes ?? {})) {
+    size += Buffer.byteLength(name, 'utf8') + Buffer.byteLength(DataType, 'utf8') + Buffer.byteLength(StringValue, 'utf8');
+  }
+  return size;
 }
 
 function rawHeaders(record: SnsServerRecord): Map<string, string> {

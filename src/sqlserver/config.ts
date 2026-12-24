@@ -54,6 +54,12 @@ export interface SqlServerConnectorOptions {
   readonly incrementalSnapshotChunkSize?: number;
   readonly incrementalSnapshotWatermarkingStrategy?: 'insert_insert' | 'insert_delete';
   readonly incrementalSnapshotOptionRecompile?: boolean;
+  /** Retries of the change stream and of incremental snapshots after a transient SQL Server or network error. */
+  readonly reconnect?: {
+    readonly initialDelayMs?: number;
+    readonly maxDelayMs?: number;
+    readonly maxRetries?: number;
+  };
   readonly customConverters?: readonly CustomConverter[];
   readonly customConverterFactoryRegistry?: CustomConverterFactoryRegistry;
   readonly columnMappers?: ColumnMappers;
@@ -87,6 +93,11 @@ export interface NormalizedSqlServerConnectorOptions {
   readonly incrementalSnapshotChunkSize: number;
   readonly incrementalSnapshotWatermarkingStrategy: 'insert_insert' | 'insert_delete';
   readonly incrementalSnapshotOptionRecompile: boolean;
+  readonly reconnect: {
+    readonly initialDelayMs: number;
+    readonly maxDelayMs: number;
+    readonly maxRetries: number;
+  };
 }
 
 export interface SqlServerSignalDataCollection {
@@ -162,7 +173,7 @@ export function normalizeSqlServerOptions(
     500,
     'maxTransactionsPerIteration',
   );
-  const maxTransactionEvents = positiveInteger(options.maxTransactionEvents, 100_000, 'maxTransactionEvents');
+  const maxTransactionEvents = positiveInteger(options.maxTransactionEvents, 1_000_000, 'maxTransactionEvents');
   const signalDataCollection = parseSignalDataCollection(options.signalDataCollectionList, database);
   const incrementalSnapshotChunkSize = positiveInteger(
     options.incrementalSnapshotChunkSize,
@@ -191,6 +202,17 @@ export function normalizeSqlServerOptions(
     typeof options.incrementalSnapshotOptionRecompile !== 'boolean') {
     throw new ConnectDataError('incrementalSnapshotOptionRecompile must be a boolean');
   }
+
+  if (options.reconnect !== undefined && !isRecord(options.reconnect)) {
+    throw new ConnectDataError('reconnect must be an object');
+  }
+  const initialDelayMs = nonNegativeInteger(options.reconnect?.initialDelayMs, 1_000, 'reconnect.initialDelayMs');
+  const maxDelayMs = nonNegativeInteger(options.reconnect?.maxDelayMs, Math.max(30_000, initialDelayMs), 'reconnect.maxDelayMs');
+  const maxRetries = options.reconnect?.maxRetries ?? Number.POSITIVE_INFINITY;
+  if (maxDelayMs < initialDelayMs || maxDelayMs > 2_147_483_647) {
+    throw new ConnectDataError('reconnect.maxDelayMs must be between reconnect.initialDelayMs and 2147483647');
+  }
+  if (maxRetries !== Number.POSITIVE_INFINITY) nonNegativeInteger(maxRetries, 0, 'reconnect.maxRetries');
 
   const optionsObject = options.connection.options;
   const poolObject = options.connection.pool;
@@ -233,6 +255,7 @@ export function normalizeSqlServerOptions(
     incrementalSnapshotChunkSize,
     incrementalSnapshotWatermarkingStrategy,
     incrementalSnapshotOptionRecompile: options.incrementalSnapshotOptionRecompile ?? false,
+    reconnect: Object.freeze({ initialDelayMs, maxDelayMs, maxRetries }),
   });
 }
 

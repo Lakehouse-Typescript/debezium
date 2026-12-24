@@ -145,9 +145,25 @@ export interface ChangeRecordColumnMetadata {
   readonly defaultValue?: unknown;
   readonly charsetName?: string | null;
   readonly comment?: string | null;
-  readonly logicalType?: 'geometry' | 'geography';
+  /** Extension or user-defined type of the column, or of its elements when the column is an array. */
+  readonly logicalType?: ChangeRecordLogicalType;
   readonly arrayElementType?: number;
+  /** Type and modifier behind a domain; absent when the column does not use a domain. */
+  readonly baseType?: number;
+  readonly baseTypeModifier?: number;
+  /** Labels of an enum column, in declaration order. */
+  readonly enumValues?: readonly string[];
 }
+
+export type ChangeRecordLogicalType =
+  | 'geometry'
+  | 'geography'
+  | 'enum'
+  | 'hstore'
+  | 'ltree'
+  | 'vector'
+  | 'halfvec'
+  | 'sparsevec';
 
 export interface ChangeRecordSchemaMetadata {
   readonly keyFields: readonly ChangeRecordColumnMetadata[];

@@ -5,7 +5,7 @@ import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debe
 
 export interface HttpServerSinkHeader {
   readonly key: string;
-  readonly value: unknown;
+  readonly value?: unknown;
 }
 
 export interface HttpServerSinkRecord {
@@ -192,9 +192,9 @@ export class HttpServerSink implements DebeziumServerSink<HttpServerSinkRecord> 
     this.started = true;
   }
 
-  async writeBatch(
-    records: readonly HttpServerSinkRecord[],
-    acknowledgeRecord?: DebeziumServerBatchAcknowledger<HttpServerSinkRecord>,
+  async writeBatch<RecordType extends HttpServerSinkRecord>(
+    records: readonly RecordType[],
+    acknowledgeRecord?: DebeziumServerBatchAcknowledger<RecordType>,
   ): Promise<void> {
     if (this.closed) throw new ConnectDataError('HTTP server sink is closed');
     if (!this.started) throw new ConnectDataError('HTTP server sink has not started');
@@ -227,15 +227,19 @@ export class HttpServerSink implements DebeziumServerSink<HttpServerSinkRecord> 
   close(): void {
     this.closed = true;
     this.started = false;
-    this.accessToken = undefined;
-    this.jwtToken = undefined;
-    this.jwtRefreshToken = undefined;
+    this.forgetTokens();
     this.standardWebhookSecret = undefined;
   }
 
-  private async writeBatched(
-    records: readonly HttpServerSinkRecord[],
-    acknowledgeRecord?: DebeziumServerBatchAcknowledger<HttpServerSinkRecord>,
+  private forgetTokens(): void {
+    this.accessToken = undefined;
+    this.jwtToken = undefined;
+    this.jwtRefreshToken = undefined;
+  }
+
+  private async writeBatched<RecordType extends HttpServerSinkRecord>(
+    records: readonly RecordType[],
+    acknowledgeRecord?: DebeziumServerBatchAcknowledger<RecordType>,
   ): Promise<void> {
     const nonTombstones = records.filter((record) => record.value !== null && record.value !== undefined);
     for (const record of records) {
@@ -267,23 +271,25 @@ export class HttpServerSink implements DebeziumServerSink<HttpServerSinkRecord> 
     let lastFailure: unknown;
     for (let attempt = 1; attempt <= this.retries; attempt++) {
       const requestHeaders = this.buildHeaders(headers);
-      Object.assign(requestHeaders, await this.authorizationHeaders(payload.signingText, messageId));
-      let response: Response;
       try {
-        response = await this.fetchImpl(this.url, {
+        Object.assign(requestHeaders, await this.authorizationHeaders(payload.signingText, messageId));
+        const response = await this.fetchImpl(this.url, {
           method: 'POST',
           headers: requestHeaders,
           body: payload.body as BodyInit,
           redirect: 'error',
           signal: AbortSignal.timeout(this.timeoutMs),
         });
+        if (response.status >= 200 && response.status < 300) {
+          // An unread body keeps the connection from being reused.
+          await response.arrayBuffer().catch(() => undefined);
+          return;
+        }
+        if (response.status === 401) this.forgetTokens();
+        lastFailure = new ConnectDataError(`HTTP sink returned ${response.status}: ${await response.text()}`);
       } catch (error) {
         lastFailure = error;
-        if (attempt < this.retries) await delay(this.retryIntervalMs);
-        continue;
       }
-      if (response.status >= 200 && response.status < 300) return;
-      lastFailure = new ConnectDataError(`HTTP sink returned ${response.status}: ${await response.text()}`);
       if (attempt < this.retries) await delay(this.retryIntervalMs);
     }
     throw new ConnectDataError(`Exceeded maximum of ${this.retries} attempts to publish ${description}`, {
@@ -399,6 +405,10 @@ export class HttpServerSink implements DebeziumServerSink<HttpServerSinkRecord> 
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     const responseText = await response.text();
+    if (!response.ok && refresh) {
+      this.forgetTokens();
+      return this.authenticateJwt(options);
+    }
     if (!response.ok) throw new ConnectDataError('Failed to authenticate successfully with the JWT endpoint');
     let tokenResponse: { jwt?: unknown; jwt_refresh_token?: unknown; expires_in?: unknown };
     try {

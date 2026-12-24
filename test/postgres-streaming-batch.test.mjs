@@ -227,8 +227,9 @@ test('Connect preserves individual offsets inside a grouped delivery', { skip: !
     void running.catch(error => { failure = error; });
     try {
       await waitFor(async () => {
-        const result = await admin.query('SELECT active FROM pg_replication_slots WHERE slot_name = $1', [options.slotName]);
-        return result.rows[0]?.active === true;
+        // A slot is active before it has a position; the connector does not receive what is committed until then.
+        const result = await admin.query('SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = $1', [options.slotName]);
+        return result.rows[0] !== undefined && result.rows[0].confirmed_flush_lsn !== null;
       }, () => failure);
       await insert(1, 20);
       await waitFor(() => groups.flat().length === 20, () => failure);

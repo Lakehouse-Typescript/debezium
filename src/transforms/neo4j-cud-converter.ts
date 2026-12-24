@@ -2,6 +2,7 @@ import { ConnectDataError, Schema, Struct, type SchemaField } from '../connect/d
 import { Envelope, EnvelopeFieldName, operationForCode } from '../connect/envelope.js';
 import type { ConnectRecord } from '../connect/record.js';
 import type { Transformation } from '../connect/transforms.js';
+import { decimalText, floorDivide, isoDate, isoTime, isoTimestamp } from '../jdbc/values.js';
 
 type CudOperation = 'merge' | 'match' | 'delete';
 type MissingBehavior = 'fail' | 'warn' | 'ignore';
@@ -455,28 +456,29 @@ function columnValue(data: Struct, fieldName: string): { readonly present: boole
 
 function columnValueFromField(data: Struct, field: SchemaField): { readonly present: boolean; readonly value?: unknown } {
   const value = data.get(field.name);
-  return value === null ? { present: false } : { present: true, value: normalizeTemporal(value, field.schema) };
+  return value === null ? { present: false } : { present: true, value: normalizeLogicalValue(value, field.schema) };
 }
 
 function hasColumn(data: Struct, name: string): boolean {
   return data.schema.field(name) !== undefined;
 }
 
-function normalizeTemporal(value: unknown, schema: Schema): unknown {
-  const name = schema.name;
-  if (name === undefined || value === null) return value;
-  switch (name) {
+function normalizeLogicalValue(value: unknown, schema: Schema): unknown {
+  if (value === null) return value;
+  switch (schema.name) {
+    case 'org.apache.kafka.connect.data.Decimal':
+      return decodeDecimals(value, schema, true);
     case 'io.debezium.time.Date':
-      return localDateFromEpochDays(toBigInt(value));
+      return isoDate(toBigInt(value));
     case 'org.apache.kafka.connect.data.Date':
-      return value instanceof Date ? value.toISOString().slice(0, 10) : localDateFromEpochDays(toBigInt(value));
+      return isoDate(value instanceof Date ? floorDivide(toBigInt(value), 86_400_000n) : toBigInt(value));
     case 'io.debezium.time.Time':
     case 'org.apache.kafka.connect.data.Time':
-      return isoTime(toBigInt(value) * 1_000_000n);
+      return `${isoTime(toBigInt(value) * 1_000_000n)}Z`;
     case 'io.debezium.time.MicroTime':
-      return isoTime(toBigInt(value) * 1_000n);
+      return `${isoTime(toBigInt(value) * 1_000n)}Z`;
     case 'io.debezium.time.NanoTime':
-      return isoTime(toBigInt(value));
+      return `${isoTime(toBigInt(value))}Z`;
     case 'io.debezium.time.Timestamp':
     case 'org.apache.kafka.connect.data.Timestamp':
       return isoTimestamp(toBigInt(value) * 1_000_000n);
@@ -485,8 +487,29 @@ function normalizeTemporal(value: unknown, schema: Schema): unknown {
     case 'io.debezium.time.NanoTimestamp':
       return isoTimestamp(toBigInt(value));
     default:
-      return value;
+      return decodeDecimals(value, schema, true);
   }
+}
+
+/** Replaces the encoded bytes of decimals, also in nested values, by text or by numbers inside arrays and maps. */
+function decodeDecimals(value: unknown, schema: Schema, asText: boolean): unknown {
+  if (value === null) return null;
+  if (schema.name === 'org.apache.kafka.connect.data.Decimal' && value instanceof Uint8Array) {
+    const text = decimalText(value, Number(schema.parameters['scale'] ?? 0));
+    return asText ? text : Number(text);
+  }
+  if (schema.type === 'array' && Array.isArray(value)) {
+    return value.map((member) => decodeDecimals(member, schema.valueSchema!, false));
+  }
+  if (schema.type === 'map') {
+    const entries = value instanceof Map ? [...value] : Object.entries(value as object);
+    return new Map(entries.map(([key, member]) => [String(key), decodeDecimals(member, schema.valueSchema!, false)]));
+  }
+  if (value instanceof Struct && schema.name !== 'io.debezium.data.VariableScaleDecimal') {
+    return new Map(schema.fields.filter((field) => value.get(field.name) !== null)
+      .map((field) => [field.name, decodeDecimals(value.get(field.name), field.schema, true)]));
+  }
+  return value;
 }
 
 function toBigInt(value: unknown): bigint {
@@ -494,42 +517,6 @@ function toBigInt(value: unknown): bigint {
   if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
   if (value instanceof Date && Number.isSafeInteger(value.getTime())) return BigInt(value.getTime());
   throw new ConnectDataError('Temporal Connect values must be an integer, bigint, or valid Date');
-}
-
-function localDateFromEpochDays(days: bigint): string {
-  const millis = days * 86_400_000n;
-  const date = new Date(Number(millis));
-  if (!Number.isFinite(date.getTime())) throw new ConnectDataError('Temporal date value is outside the supported range');
-  return date.toISOString().slice(0, 10);
-}
-
-function isoTime(nanoseconds: bigint): string {
-  const negative = nanoseconds < 0n;
-  let remaining = negative ? -nanoseconds : nanoseconds;
-  const hours = remaining / 3_600_000_000_000n;
-  remaining %= 3_600_000_000_000n;
-  const minutes = remaining / 60_000_000_000n;
-  remaining %= 60_000_000_000n;
-  const seconds = remaining / 1_000_000_000n;
-  const fraction = remaining % 1_000_000_000n;
-  const suffix = fraction === 0n ? '' : `.${fraction.toString().padStart(9, '0').replace(/0+$/, '')}`;
-  return `${negative ? '-' : ''}${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}${suffix}`;
-}
-
-function isoTimestamp(nanoseconds: bigint): string {
-  const perSecond = 1_000_000_000n;
-  let seconds = nanoseconds / perSecond;
-  let remainder = nanoseconds % perSecond;
-  if (remainder < 0n) {
-    seconds -= 1n;
-    remainder += perSecond;
-  }
-  const millis = seconds * 1_000n;
-  const date = new Date(Number(millis));
-  if (!Number.isFinite(date.getTime())) throw new ConnectDataError('Temporal timestamp is outside the supported range');
-  const base = date.toISOString().slice(0, 19);
-  const fractional = remainder === 0n ? '' : `.${remainder.toString().padStart(9, '0').replace(/0+$/, '')}`;
-  return `${base}${fractional}Z`;
 }
 
 function readSourceTable(envelope: Struct): string | null {
@@ -663,10 +650,7 @@ function toCudValue(value: unknown): unknown {
       : members);
   }
   if (Array.isArray(value)) return value.map(toCudValue);
-  if (typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, member]) => [key, toCudValue(member)]));
-  }
-  return value;
+  return stringifyJson(Object.fromEntries(Object.entries(value).map(([key, member]) => [key, toCudValue(member)])));
 }
 
 function variableScaleDecimalToString(value: Struct): string {

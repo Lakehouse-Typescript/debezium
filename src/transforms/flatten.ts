@@ -21,7 +21,6 @@ export class Flatten<R extends ConnectRecord<R>> implements Transformation<R> {
       throw new ConnectDataError('delimiter must be a string');
     }
     this.delimiter = delimiter === undefined ? '.' : delimiter;
-    if (this.delimiter.length === 0) throw new ConnectDataError('delimiter must not be empty');
     this.replaceNullWithDefault = readBoolean(config['replace.null.with.default'], false);
   }
 

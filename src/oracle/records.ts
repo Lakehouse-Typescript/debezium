@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition } from '../connect/data.js';
 import { Envelope } from '../connect/envelope.js';
 import type { SourceOffset, SourcePartition } from '../connect/connector.js';
-import { SourceRecord } from '../connect/record.js';
+import { SourceRecord, type RecordHeader } from '../connect/record.js';
 import {
   SchemaChangeRecordBuilder,
   type SchemaChangeColumn,
@@ -18,7 +18,18 @@ import { CustomConverterRegistry } from '../relational/custom-converters.js';
 import { buildRelationalFieldSchema, convertRelationalValue } from '../relational/record-conversion.js';
 import type { RelationalColumnMetadata } from '../relational/column-metadata.js';
 import { augmentSourceRecordKey, dataCollectionId } from '../relational/topic-naming-strategy.js';
+import {
+  isOracleTemporalType,
+  oracleBaseTypeName,
+  oracleDateTimeFromEpochNanos,
+  oracleEpochNanos,
+  oracleZonedTimestamp,
+  parseOracleDateTime,
+  type OracleDateTime,
+} from './temporal.js';
 import type { SchemaHistoryTableSchema } from '../connect/schema-history.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
+import { decimalSchema } from '../connect/decimal.js';
 
 export interface OracleRecordPosition {
   readonly scn: Scn;
@@ -49,6 +60,7 @@ export class OracleRecordBuilder {
     timestamp: Date | string | null,
     snapshot?: 'true' | 'last' | 'incremental',
     sourceOffset?: SourceOffset,
+    headers: readonly RecordHeader[] = [],
   ): SourceRecord {
     const schemas = this.schemasFor(table);
     const before = beforeRow === null ? null : mapRow(
@@ -58,19 +70,10 @@ export class OracleRecordBuilder {
       schemas.row, afterRow, table, this.options, this.customConverters, this.columnMappers,
     );
     const keyRow = afterRow ?? beforeRow;
-    const key = schemas.key === null || keyRow === null
-      ? null
-      : mapRow(
-        schemas.key,
-        keyRow,
-        { ...table, columns: table.columns.filter((column) => table.primaryKey.includes(column.name)) },
-        this.options,
-        this.customConverters,
-        this.columnMappers,
-      );
+    const key = keyRow === null ? null : this.key(table, keyRow);
     const sourceTimestamp = eventTimestamp(timestamp);
     const source = new Struct(schemas.source)
-      .put('version', '0.1.0')
+      .put('version', DEBEZIUM_VERSION)
       .put('connector', 'oracle')
       .put('name', this.options.topicPrefix)
       .put('ts_ms', BigInt(sourceTimestamp))
@@ -114,7 +117,33 @@ export class OracleRecordBuilder {
       valueSchema: schemas.envelope.schema,
       value: envelope,
       timestamp: sourceTimestamp,
+      headers,
     }), this.options.topicNamingStrategy, collection);
+  }
+
+  /** Builds the old and new message keys of an update that changed the primary key, or null when it did not. */
+  changedKey(
+    table: OracleCapturedTable,
+    beforeRow: Readonly<Record<string, unknown>>,
+    afterRow: Readonly<Record<string, unknown>>,
+  ): { readonly schema: Schema; readonly before: Struct; readonly after: Struct } | null {
+    const schema = this.schemasFor(table).key;
+    if (schema === null) return null;
+    const before = this.key(table, beforeRow)!;
+    const after = this.key(table, afterRow)!;
+    return sameValue(before, after) ? null : Object.freeze({ schema, before, after });
+  }
+
+  private key(table: OracleCapturedTable, row: Readonly<Record<string, unknown>>): Struct | null {
+    const schema = this.schemasFor(table).key;
+    return schema === null ? null : mapRow(
+      schema,
+      row,
+      { ...table, columns: table.columns.filter((column) => table.primaryKey.includes(column.name)) },
+      this.options,
+      this.customConverters,
+      this.columnMappers,
+    );
   }
 
   schemaChange(
@@ -129,7 +158,7 @@ export class OracleRecordBuilder {
   ): SourceRecord {
     const sourceTimestamp = eventTimestamp(timestamp);
     const source = new Struct(ORACLE_SOURCE_SCHEMA)
-      .put('version', '0.1.0')
+      .put('version', DEBEZIUM_VERSION)
       .put('connector', 'oracle')
       .put('name', this.options.topicPrefix)
       .put('ts_ms', BigInt(sourceTimestamp))
@@ -226,6 +255,10 @@ export class OracleRecordBuilder {
     this.tableSchemas.delete(`${schema}.${table}`);
   }
 
+  invalidateTableSchemas(): void {
+    this.tableSchemas.clear();
+  }
+
   tombstone(record: SourceRecord): SourceRecord {
     return new SourceRecord({
       sourcePartition: record.sourcePartition,
@@ -235,6 +268,7 @@ export class OracleRecordBuilder {
       key: record.key,
       value: null,
       timestamp: record.timestamp,
+      headers: record.headers,
     });
   }
 
@@ -324,7 +358,12 @@ export interface OracleRecordPositionData {
   readonly username: string | null;
   readonly startTimestamp?: Date | string | null;
   readonly commitTimestamp?: Date | string | null;
-  readonly pendingTransactions?: ReadonlyMap<string, Scn>;
+  /** The lowest SCN from which redo is needed to continue after this position. */
+  readonly resumeScn?: Scn;
+  /** How many changes of the transaction have been read up to and including this one. */
+  readonly transactionSequence?: number;
+  /** Transactions that committed at the same SCN and were emitted before this one. */
+  readonly completedTransactions?: readonly string[];
   readonly adapter?: 'LogMiner' | 'OLR';
   readonly offsetScn?: Scn;
   readonly scnIndex?: bigint;
@@ -354,8 +393,12 @@ export function oracleOffsetFor(
     ...(position.transactionId === null ? {} : { txId: position.transactionId }),
     ...(position.sequence === null ? {} : { ssn: position.sequence.toString() }),
     ...(position.scnIndex === undefined ? {} : { scn_idx: position.scnIndex }),
+    ...(position.transactionSequence === undefined ? {} : { transaction_seq: position.transactionSequence }),
+    ...(position.completedTransactions === undefined || position.completedTransactions.length === 0
+      ? {}
+      : { commit_txs: position.completedTransactions.join(',') }),
+    ...(position.resumeScn === undefined ? {} : { resume_scn: position.resumeScn.toString() }),
     ...(position.snapshotScn === null ? {} : { snapshot_scn: position.snapshotScn.toString() }),
-    ...encodePendingTransactions(position.pendingTransactions),
     ...(snapshot === undefined ? {} : {
       snapshot,
       snapshot_completed: snapshot === 'last',
@@ -364,28 +407,46 @@ export function oracleOffsetFor(
   });
 }
 
-export function oraclePendingTransactionsFromOffset(offset: SourceOffset | null): Map<string, Scn> {
-  const encoded = offset?.snapshot_pending_tx;
-  if (typeof encoded !== 'string' || encoded.length === 0) return new Map();
-  const transactions = new Map<string, Scn>();
-  for (const item of encoded.split(',')) {
-    const separator = item.indexOf(':');
-    if (separator <= 0) continue;
-    const transactionId = item.slice(0, separator).trim();
-    const startScn = item.slice(separator + 1).trim();
-    if (transactionId.length === 0 || !/^\d+$/.test(startScn)) continue;
-    transactions.set(transactionId, Scn.valueOf(startScn));
-  }
-  return transactions;
+/** The point in the committed redo stream up to which every change has been delivered. */
+export interface OracleStreamPosition {
+  readonly commitScn: Scn;
+  readonly resumeScn: Scn;
+  /** Transactions at commitScn that are fully delivered, or null when all of them are. */
+  readonly completedTransactions: readonly string[] | null;
+  /** The transaction at commitScn that is only delivered up to transactionSequence. */
+  readonly transactionId: string | null;
+  readonly transactionSequence: number;
 }
 
-function encodePendingTransactions(pendingTransactions: ReadonlyMap<string, Scn> | undefined): SourceOffset {
-  if (pendingTransactions === undefined || pendingTransactions.size === 0) return Object.freeze({});
-  const encoded = [...pendingTransactions.entries()]
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([transactionId, startScn]) => `${transactionId}:${startScn}`)
-    .join(',');
-  return Object.freeze({ snapshot_pending_tx: encoded });
+export function oracleStreamPositionFromOffset(offset: SourceOffset | null): OracleStreamPosition | null {
+  const commitScn = oraclePositionFromOffset(offset);
+  if (offset === null || commitScn === null) return null;
+  const resumeScn = offset.resume_scn;
+  // Kafka, Redis, and Java's offset files return every integer as a bigint.
+  const sequence = typeof offset.transaction_seq === 'bigint' ? Number(offset.transaction_seq) : offset.transaction_seq;
+  return Object.freeze({
+    commitScn,
+    resumeScn: typeof resumeScn === 'string'
+      ? Scn.valueOf(resumeScn)
+      : [...legacyPendingTransactions(offset)].reduce(
+        (lowest, startScn) => startScn.compareTo(lowest) < 0 ? startScn : lowest,
+        commitScn,
+      ),
+    completedTransactions: typeof sequence !== 'number'
+      ? null
+      : typeof offset.commit_txs === 'string' ? Object.freeze(offset.commit_txs.split(',')) : Object.freeze([]),
+    transactionId: typeof sequence === 'number' && typeof offset.txId === 'string' ? offset.txId : null,
+    transactionSequence: typeof sequence === 'number' ? sequence : 0,
+  });
+}
+
+function legacyPendingTransactions(offset: SourceOffset): readonly Scn[] {
+  const encoded = offset.snapshot_pending_tx;
+  if (typeof encoded !== 'string') return [];
+  return encoded.split(',').flatMap((item) => {
+    const startScn = item.slice(item.indexOf(':') + 1).trim();
+    return /^[1-9]\d*$/.test(startScn) ? [Scn.valueOf(startScn)] : [];
+  });
 }
 
 function oracleSourceSchema(): Schema {
@@ -431,7 +492,7 @@ function oracleSourceSchema(): Schema {
 const ORACLE_SOURCE_SCHEMA = oracleSourceSchema();
 
 function oracleJdbcType(typeName: string): number {
-  switch (typeName.toUpperCase()) {
+  switch (oracleBaseTypeName(typeName)) {
     case 'NUMBER':
     case 'DECIMAL':
     case 'DEC': return 2;
@@ -507,7 +568,7 @@ function columnSchema(
   options: Pick<NormalizedOracleConnectorOptions, 'decimalHandlingMode' | 'intervalHandlingMode'>,
 ): Schema {
   const optional = column.nullable;
-  const typeName = column.typeName.toUpperCase();
+  const typeName = oracleBaseTypeName(column.typeName);
   if (isOracleNumericType(typeName)) {
     if (options.decimalHandlingMode === 'string') return Schema.primitive('string', { optional });
     if (options.decimalHandlingMode === 'double') return Schema.primitive('float64', { optional });
@@ -518,26 +579,26 @@ function columnSchema(
     const precision = column.precision;
     if (scale === null) return variableScaleDecimalSchema(optional);
     if (scale <= 0) {
-      const width = (precision ?? 0) - scale;
+      const width = (precision ?? MAX_NUMBER_PRECISION) - scale;
       if (width < 3) return Schema.primitive('int8', { optional });
       if (width < 5) return Schema.primitive('int16', { optional });
       if (width < 10) return Schema.primitive('int32', { optional });
       if (width < 19) return Schema.primitive('int64', { optional });
     }
-    return Schema.primitive('bytes', {
-      name: 'org.apache.kafka.connect.data.Decimal',
-      optional,
-      parameters: { scale: String(scale ?? 0), 'connect.decimal.precision': String(precision ?? 38) },
-    });
+    return decimalSchema(scale ?? 0, { optional, precision: precision ?? MAX_NUMBER_PRECISION });
   }
   switch (typeName) {
     case 'BINARY_FLOAT': return Schema.primitive('float32', { optional });
     case 'BINARY_DOUBLE': return Schema.primitive('float64', { optional });
-    case 'DATE': return Schema.primitive('string', { name: 'io.debezium.time.ZonedTimestamp', optional });
-    case 'TIMESTAMP':
+    case 'DATE': return Schema.primitive('int64', { name: 'io.debezium.time.Timestamp', version: 1, optional });
+    case 'TIMESTAMP': {
+      const precision = timestampPrecision(column);
+      const name = precision <= 3 ? 'Timestamp' : precision <= 6 ? 'MicroTimestamp' : 'NanoTimestamp';
+      return Schema.primitive('int64', { name: `io.debezium.time.${name}`, version: 1, optional });
+    }
     case 'TIMESTAMP WITH TIME ZONE':
     case 'TIMESTAMP WITH LOCAL TIME ZONE':
-      return Schema.primitive('string', { name: 'io.debezium.time.ZonedTimestamp', optional });
+      return Schema.primitive('string', { name: 'io.debezium.time.ZonedTimestamp', version: 1, optional });
     case 'BLOB':
     case 'RAW':
     case 'LONG RAW':
@@ -559,6 +620,13 @@ function columnSchema(
     default:
       return Schema.primitive('string', { optional });
   }
+}
+
+// Oracle leaves DATA_PRECISION empty for INTEGER and NUMBER(*, scale), which hold up to 38 digits.
+const MAX_NUMBER_PRECISION = 38;
+
+function timestampPrecision(column: OracleCapturedColumn): number {
+  return column.scale ?? Number(/\((\d+)\)/.exec(column.typeName)?.[1] ?? 6);
 }
 
 function variableScaleDecimalSchema(optional: boolean): Schema {
@@ -614,7 +682,8 @@ function convertValue(
       return number;
     }
   }
-  const typeName = column.typeName.toUpperCase();
+  const typeName = oracleBaseTypeName(column.typeName);
+  if (isOracleTemporalType(typeName)) return convertTemporal(value, column, schema);
   if (typeName === 'INTERVAL YEAR TO MONTH' || typeName === 'INTERVAL DAY TO SECOND') {
     return options.intervalHandlingMode === 'string'
       ? oracleIntervalString(value, column)
@@ -639,18 +708,11 @@ function convertValue(
   }
   if (schema.type === 'int64') return toLong(value, column.name);
   if (schema.type === 'float32' || schema.type === 'float64') {
-    const number = typeof value === 'number' ? value : Number(value);
-    if (!Number.isFinite(number)) throw new ConnectDataError(`Oracle floating-point value for ${column.name} is invalid`);
-    return number;
+    return floatingPoint(value, column.name);
   }
   if (schema.type === 'bytes') {
     if (value instanceof Uint8Array) return Buffer.from(value);
     throw new ConnectDataError(`Oracle binary value for ${column.name} is not a byte array`);
-  }
-  if (schema.name === 'io.debezium.time.ZonedTimestamp') {
-    const timestamp = value instanceof Date ? value.toISOString() : normalizeZonedTimestamp(String(value));
-    if (/Z$|[+-]\d{2}:\d{2}$/.test(timestamp)) return timestamp;
-    return `${timestamp}Z`;
   }
   if (value instanceof Date) return value.toISOString();
   if (typeof value === 'string') return value;
@@ -658,12 +720,43 @@ function convertValue(
   return String(value);
 }
 
+function convertTemporal(value: unknown, column: OracleCapturedColumn, schema: Schema): bigint | string {
+  const parsed: OracleDateTime | null = value instanceof Date
+    ? oracleDateTimeFromEpochNanos(BigInt(value.getTime()) * 1_000_000n, 0)
+    : typeof value === 'string' ? parseOracleDateTime(value) : null;
+  if (parsed === null) throw new ConnectDataError(`Oracle timestamp value for ${column.name} is invalid`);
+  if (schema.type !== 'int64') return oracleZonedTimestamp(parsed);
+  const epochNanos = oracleEpochNanos(parsed);
+  if (schema.name === 'io.debezium.time.Timestamp') return floorDivide(epochNanos, 1_000_000n);
+  if (schema.name === 'io.debezium.time.MicroTimestamp') return floorDivide(epochNanos, 1_000n);
+  // An int64 of nanoseconds only reaches from 1677 to 2262, while Oracle dates run from 4712 BC to 9999.
+  return epochNanos < MIN_INT64 ? MIN_INT64 : epochNanos > MAX_INT64 ? MAX_INT64 : epochNanos;
+}
+
+function floorDivide(value: bigint, divisor: bigint): bigint {
+  const quotient = value / divisor;
+  return value < 0n && value % divisor !== 0n ? quotient - 1n : quotient;
+}
+
+function floatingPoint(value: unknown, fieldName: string): number {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (/^nan$/i.test(text)) return Number.NaN;
+    const infinity = /^([+-]?)inf(?:inity)?$/i.exec(text);
+    if (infinity !== null) return infinity[1] === '-' ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
+    const number = Number(text);
+    if (text.length > 0 && Number.isFinite(number)) return number;
+  }
+  throw new ConnectDataError(`Oracle floating-point value for ${fieldName} is invalid`);
+}
+
 function isOracleNumericType(typeName: string): boolean {
-  return ['NUMBER', 'FLOAT', 'DECIMAL', 'DEC'].includes(typeName.toUpperCase());
+  return ['NUMBER', 'FLOAT', 'DECIMAL', 'DEC'].includes(oracleBaseTypeName(typeName));
 }
 
 function numericString(value: unknown, fieldName: string): string {
-  if (typeof value === 'string') return value;
+  if (typeof value === 'string') return plainDecimal(value);
   if ((typeof value === 'number' && Number.isFinite(value)) || typeof value === 'bigint') return String(value);
   throw new ConnectDataError(`Oracle numeric value for ${fieldName} is invalid`);
 }
@@ -671,7 +764,7 @@ function numericString(value: unknown, fieldName: string): string {
 function oracleIntervalMicroseconds(value: unknown, column: OracleCapturedColumn): bigint {
   const field = (name: string): bigint => intervalInteger(value, name, column.name);
   let microseconds: bigint;
-  if (column.typeName.toUpperCase() === 'INTERVAL YEAR TO MONTH') {
+  if (oracleBaseTypeName(column.typeName) === 'INTERVAL YEAR TO MONTH') {
     const months = field('years') * 12n + field('months');
     microseconds = months * 2_629_800_000_000n;
   } else {
@@ -683,14 +776,12 @@ function oracleIntervalMicroseconds(value: unknown, column: OracleCapturedColumn
     const nanos = (((((days * 24n + hours) * 60n + minutes) * 60n + seconds) * 1_000_000_000n) + fractionalSeconds);
     microseconds = nanos / 1_000n;
   }
-  const minimum = -(1n << 63n);
-  const maximum = (1n << 63n) - 1n;
-  return microseconds < minimum ? minimum : microseconds > maximum ? maximum : microseconds;
+  return microseconds < MIN_INT64 ? MIN_INT64 : microseconds > MAX_INT64 ? MAX_INT64 : microseconds;
 }
 
 function oracleIntervalString(value: unknown, column: OracleCapturedColumn): string {
   const field = (name: string): bigint => intervalInteger(value, name, column.name);
-  if (column.typeName.toUpperCase() === 'INTERVAL YEAR TO MONTH') {
+  if (oracleBaseTypeName(column.typeName) === 'INTERVAL YEAR TO MONTH') {
     return `P${field('years')}Y${field('months')}M0DT0H0M0S`;
   }
   const secondsNanos = field('seconds') * 1_000_000_000n + field('fseconds');
@@ -718,28 +809,28 @@ function intervalInteger(value: unknown, fieldName: string, columnName: string):
 function toLong(value: unknown, fieldName: string): bigint {
   if (typeof value === 'bigint') return value;
   if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
-  if (typeof value === 'string' && /^[-+]?\d+$/.test(value)) return BigInt(value);
+  if (typeof value === 'string') return scaleValue(decimalParts(value), 0);
   throw new ConnectDataError(`Oracle integer value for ${fieldName} is invalid`);
 }
 
+/** Parses an Oracle number, which may start with its decimal point (`-.5`) or carry an exponent. */
 function decimalParts(value: string): { readonly unscaled: bigint; readonly scale: number } {
-  const match = /^([+-]?)(\d+)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(value.trim());
-  if (match === null) throw new ConnectDataError(`Oracle decimal value ${value} is invalid`);
-  const fraction = match[3] ?? '';
+  const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(value.trim());
+  const digits = `${match?.[2] ?? ''}${match?.[3] ?? ''}`;
+  if (match === null || digits.length === 0) throw new ConnectDataError(`Oracle decimal value ${value} is invalid`);
   const exponent = Number(match[4] ?? 0);
   if (!Number.isSafeInteger(exponent)) throw new ConnectDataError(`Oracle decimal exponent in ${value} is invalid`);
-  const digits = `${match[2]}${fraction}`;
-  const decimalPosition = match[2]!.length + exponent;
-  const expanded = decimalPosition <= 0
-    ? `0.${'0'.repeat(-decimalPosition)}${digits}`
-    : decimalPosition >= digits.length
-      ? `${digits}${'0'.repeat(decimalPosition - digits.length)}`
-      : `${digits.slice(0, decimalPosition)}.${digits.slice(decimalPosition)}`;
-  const decimal = /^([+-]?)(\d+)(?:\.(\d*))?$/.exec(expanded);
-  if (decimal === null) throw new ConnectDataError(`Oracle decimal value ${value} is invalid`);
-  const scale = (decimal[3] ?? '').length;
-  const magnitude = BigInt(`${decimal[2]}${decimal[3] ?? ''}`);
-  return { unscaled: match[1] === '-' ? -magnitude : magnitude, scale };
+  const scale = (match[3] ?? '').length - exponent;
+  const magnitude = scale < 0 ? BigInt(digits) * 10n ** BigInt(-scale) : BigInt(digits);
+  return { unscaled: match[1] === '-' ? -magnitude : magnitude, scale: Math.max(scale, 0) };
+}
+
+/** Writes a number without an exponent and without a bare leading decimal point. */
+export function plainDecimal(value: string): string {
+  const { unscaled, scale } = decimalParts(value);
+  const digits = (unscaled < 0n ? -unscaled : unscaled).toString().padStart(scale + 1, '0');
+  const point = digits.length - scale;
+  return `${unscaled < 0n ? '-' : ''}${digits.slice(0, point)}${scale === 0 ? '' : `.${digits.slice(point)}`}`;
 }
 
 function scaleValue(parts: { readonly unscaled: bigint; readonly scale: number }, scale: number): bigint {
@@ -750,6 +841,17 @@ function scaleValue(parts: { readonly unscaled: bigint; readonly scale: number }
   }
   return parts.unscaled * 10n ** BigInt(scale - parts.scale);
 }
+
+function sameValue(left: unknown, right: unknown): boolean {
+  if (left instanceof Struct && right instanceof Struct) {
+    return left.schema.fields.every((field) => sameValue(left.get(field.name), right.get(field.name)));
+  }
+  if (left instanceof Uint8Array && right instanceof Uint8Array) return Buffer.compare(left, right) === 0;
+  return Object.is(left, right);
+}
+
+const MIN_INT64 = -(1n << 63n);
+const MAX_INT64 = (1n << 63n) - 1n;
 
 function decimalBytes(value: bigint): Buffer {
   if (value === 0n) return Buffer.from([0]);
@@ -766,26 +868,19 @@ function decimalBytes(value: bigint): Buffer {
 }
 
 function eventTimestamp(value: Date | string | null): number {
-  let normalized: Date | string | null = value;
+  let timestamp = value === null ? Date.now() : Number.NaN;
   if (typeof value === 'string') {
-    normalized = normalizeZonedTimestamp(value);
-    if (!/Z$|[+-]\d{2}:\d{2}$/.test(normalized)) normalized += 'Z';
+    const parsed = parseOracleDateTime(value);
+    if (parsed !== null) timestamp = Number(floorDivide(oracleEpochNanos(parsed), 1_000_000n));
+  } else if (value !== null) {
+    timestamp = new Date(value).getTime();
   }
-  const timestamp = normalized instanceof Date ? normalized.getTime() : normalized === null ? Date.now() : Date.parse(normalized);
   if (!Number.isSafeInteger(timestamp)) throw new ConnectDataError('Oracle event timestamp is invalid');
   return timestamp;
 }
 
 function nullableEventTimestamp(value: Date | string | null): number | null {
   return value === null ? null : eventTimestamp(value);
-}
-
-function normalizeZonedTimestamp(value: string): string {
-  let timestamp = value.trim().replace(' ', 'T');
-  timestamp = timestamp.replace(/\s+(Z|UTC|GMT|[+-]\d{2}:?\d{2})$/, '$1');
-  timestamp = timestamp.replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
-  if (/UTC$|GMT$/.test(timestamp)) timestamp = `${timestamp.slice(0, -3)}Z`;
-  return timestamp;
 }
 
 function offsetFor(position: OracleRecordPositionData, snapshot?: 'true' | 'last' | 'incremental'): SourceOffset {

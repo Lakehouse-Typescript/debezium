@@ -57,7 +57,21 @@ try {
 }
 ```
 
-Run `node sqlite-capture.mjs`. In another terminal, insert a row into `app.db` to see a change event. The first run emits snapshot records and then follows changes. Press Ctrl+C to stop and run it again to resume from the saved offset.
+Run `node sqlite-capture.mjs`. The first run prints schema events for the table definition and an `r` snapshot event for order 1. In another terminal in the same directory, run:
+
+```sh
+node -e "const db = new (require('node:sqlite').DatabaseSync)('./app.db'); db.exec('INSERT INTO orders VALUES (2, 20); UPDATE orders SET amount = 25 WHERE id = 2; DELETE FROM orders WHERE id = 2;'); db.close()"
+```
+
+Look for `c` (create), `u` (update), `d` (delete), and a tombstone. A tombstone carries the deleted key and a null value so compacted topics can remove the key.
+
+Press Ctrl+C. The engine closes the offset store during shutdown. Run `node sqlite-capture.mjs` again in the same directory, then run this in the second terminal:
+
+```sh
+node -e "const db = new (require('node:sqlite').DatabaseSync)('./app.db'); db.exec('UPDATE orders SET amount = amount + 1 WHERE id = 1'); db.close()"
+```
+
+The engine resumes from the saved offset and prints a new `u` event. An interruption between applying a change and saving the offset can replay that change. Apply the new row state by primary key and treat repeated deletes as successful.
 
 ### PostgreSQL
 
@@ -97,6 +111,19 @@ The runner writes records to `./debezium-events.ndjson` and saves progress in `.
 | Oracle | LogMiner or OpenLogReplicator | [Source connectors](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/source-connectors.md#oracle-source-connector) |
 | MongoDB | Change streams | [Source connectors](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/source-connectors.md#mongodb-source-connector) |
 
+### What is tested against real databases
+
+| Connector | How it is tested |
+| --- | --- |
+| PostgreSQL | Live servers, and records compared with Debezium 3.8.0 for Java |
+| MySQL | Live servers, with and without full row metadata in the binary log |
+| SQLite | Real database files |
+| JDBC sink | Live PostgreSQL and MySQL servers |
+| MongoDB | Stand-ins for the server, plus one live test that needs your own replica set |
+| MariaDB, SQL Server, Oracle, CockroachDB, and Elasticsearch | Stand-ins for the server only |
+
+Try connectors in the last two rows against a copy of your database before you rely on them. All connectors deliver records at least once, so a consumer can see a record again after a restart.
+
 ## Choose how to run it
 
 | API | Use it when you want to… | Guide |
@@ -116,7 +143,7 @@ Built-in sinks include Kafka, JDBC databases, MongoDB, Elasticsearch, Redis Stre
 - [Checkpoints and schema history](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/storage.md)
 - [Event formats and topic names](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/data-format-and-routing.md)
 - [Record transformations](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/transformations.md)
-- [Schema Registry converters](docs/schema-registry.md)
+- [Schema Registry converters](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/schema-registry.md)
 - [Development](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/development.md)
 
 ## Package entry points

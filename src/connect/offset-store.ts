@@ -101,7 +101,7 @@ abstract class MapSourceOffsetStore implements SourceOffsetStore {
       for (const [key, entry] of previous) {
         if (retain(entry.partition)) this.offsets.set(key, entry);
       }
-      for (const { key, entry } of updates) this.offsets.set(key, entry);
+      for (const { key, entry } of updates) this.offsets.set(key, withStoredPartition(entry, previous.get(key)));
       try {
         await this.persist({ kind: 'replace', entries: [...this.offsets.values()] });
       } catch (error) {
@@ -138,10 +138,10 @@ abstract class MapSourceOffsetStore implements SourceOffsetStore {
     const previous = new Map<string, StoredOffset | undefined>();
     for (const { key, entry } of updates) {
       if (!previous.has(key)) previous.set(key, this.offsets.get(key));
-      this.offsets.set(key, entry);
+      this.offsets.set(key, withStoredPartition(entry, previous.get(key)));
     }
     try {
-      await this.persist({ kind: 'merge', entries: updates.map(({ entry }) => entry) });
+      await this.persist({ kind: 'merge', entries: [...previous.keys()].map((key) => this.offsets.get(key)!) });
     } catch (error) {
       for (const [key, entry] of previous) {
         if (entry === undefined) this.offsets.delete(key);
@@ -447,9 +447,14 @@ function connectorPartition(partition: SourcePartition): SourcePartition | null 
   return isRecord(sourcePartition) ? sourcePartition : null;
 }
 
+/** Keeps the stored field order, so an entry written by Java Connect is updated instead of duplicated under a new key. */
+function withStoredPartition(entry: StoredOffset, stored: StoredOffset | undefined): StoredOffset {
+  return stored === undefined ? entry : { partition: stored.partition, offset: entry.offset };
+}
+
 function canonicalPartition(partition: SourcePartition): string {
   if (!isRecord(partition)) throw new ConnectDataError('Source partitions must be objects');
-  return JSON.stringify(encodeValue(partition, new Set()));
+  return JSON.stringify(encodeValue(partition, new Set(), true));
 }
 
 /** Returns a stable identity for a source partition, including typed offset values. */
@@ -457,12 +462,14 @@ export function canonicalSourcePartition(partition: SourcePartition): string {
   return canonicalPartition(partition);
 }
 
-function encodeValue(value: unknown, stack: Set<object>): unknown {
+/** With mergeIntegers, 1 and 1n are the same value: stores that use JSON read every integer back as a bigint. */
+function encodeValue(value: unknown, stack: Set<object>, mergeIntegers = false): unknown {
   if (value === null) return ['null'];
   if (typeof value === 'string') return ['string', value];
   if (typeof value === 'boolean') return ['boolean', value];
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new ConnectDataError('Source offset numbers must be finite');
+    if (mergeIntegers && Number.isInteger(value)) return ['bigint', BigInt(value).toString()];
     return ['number', Object.is(value, -0) ? '-0' : String(value)];
   }
   if (typeof value === 'bigint') return ['bigint', value.toString()];
@@ -474,21 +481,21 @@ function encodeValue(value: unknown, stack: Set<object>): unknown {
   if (Array.isArray(value)) {
     return withStack(value, stack, () => [
       'array',
-      ...Array.from({ length: value.length }, (_unused, index) => encodeValue(value[index], stack)),
+      ...Array.from({ length: value.length }, (_unused, index) => encodeValue(value[index], stack, mergeIntegers)),
     ]);
   }
   if (value instanceof Map) {
     return withStack(value, stack, () => [
       'map',
       ...[...value.entries()]
-        .map(([key, member]) => [encodeValue(key, stack), encodeValue(member, stack)] as const)
+        .map(([key, member]) => [encodeValue(key, stack, mergeIntegers), encodeValue(member, stack, mergeIntegers)] as const)
         .sort((left, right) => compareStrings(JSON.stringify(left), JSON.stringify(right))),
     ]);
   }
   if (isRecord(value)) {
     return withStack(value, stack, () => [
       'object',
-      ...Object.keys(value).sort().map((key) => [key, encodeValue(value[key], stack)]),
+      ...Object.keys(value).sort().map((key) => [key, encodeValue(value[key], stack, mergeIntegers)]),
     ]);
   }
   throw new ConnectDataError(`Unsupported source offset value ${typeof value}`);

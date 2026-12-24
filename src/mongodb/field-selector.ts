@@ -39,7 +39,7 @@ export class MongoFieldSelector {
   transformFieldPath(namespace: string, fieldPath: string): string | null {
     const fieldNodes = excludeNumericItems(fieldPath.split('.'));
     for (const rule of this.matchingRules(namespace)) {
-      if (!isPrefix(fieldNodes, rule.fieldNodes)) continue;
+      if (!isPrefix(rule.fieldNodes, fieldNodes)) continue;
       if (rule.action === 'exclude') return null;
       return renameFieldPath(fieldPath, rule);
     }
@@ -195,9 +195,7 @@ function cloneDocument(document: Document): Document {
 function cloneValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(cloneValue);
   if (!isDocument(value)) return value;
-  const clone = Object.create(Object.getPrototypeOf(value)) as Document;
-  for (const [key, nested] of Object.entries(value)) clone[key] = cloneValue(nested);
-  return clone;
+  return Object.fromEntries(Object.entries(value).map(([key, nested]) => [key, cloneValue(nested)]));
 }
 
 function isDocument(value: unknown): value is Document {

@@ -48,11 +48,15 @@ export class FieldNameTransformation<R extends ConnectRecord<R>> implements Tran
 
   apply(record: R): R {
     const schema = record.valueSchema;
-    if (schema === null || schema.type !== 'struct') return record;
-
     const key = record.keySchema?.type === 'struct'
       ? transformStruct(record.keySchema, record.key, (name) => this.transformName(name))
       : { schema: record.keySchema, value: record.key };
+    if (schema === null || schema.type !== 'struct') {
+      // A tombstone has to carry the same key fields as the rows that it deletes.
+      return key.schema === record.keySchema ? record : record.newRecord(record.topic, record.kafkaPartition,
+        key.schema, key.value, schema, record.value, record.timestamp, record.headers);
+    }
+
     const value = isDebeziumEnvelope(schema)
       ? transformEnvelope(schema, record.value, (name) => this.transformName(name))
       : transformStruct(schema, record.value, (name) => this.transformName(name));

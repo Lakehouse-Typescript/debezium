@@ -87,6 +87,16 @@ export async function decodeDecoderbufsMessage(
 
   const newRow = tupleValue(newTuple, typeInfoField.values, relation, options, mappings);
   const oldRow = tupleValue(oldTuple, [], relation, options, mappings);
+  if (newRow.row !== null && oldRow.row !== null && newRow.unchanged.length > 0) {
+    // The old row, when PostgreSQL sends one, still has the values that did not change.
+    const missing: string[] = [];
+    for (const name of newRow.unchanged) {
+      const previous = oldRow.row[name];
+      if (previous === undefined || previous === null || oldRow.unchanged.includes(name)) missing.push(name);
+      else newRow.row[name] = previous;
+    }
+    markUnchangedToastColumns(newRow.row, missing);
+  }
   switch (operationNumber) {
     case optionalPgLogicalReplication.ProtocolBuffersOperation.INSERT:
     case 'INSERT':

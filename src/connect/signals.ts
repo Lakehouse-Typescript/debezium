@@ -89,7 +89,7 @@ export function parseSnapshotSignal(signal: DebeziumSignal): SnapshotSignalComma
       }));
     }
     const surrogateKey = payload['surrogate-key'];
-    if (surrogateKey !== undefined && typeof surrogateKey !== 'string') return null;
+    if (surrogateKey !== undefined && surrogateKey !== null && typeof surrogateKey !== 'string') return null;
     return Object.freeze({
       action: 'execute-snapshot',
       type,
@@ -108,6 +108,35 @@ export function parseSnapshotSignal(signal: DebeziumSignal): SnapshotSignalComma
     type,
     dataCollections: Object.freeze((rawCollections as string[]).map((collection) => collection.trim())),
   });
+}
+
+const SNAPSHOT_REQUESTS = new Set(['execute-snapshot', 'stop-snapshot', 'pause-snapshot', 'resume-snapshot']);
+
+/** Rejects a snapshot signal that could not be decoded. Other types may belong to custom signal handlers. */
+export function rejectUnreadableSignal(signal: DebeziumSignal): void {
+  if (SNAPSHOT_REQUESTS.has(signal.type)) throw new ConnectDataError('The signal data is not valid');
+}
+
+/** Reports a signal that cannot be carried out. A signal row stays in its table, so failing would repeat on every start. */
+export function warnIgnoredSignal(signal: DebeziumSignal, error: unknown): void {
+  process.emitWarning(`Ignored signal '${signal.id}' of type '${signal.type}': ${errorText(error)}`, {
+    code: 'DEBEZIUM_SIGNAL_IGNORED',
+  });
+}
+
+/**
+ * Reports an incremental snapshot that is given up, because it failed before it read a row or its table is gone. The
+ * saved offset holds the snapshot, so failing would repeat on every start. A failure after the first row must stop
+ * the connector instead, because rows would be missing.
+ */
+export function warnSkippedSnapshot(identifier: string, error: unknown): void {
+  process.emitWarning(`Skipped the incremental snapshot of ${identifier}: ${errorText(error)}`, {
+    code: 'DEBEZIUM_SNAPSHOT_SKIPPED',
+  });
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** Decodes the standard Debezium signal actions while leaving custom types available to task handlers. */

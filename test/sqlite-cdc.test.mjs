@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { MemorySourceOffsetStore, SourceWorker, SqliteSourceConnector, stringifyJson } from '../dist/index.js';
+import { SourceWorker, SqliteSourceConnector, stringifyJson } from '../dist/index.js';
 import { EngineOffsetCommitStore } from '../dist/engine/offset-commit-policy.js';
+import { StoredOffsetStore } from '../scripts/fixtures/stored-offsets.mjs';
 
 async function databaseFixture() {
   const directory = await mkdtemp(join(tmpdir(), 'debezium-sqlite-'));
@@ -49,7 +50,7 @@ function operation(record) {
 
 test('SQLite preserves temporal text and full REAL precision in snapshots and changes', async () => {
   const fixture = await databaseFixture();
-  const offsets = new MemorySourceOffsetStore();
+  const offsets = new StoredOffsetStore();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new Error('Capture timed out')), 8000);
   const rows = [];
@@ -85,7 +86,7 @@ test('SQLite preserves temporal text and full REAL precision in snapshots and ch
 
 test('SQLite waits asynchronously for an active writer before taking a snapshot', async () => {
   const fixture = await databaseFixture();
-  const offsets = new MemorySourceOffsetStore();
+  const offsets = new StoredOffsetStore();
   let released = false;
   fixture.database.exec("BEGIN IMMEDIATE; INSERT INTO items VALUES (4, 'four')");
   const release = setTimeout(() => {
@@ -111,7 +112,7 @@ test('SQLite waits asynchronously for an active writer before taking a snapshot'
 
 test('SQLite captures both changes from REPLACE when recursive triggers are enabled', async () => {
   const fixture = await databaseFixture();
-  const offsets = new MemorySourceOffsetStore();
+  const offsets = new StoredOffsetStore();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new Error('Capture timed out')), 8000);
   const received = [];
@@ -147,7 +148,7 @@ test('SQLite captures both changes from REPLACE when recursive triggers are enab
 
 test('SQLite emits nested row fields in JSON', async () => {
   const fixture = await databaseFixture();
-  const offsets = new MemorySourceOffsetStore();
+  const offsets = new StoredOffsetStore();
   const rows = [];
   try {
     await workerFor(fixture.path, offsets, {
@@ -168,7 +169,7 @@ test('SQLite emits nested row fields in JSON', async () => {
 
 test('SQLite rejects numeric values that would lose integer precision', async () => {
   const fixture = await databaseFixture();
-  const offsets = new MemorySourceOffsetStore();
+  const offsets = new StoredOffsetStore();
   try {
     fixture.database.exec(`
       CREATE TABLE amounts (id INTEGER PRIMARY KEY, amount NUMERIC);
@@ -185,7 +186,7 @@ test('SQLite rejects numeric values that would lose integer precision', async ()
 
 test('SQLite retains the log when a buffered checkpoint cannot be flushed', async () => {
   const fixture = await databaseFixture();
-  const backing = new MemorySourceOffsetStore();
+  const backing = new StoredOffsetStore();
   const failure = new Error('checkpoint unavailable');
   const commitBatch = backing.commitBatch.bind(backing);
   backing.commitBatch = async () => { throw failure; };
@@ -225,8 +226,8 @@ test('SQLite retains the log when a buffered checkpoint cannot be flushed', asyn
 test('independent SQLite captures keep their own logs and filters', async () => {
   const fixture = await databaseFixture();
   fixture.database.exec("CREATE TABLE other (id INTEGER PRIMARY KEY, name TEXT)");
-  const fastOffsets = new MemorySourceOffsetStore();
-  const slowOffsets = new MemorySourceOffsetStore();
+  const fastOffsets = new StoredOffsetStore();
+  const slowOffsets = new StoredOffsetStore();
   const fast = new AbortController();
   const slow = new AbortController();
   const timeout = setTimeout(() => {
@@ -291,7 +292,7 @@ test('independent SQLite captures keep their own logs and filters', async () => 
 
 test('SQLite detects schema changes while a capture is stopped', async () => {
   const fixture = await databaseFixture();
-  const offsets = new MemorySourceOffsetStore();
+  const offsets = new StoredOffsetStore();
   try {
     await workerFor(fixture.path, offsets, { async writeBatch() {} }, { snapshotMode: 'initial_only' }).run();
     fixture.database.exec('ALTER TABLE items RENAME COLUMN name TO title');
@@ -307,7 +308,7 @@ test('SQLite detects schema changes while a capture is stopped', async () => {
 
 test('SQLite requires explicit ownership when adopting a shared log', async () => {
   const fixture = await databaseFixture();
-  const offsets = new MemorySourceOffsetStore();
+  const offsets = new StoredOffsetStore();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new Error('Capture timed out')), 8000);
   let running;
@@ -351,8 +352,8 @@ test('SQLite requires explicit ownership when adopting a shared log', async () =
 
 test('SQLite rejects concurrent owners of the same capture', async () => {
   const fixture = await databaseFixture();
-  const offsets = new MemorySourceOffsetStore();
-  const otherOffsets = new MemorySourceOffsetStore();
+  const offsets = new StoredOffsetStore();
+  const otherOffsets = new StoredOffsetStore();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new Error('Capture timed out')), 8000);
   let running;
@@ -379,7 +380,7 @@ test('SQLite rejects concurrent owners of the same capture', async () => {
 
 test('SQLite snapshots consistently and streams changes made during the snapshot', async () => {
   const fixture = await databaseFixture();
-  const offsets = new MemorySourceOffsetStore();
+  const offsets = new StoredOffsetStore();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new Error('Timed out waiting for changes')), 8000);
   const received = [];
@@ -420,7 +421,7 @@ test('SQLite snapshots consistently and streams changes made during the snapshot
 
 test('SQLite restarts an interrupted snapshot and records its completion', async () => {
   const fixture = await databaseFixture();
-  const offsets = new MemorySourceOffsetStore();
+  const offsets = new StoredOffsetStore();
   const failure = new Error('sink unavailable');
   let reads = 0;
   try {
@@ -449,7 +450,7 @@ test('SQLite restarts an interrupted snapshot and records its completion', async
 
 test('SQLite replays a delete and tombstone when delivery stops between them', async () => {
   const fixture = await databaseFixture();
-  const offsets = new MemorySourceOffsetStore();
+  const offsets = new StoredOffsetStore();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new Error('Capture timed out')), 8000);
   const failure = new Error('tombstone delivery failed');

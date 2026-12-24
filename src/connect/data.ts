@@ -416,6 +416,8 @@ function asSchema(schema: Schema | SchemaBuilder): Schema {
 
 export class Struct {
   private readonly values = new Map<string, unknown>();
+  /** Set once no required field is missing. Fields cannot be removed, so it stays true. */
+  private complete = false;
 
   constructor(readonly schema: Schema) {
     if (schema.type !== 'struct') throw new ConnectDataError('Struct requires a struct schema');
@@ -442,12 +444,16 @@ export class Struct {
   }
 
   validate(path = 'struct'): this {
-    for (const field of this.schema.fields) {
-      if (!this.values.has(field.name)) {
-        if (field.schema.optional || field.schema.hasDefaultValue) continue;
+    if (!this.complete) {
+      for (const field of this.schema.fields) {
+        if (this.values.has(field.name) || field.schema.optional || field.schema.hasDefaultValue) continue;
         throw new ConnectDataError(`${path} is missing required field ${field.name}`);
       }
-      field.schema.validate(this.values.get(field.name), `${path}.${field.name}`);
+      this.complete = true;
+    }
+    // put() has checked every value. Only the contents of nested values can have changed since.
+    for (const field of nestedFields(this.schema)) {
+      if (this.values.has(field.name)) field.schema.validate(this.values.get(field.name), `${path}.${field.name}`);
     }
     return this;
   }
@@ -459,6 +465,20 @@ export class Struct {
   }
 }
 
+const nestedFieldsBySchema = new WeakMap<Schema, readonly SchemaField[]>();
+
+function nestedFields(schema: Schema): readonly SchemaField[] {
+  let fields = nestedFieldsBySchema.get(schema);
+  if (fields === undefined) {
+    fields = schema.fields.filter(({ schema: { type } }) => type === 'struct' || type === 'array' || type === 'map');
+    nestedFieldsBySchema.set(schema, fields);
+  }
+  return fields;
+}
+
+const INT64_MIN = -(1n << 63n);
+const INT64_MAX = (1n << 63n) - 1n;
+
 function validateInteger(value: unknown, minimum: number, maximum: number, path: string): void {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < minimum || value > maximum) {
     throw new ConnectDataError(`${path} must be an integer between ${minimum} and ${maximum}`);
@@ -468,9 +488,9 @@ function validateInteger(value: unknown, minimum: number, maximum: number, path:
 function validateInt64(value: unknown, path: string): void {
   if (typeof value === 'number') {
     if (!Number.isSafeInteger(value)) throw new ConnectDataError(`${path} must be a bigint or safe integer number`);
-    value = BigInt(value);
+    return;
   }
-  if (typeof value !== 'bigint' || value < -(1n << 63n) || value > (1n << 63n) - 1n) {
+  if (typeof value !== 'bigint' || value < INT64_MIN || value > INT64_MAX) {
     throw new ConnectDataError(`${path} must be a signed 64-bit integer`);
   }
 }

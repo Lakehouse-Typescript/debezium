@@ -1,4 +1,3 @@
-import { deserialize, serialize } from 'bson';
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { MongoClient, AnyBulkWriteOperation, Document } from 'mongodb';
 import { ConfigDefinition, ConfigValidators, ConfigValidationError, type ConfigFieldError } from '../config/configuration.js';
@@ -14,6 +13,7 @@ import type {
 } from '../connect/index.js';
 import type { SinkRecord } from '../connect/sink-record.js';
 import { ConfigurationError } from '../core/errors.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
 
 const optionalMongodb = optionalDependency<typeof import('mongodb')>('mongodb');
 
@@ -170,7 +170,7 @@ export class MongoDbSinkConnector implements SinkConnector {
   }
 
   version(): string {
-    return '0.1.0';
+    return DEBEZIUM_VERSION;
   }
 
   configDefinition(): ConfigDefinition {
@@ -250,15 +250,18 @@ class MongoDbSinkTask implements SinkTask {
 
   async put(records: readonly SinkRecord[]): Promise<void> {
     const client = this.requireClient();
-    this.pending.push(...records);
+    let accepted = this.pending.length;
+    for (const record of records) this.pending.push(record);
     try {
       while (this.pending.length >= this.options.batchSize) {
         const batch = this.pending.slice(0, this.options.batchSize);
         await this.writeBatch(client, batch);
         this.pending.splice(0, batch.length);
+        accepted = Math.max(0, accepted - batch.length);
       }
     } catch (error) {
-      this.pending.length = 0;
+      // The worker delivers the records of this call again, but not those that an earlier call accepted.
+      this.pending.length = accepted;
       throw error;
     }
   }
@@ -371,7 +374,7 @@ function resolveMongoChange(record: SinkRecord, options: NormalizedMongoSinkOpti
     (schema.field('before') !== undefined && schema.field('after') !== undefined && schema.field('source') !== undefined));
   const opValue = envelope ? readField(value, schema, 'op') : null;
   const operation = typeof opValue === 'string' ? opValue : null;
-  const isTombstone = value === null && schema === null;
+  const isTombstone = value === null;
   const isDelete = operation === 'd' || (operation === null && value === null);
   const isTruncate = operation === 't';
   const source = envelope ? readField(value, schema, 'source') : null;
@@ -381,32 +384,31 @@ function resolveMongoChange(record: SinkRecord, options: NormalizedMongoSinkOpti
 
   const before = operation === null ? value : readField(value, schema, 'before');
   const after = operation === null ? value : readField(value, schema, 'after');
+  if (isDelete ? !options.deleteEnabled || (isTombstone && options.primaryKeyMode !== 'record_key')
+    : after === null || after === undefined) return null;
   const keyFields = keyDocument(record, options, isDelete ? before : after);
   if (isDelete) {
-    if (!options.deleteEnabled || (isTombstone && options.primaryKeyMode !== 'record_key')) return null;
     return Object.freeze({
       collection,
       operation: 'delete',
       filter: Object.freeze({ _id: idFromFields(keyFields, undefined, options.resolveColumnName) }),
     });
   }
-  if (isTombstone || after === null || after === undefined) return null;
-
   const afterDocument = asDocument(
     after,
     operation === null ? schema ?? undefined : schemaForField(schema, 'after'),
   );
   const keyNames = new Set(Object.keys(keyFields));
-  const document: Document = { _id: idFromFields(keyFields, afterDocument._id, options.resolveColumnName) };
+  const fields: [string, unknown][] = [['_id', idFromFields(keyFields, afterDocument._id, options.resolveColumnName)]];
   for (const [name, member] of Object.entries(afterDocument)) {
     if (name === '_id' || keyNames.has(name)) {
-      if (name === '_id' && !keyNames.has(name) && keyNames.size === 0) document['_id'] = member;
+      if (name === '_id' && !keyNames.has(name) && keyNames.size === 0) fields.push([name, member]);
       continue;
     }
     if (!isFieldIncluded(record.topic, name, options)) continue;
-    const targetName = options.resolveColumnName?.(name) ?? name;
-    document[targetName] = member;
+    fields.push([options.resolveColumnName?.(name) ?? name, member]);
   }
+  const document: Document = Object.fromEntries(fields);
   return Object.freeze({
     collection,
     operation: 'write',
@@ -425,7 +427,11 @@ function keyDocument(
     case 'none':
       return {};
     case 'kafka':
-      document = { topic: record.topic, partition: record.kafkaPartition, offset: record.kafkaOffset.toString() };
+      document = {
+        __connect_topic: record.topic,
+        __connect_partition: record.kafkaPartition,
+        __connect_offset: optionalMongodb.Long.fromBigInt(record.kafkaOffset),
+      };
       break;
     case 'record_key':
       if (record.keySchema === null) throw new ConnectDataError("primary.key.mode 'record_key' requires a key schema");
@@ -468,46 +474,62 @@ function idFromFields(
 }
 
 function asDocument(value: unknown, schema?: Schema, allowedFields: readonly string[] = []): Document {
-  if (value instanceof Struct) {
-    const result: Document = {};
-    for (const [name, member] of value.entries()) {
-      if (allowedFields.length > 0 && !allowedFields.includes(name)) continue;
-      result[name] = convertValue(member, value.schema.field(name)?.schema);
-    }
-    return result;
-  }
-  if (value instanceof Map) {
-    const result: Document = {};
-    for (const [name, member] of value) {
-      if (typeof name !== 'string') continue;
-      if (allowedFields.length > 0 && !allowedFields.includes(name)) continue;
-      result[name] = convertValue(member, schema?.type === 'map' ? schema.valueSchema : undefined);
-    }
-    return result;
-  }
+  // fromEntries also keeps a field named __proto__, which an assignment would lose.
+  const document = (entries: Iterable<readonly [unknown, unknown]>, schemaOf: (name: string) => Schema | undefined): Document =>
+    Object.fromEntries([...entries]
+      .filter((entry): entry is readonly [string, unknown] => typeof entry[0] === 'string' &&
+        (allowedFields.length === 0 || allowedFields.includes(entry[0])))
+      .map(([name, member]) => [name, convertValue(member, schemaOf(name))]));
+  if (value instanceof Struct) return document(value.entries(), (name) => value.schema.field(name)?.schema);
+  if (value instanceof Map) return document(value, () => schema?.type === 'map' ? schema.valueSchema : undefined);
   if (value instanceof Uint8Array) {
-    const decoded = deserialize(Buffer.from(value)) as Document;
+    const decoded = optionalMongodb.BSON.deserialize(Buffer.from(value), { promoteValues: false, bsonRegExp: true });
     return asDocument(decoded, schema, allowedFields);
   }
   if (typeof value === 'string') {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(value);
+      parsed = parseExtendedJson(value);
     } catch (error) {
       throw new ConnectDataError('MongoDB sink string values must contain JSON objects', { cause: error });
     }
     return asDocument(parsed, schema, allowedFields);
   }
   if (!isRecord(value)) throw new ConnectDataError('MongoDB sink records must contain document values');
-  const result: Document = {};
-  for (const [name, member] of Object.entries(value)) {
-    if (allowedFields.length > 0 && !allowedFields.includes(name)) continue;
-    result[name] = convertValue(member, schema?.type === 'struct' ? schema.field(name)?.schema : undefined);
+  return document(Object.entries(value), (name) => schema?.type === 'struct' ? schema.field(name)?.schema : undefined);
+}
+
+/** MongoDB source connectors write Extended JSON, version 1 in legacy and strict mode and version 2 otherwise. */
+function parseExtendedJson(value: string): unknown {
+  const { EJSON } = optionalMongodb.BSON;
+  // A plain JSON number would lose the digits of a large integer and the type of a whole double such as 1.0.
+  const document: unknown = JSON.parse(value, (_key: string, member: unknown, context?: { readonly source?: string }): unknown => {
+    if (typeof member !== 'number') return member;
+    const source = context?.source ?? '';
+    if (/^-?\d+$/.test(source)) {
+      return !Number.isSafeInteger(member) && BigInt.asIntN(64, BigInt(source)) === BigInt(source) ? { $numberLong: source } : member;
+    }
+    return Number.isInteger(member) ? { $numberDouble: source } : member;
+  });
+  const typed = JSON.stringify(document);
+  try {
+    return EJSON.parse(typed, { relaxed: false });
+  } catch {
+    return EJSON.parse(typed, { relaxed: false, legacy: true });
   }
-  return result;
+}
+
+function parseJson(value: string): unknown {
+  const reviver = (_key: string, member: unknown, context?: { readonly source?: string }): unknown => {
+    if (typeof member !== 'number' || Number.isSafeInteger(member) || !/^-?\d+$/.test(context?.source ?? '')) return member;
+    const integer = BigInt(context!.source!);
+    return BigInt.asIntN(64, integer) === integer ? optionalMongodb.Long.fromBigInt(integer) : member;
+  };
+  return JSON.parse(value, reviver) as unknown;
 }
 
 function convertValue(value: unknown, schema?: Schema): unknown {
+  if (isBsonValue(value)) return value;
   if (value === null || value === undefined || schema === undefined) {
     if (typeof value === 'bigint') return optionalMongodb.Long.fromBigInt(value);
     if (value instanceof Struct) return asDocument(value);
@@ -526,33 +548,19 @@ function convertValue(value: unknown, schema?: Schema): unknown {
   if (schema.name === 'org.apache.kafka.connect.data.Time' && typeof value === 'number') {
     return new Date(value);
   }
-  if (schema.name === 'org.apache.kafka.connect.data.Timestamp' && typeof value === 'number') {
-    return new Date(value);
+  if (schema.name === 'org.apache.kafka.connect.data.Timestamp' && (typeof value === 'number' || typeof value === 'bigint')) {
+    return new Date(Number(value));
   }
   if (schema.name === 'io.debezium.data.Json' && typeof value === 'string') {
     try {
-      return JSON.parse(value) as unknown;
+      return parseJson(value);
     } catch {
       return value;
     }
   }
+  if ((schema.type === 'float32' || schema.type === 'float64') && typeof value === 'number') return new optionalMongodb.Double(value);
   if (schema.type === 'int64' && typeof value === 'bigint') return optionalMongodb.Long.fromBigInt(value);
-  if (value instanceof Struct) {
-    const result: Document = {};
-    for (const [name, member] of value.entries()) {
-      result[name] = convertValue(member, value.schema.field(name)?.schema);
-    }
-    return result;
-  }
-  if (value instanceof Map) {
-    const result: Document = {};
-    for (const [name, member] of value) {
-      if (typeof name === 'string') {
-        result[name] = convertValue(member, schema.type === 'map' ? schema.valueSchema : undefined);
-      }
-    }
-    return result;
-  }
+  if (value instanceof Struct || value instanceof Map) return asDocument(value, schema);
   if (Array.isArray(value)) return value.map((member) => convertValue(member, schema.type === 'array' ? schema.valueSchema : undefined));
   if (value instanceof Uint8Array) return Buffer.from(value);
   if (isRecord(value)) return asDocument(value, schema);
@@ -568,6 +576,8 @@ function decimalBytesToString(bytes: Uint8Array, scale: number): string {
   if (scale > 0) {
     digits = digits.padStart(scale + 1, '0');
     digits = digits.slice(0, -scale) + '.' + digits.slice(-scale);
+  } else if (scale < 0) {
+    digits += 'E' + -scale;
   }
   return (negative ? '-' : '') + digits;
 }
@@ -586,7 +596,7 @@ function collectionName(record: SinkRecord, options: NormalizedMongoSinkOptions,
     const field = placeholder[1]!;
     const value = sourceDocument[field];
     if (value === undefined || value === null) return null;
-    result = result.replaceAll(placeholder[0], String(value));
+    result = result.replaceAll(placeholder[0], () => String(value));
   }
   return result;
 }
@@ -738,6 +748,7 @@ function isRetryableMongoWriteError(error: unknown): boolean {
       readonly name?: unknown;
       readonly code?: unknown;
       readonly cause?: unknown;
+      readonly errorResponse?: unknown;
       readonly errorLabels?: unknown;
       readonly writeErrors?: unknown;
       readonly writeConcernError?: unknown;
@@ -759,7 +770,8 @@ function isRetryableMongoWriteError(error: unknown): boolean {
       return codes.every((code) => typeof code === 'number' && retryableCodes.has(code));
     }
     if (isRecord(candidate.writeConcernError) && candidate.writeConcernError['code'] === 64) return true;
-    current = candidate.cause;
+    // A bulk write wraps a network or server selection error without giving it as the cause.
+    current = candidate.cause ?? candidate.errorResponse;
   }
   return false;
 }
@@ -779,7 +791,7 @@ function appendOperation(
   }
   const operations = deduplicatedByCollection.get(change.collection) ??
     new Map<string, AnyBulkWriteOperation<Document>>();
-  const identity = Buffer.from(serialize({ _id: change.filter['_id'] })).toString('base64');
+  const identity = Buffer.from(optionalMongodb.BSON.serialize({ _id: change.filter['_id'] })).toString('base64');
   operations.set(identity, operation);
   deduplicatedByCollection.set(change.collection, operations);
 }
@@ -790,6 +802,11 @@ function toConnectorConfigError(error: ConfigFieldError): ConnectorConfigError {
     ...(error.value === undefined ? {} : { value: String(error.value) }),
     message: error.message,
   });
+}
+
+function isBsonValue(value: unknown): boolean {
+  return value instanceof Date || value instanceof RegExp ||
+    (typeof value === 'object' && value !== null && !(value instanceof Struct) && typeof (value as Document)._bsontype === 'string');
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {

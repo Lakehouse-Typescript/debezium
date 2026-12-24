@@ -30,6 +30,9 @@ export function resolveJdbcSinkChange(record: SinkRecord, options: NormalizedJdb
     : null;
   const source = envelope !== null && envelope.schema.field('source') !== undefined ? envelope.get('source') : null;
   const table = tryResolveTable(record.topic, options, source);
+  if (table === null && record.value !== null) {
+    throw new ConnectDataError(`collection.name.format needs a source block, which the record from topic ${record.topic} does not have`);
+  }
   if (table === null) {
     return Object.freeze({ operation: 'ignore', table: UNRESOLVED_TABLE, fields: new Map(), keys: new Map(), keyColumns: Object.freeze([]) });
   }
@@ -41,6 +44,9 @@ export function resolveJdbcSinkChange(record: SinkRecord, options: NormalizedJdb
     return Object.freeze({ operation: 'truncate', table, fields: new Map(), keys: new Map(), keyColumns: Object.freeze([]) });
   }
   const isDelete = operation === 'd' || originalValue === null;
+  if (isDelete && (!options.deleteEnabled || (record.value === null && !hasTombstoneKey(record, options)))) {
+    return Object.freeze({ operation: 'ignore', table, fields: new Map(), keys: new Map(), keyColumns: Object.freeze([]) });
+  }
   const payload = envelope === null
     ? originalValue
     : operation === 'd'
@@ -59,9 +65,8 @@ export function resolveJdbcSinkChange(record: SinkRecord, options: NormalizedJdb
   for (const [name, key] of keys) fields.set(name, key);
 
   if (isDelete) {
-    const enabled = options.deleteEnabled && !(record.value === null && options.primaryKeyMode !== 'record_key');
     return Object.freeze({
-      operation: enabled ? 'delete' : 'ignore',
+      operation: 'delete',
       table,
       fields,
       keys,
@@ -69,6 +74,13 @@ export function resolveJdbcSinkChange(record: SinkRecord, options: NormalizedJdb
     });
   }
   return Object.freeze({ operation: 'write', table, fields, keys, keyColumns });
+}
+
+/** A null value has no key fields, and Debezium tombstones only carry headers that a transformation added. */
+function hasTombstoneKey(record: SinkRecord, options: NormalizedJdbcSinkOptions): boolean {
+  if (options.primaryKeyMode !== 'record_header') return options.primaryKeyMode === 'record_key';
+  const names = new Set(record.headers.map((header) => header.key));
+  return options.primaryKeyFields.length === 0 ? names.size > 0 : options.primaryKeyFields.every((field) => names.has(field));
 }
 
 function filterPayloadFields(
@@ -209,9 +221,9 @@ function unwrapCloudEvent(value: unknown, schema: Schema | null): unknown {
 
 function formatName(format: string, topic: string, schema: string, table: string): string {
   return format
-    .replaceAll('${topic}', topic)
-    .replaceAll('${schema}', schema)
-    .replaceAll('${table}', table);
+    .replaceAll('${topic}', () => topic)
+    .replaceAll('${schema}', () => schema)
+    .replaceAll('${table}', () => table);
 }
 
 function resolveSourceFields(format: string, source: unknown): string | null {
@@ -225,7 +237,7 @@ function resolveSourceFields(format: string, source: unknown): string | null {
     if (field === undefined) throw new ConnectDataError(`collection.name.format source field ${fieldName} does not exist`);
     const value = source.get(fieldName);
     if (typeof value !== 'string') throw new ConnectDataError(`collection.name.format source field ${fieldName} must be a string`);
-    result = result.replaceAll(placeholder[0]!, value);
+    result = result.replaceAll(placeholder[0]!, () => value);
   }
   return result;
 }

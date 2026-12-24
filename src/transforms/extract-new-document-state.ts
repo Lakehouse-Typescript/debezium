@@ -220,7 +220,7 @@ export class ExtractNewDocumentState<R extends ConnectRecord<R>> implements Tran
     if (typeof encoded !== 'string') return null;
     let id: unknown;
     try {
-      id = EJSON.parse(encoded, { relaxed: false });
+      id = parseExtendedJson(encoded);
     } catch (error) {
       throw new ConnectDataError('MongoDB record key id is not valid Extended JSON', { cause: error });
     }
@@ -245,11 +245,34 @@ function defaultOptions(): MongoTransformOptions {
   });
 }
 
+const { parse: parseJson } = JSON as unknown as {
+  readonly parse: (text: string, reviver: (key: string, value: unknown, context: { readonly source?: string }) => unknown) => unknown;
+};
+
+/** Parses every Extended JSON form that MongoDB connectors write, including strict mode, without losing number types. */
+export function parseExtendedJson(text: string): unknown {
+  const canonical = parseJson(text, (_key, value, context) => {
+    if (typeof value === 'number') {
+      const source = context.source ?? String(value);
+      if (Number.isSafeInteger(value) && /^-?\d+$/.test(source)) return value;
+      return /^-?\d+$/.test(source) && BigInt.asIntN(64, BigInt(source)) === BigInt(source)
+        ? { $numberLong: source }
+        : { $numberDouble: source };
+    }
+    if (isDocument(value) && typeof value.$binary === 'string' && typeof value.$type === 'string') {
+      return { $binary: { base64: value.$binary, subType: value.$type } };
+    }
+    if (isDocument(value) && typeof value.$date === 'number') return { $date: { $numberLong: String(value.$date) } };
+    return value;
+  });
+  return EJSON.deserialize(canonical as Parameters<typeof EJSON.deserialize>[0], { relaxed: false });
+}
+
 function parseMongoDocument(value: unknown, field: string): Record<string, unknown> {
   if (typeof value !== 'string') throw new ConnectDataError('MongoDB ' + field + ' must be an Extended JSON string');
   let parsed: unknown;
   try {
-    parsed = EJSON.parse(value, { relaxed: false });
+    parsed = parseExtendedJson(value);
   } catch (error) {
     throw new ConnectDataError('MongoDB ' + field + ' contains invalid Extended JSON', { cause: error });
   }
@@ -524,7 +547,7 @@ function convertValue(value: unknown, schema: Schema, options: MongoTransformOpt
     case 'int64':
       if (schema.name === TIMESTAMP_SCHEMA_NAME && value instanceof Date) return BigInt(value.getTime());
       if (schema.name === TIMESTAMP_SCHEMA_NAME && value instanceof Timestamp) {
-        return (BigInt(value.t) << 32n | BigInt(value.i)) * 1_000n;
+        return BigInt(value.t) * 1_000n;
       }
       return bigintValue(value);
     case 'float32':
@@ -683,11 +706,11 @@ function readStringArray(value: unknown): readonly string[] {
 
 function adjustFieldName(name: string, mode: FieldNameAdjustmentMode): string {
   if (mode === 'none') return name;
-  const adjusted = mode === 'avro'
-    ? name.replace(/[^A-Za-z0-9_]/g, '_')
-    : name.replace(/[^\p{L}\p{N}_]/gu, '_');
-  const validStart = mode === 'avro' ? /^[A-Za-z_]/ : /^[_\p{L}]/u;
-  return validStart.test(adjusted) ? adjusted : '_' + adjusted;
+  if (mode === 'avro_unicode') {
+    return name.replace(/^[0-9]|[^A-Za-z0-9]/g, (unit) => `_u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  }
+  const adjusted = name.replace(/[^A-Za-z0-9_]/g, '_');
+  return /^[A-Za-z_]/.test(adjusted) ? adjusted : '_' + adjusted;
 }
 
 function adjustSchemaName(name: string, mode: FieldNameAdjustmentMode): string {

@@ -3,6 +3,7 @@ export {
   normalizeJdbcSinkOptions,
   type JdbcInsertMode,
   type JdbcPrimaryKeyMode,
+  type JdbcSchemaEvolution,
   type JdbcFieldSelector,
   type NormalizedJdbcSinkOptions,
 } from './config.js';
@@ -21,10 +22,14 @@ export {
   sqlForChange,
   type JdbcChangeField,
   type JdbcDialect,
+  type JdbcErrorKind,
   type JdbcSinkClient,
   type JdbcSinkClientProvider,
   type JdbcTableIdentifier,
+  type JdbcTargetColumn,
+  type JdbcTargetTable,
 } from './dialect.js';
+export type { JdbcColumnContext, JdbcColumnDefinition } from './schema-evolution.js';
 export {
   resolveJdbcSinkChange,
   resolveTable,

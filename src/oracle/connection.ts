@@ -4,6 +4,15 @@ import type { BindParameters, Connection, ConnectionAttributes, ExecuteOptions, 
 import { SourceError } from '../core/errors.js';
 import type { NormalizedOracleConnectorOptions, OracleSignalDataCollection } from './config.js';
 import { Scn } from './scn.js';
+import {
+  ORACLE_DATE_FORMAT,
+  ORACLE_TIMESTAMP_FORMAT,
+  ORACLE_TIMESTAMP_TZ_FORMAT,
+  formatOracleDateTime,
+  isOracleTemporalType,
+  oracleBaseTypeName,
+  parseOracleDateTime,
+} from './temporal.js';
 
 const optionalOracledb = optionalDependency<typeof import('oracledb')>('oracledb');
 
@@ -49,6 +58,8 @@ export interface OracleLogMinerChange {
   readonly beforeRow?: Readonly<Record<string, unknown>> | null;
   readonly afterRow?: Readonly<Record<string, unknown>> | null;
   readonly scnIndex?: bigint;
+  /** True when this record undoes an earlier change of the same transaction. */
+  readonly rollback?: boolean;
 }
 
 export interface OracleTransactionStart {
@@ -59,9 +70,18 @@ export interface OracleTransactionStart {
 export interface OracleSnapshotState {
   readonly scn: Scn;
   readonly pendingTransactions: ReadonlyMap<string, Scn>;
+  /** The lowest SCN at which a transaction that commits after `scn` can have started. */
+  readonly resumeScn: Scn;
 }
 
 interface RawOracleRow extends Record<string, unknown> {}
+
+interface OracleLogFile {
+  readonly TYPE: string;
+  readonly NAME: string | null;
+  readonly THREAD_ID: string;
+  readonly SEQUENCE_ID: string;
+}
 
 export class OracleConnection {
   private connection: Connection | null = null;
@@ -88,12 +108,17 @@ export class OracleConnection {
         accessToken: this.options.connection.accessToken as unknown as ConnectionAttributes['accessToken'],
       }),
     };
-    this.connection = await optionalOracledb.getConnection(attributes);
-    await this.connection.execute("ALTER SESSION SET NLS_NUMERIC_CHARACTERS = '.,'", {}, { autoCommit: true });
-    await this.connection.execute("ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD\"T\"HH24:MI:SS'", {}, { autoCommit: true });
-    await this.connection.execute("ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD\"T\"HH24:MI:SS.FF9'", {}, { autoCommit: true });
-    await this.connection.execute("ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD\"T\"HH24:MI:SS.FF9 TZH:TZM'", {}, { autoCommit: true });
-    await this.connection.execute("ALTER SESSION SET TIME_ZONE = 'UTC'", {}, { autoCommit: true });
+    const connection = await optionalOracledb.getConnection(attributes);
+    if (this.closed) {
+      await connection.close({ drop: true });
+      throw new SourceError('Oracle connection is closed');
+    }
+    this.connection = connection;
+    await connection.execute("ALTER SESSION SET NLS_NUMERIC_CHARACTERS = '.,'", {}, { autoCommit: true });
+    await connection.execute("ALTER SESSION SET NLS_DATE_FORMAT = 'SYYYY-MM-DD\"T\"HH24:MI:SS'", {}, { autoCommit: true });
+    await connection.execute("ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'SYYYY-MM-DD\"T\"HH24:MI:SS.FF9'", {}, { autoCommit: true });
+    await connection.execute("ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'SYYYY-MM-DD\"T\"HH24:MI:SS.FF9 TZH:TZM'", {}, { autoCommit: true });
+    await connection.execute("ALTER SESSION SET TIME_ZONE = 'UTC'", {}, { autoCommit: true });
   }
 
   async close(): Promise<void> {
@@ -102,6 +127,15 @@ export class OracleConnection {
     const connection = this.connection;
     this.connection = null;
     if (connection !== null) await connection.close({ drop: true });
+  }
+
+  /** Replaces a broken database session with a new one. */
+  async reconnect(): Promise<void> {
+    if (this.closed) throw new SourceError('Oracle connection is closed');
+    const connection = this.connection;
+    this.connection = null;
+    await connection?.close({ drop: true }).catch(() => undefined);
+    await this.connect();
   }
 
   async interrupt(): Promise<void> {
@@ -120,35 +154,28 @@ export class OracleConnection {
   }
 
   async readSnapshotState(signal?: AbortSignal): Promise<OracleSnapshotState> {
-    const rows = this.options.transactionSnapshotBoundaryMode === 'skip'
-      ? await this.query<{ readonly CURRENT_SCN: string }>(
-        "SELECT TO_CHAR(CURRENT_SCN, 'TM9') AS CURRENT_SCN FROM V$DATABASE",
-        {},
-        signal,
-      )
-      : await this.query<{
-        readonly CURRENT_SCN: string;
-        readonly TRANSACTION_ID: string | null;
-        readonly START_SCN: string | null;
-      }>(
-        "SELECT TO_CHAR(d.CURRENT_SCN, 'TM9') AS CURRENT_SCN, RAWTOHEX(t.XID) AS TRANSACTION_ID, " +
-          "TO_CHAR(t.START_SCN, 'TM9') AS START_SCN FROM V$DATABASE d " +
-          'LEFT OUTER JOIN V$TRANSACTION t ON t.START_SCN < d.CURRENT_SCN',
-        {},
-        signal,
-      );
-    const currentScn = rows[0]?.CURRENT_SCN;
-    if (typeof currentScn !== 'string') throw new SourceError('Oracle did not return the snapshot system change number');
-    const pendingTransactions = new Map<string, Scn>();
-    for (const row of rows) {
-      if (!('TRANSACTION_ID' in row) || !('START_SCN' in row)) continue;
-      const transactionId = row.TRANSACTION_ID;
-      const startScnValue = row.START_SCN;
-      if (typeof transactionId !== 'string' || typeof startScnValue !== 'string') continue;
-      const startScn = Scn.valueOf(startScnValue);
-      if (startScn.compareTo(Scn.ONE) >= 0) pendingTransactions.set(transactionId, startScn);
+    if (this.options.transactionSnapshotBoundaryMode === 'skip') {
+      const scn = await this.readCurrentScn(signal);
+      return Object.freeze({ scn, pendingTransactions: new Map(), resumeScn: scn });
     }
-    return Object.freeze({ scn: Scn.valueOf(currentScn), pendingTransactions });
+    // A transaction still open at the snapshot SCN is either listed here or began after the first SCN was read.
+    let resumeScn = await this.readCurrentScn(signal);
+    const pendingTransactions = new Map<string, Scn>();
+    for (const transaction of await this.readActiveTransactions(signal)) {
+      pendingTransactions.set(transaction.transactionId, transaction.startScn);
+      if (transaction.startScn.compareTo(resumeScn) < 0) resumeScn = transaction.startScn;
+    }
+    return Object.freeze({ scn: await this.readCurrentScn(signal), pendingTransactions, resumeScn });
+  }
+
+  /** Counts the instances that write redo. More than one means Real Application Clusters. */
+  async readRedoThreadCount(signal?: AbortSignal): Promise<number> {
+    const rows = await this.query<{ readonly THREADS: string }>(
+      "SELECT TO_CHAR(COUNT(DISTINCT THREAD#)) AS THREADS FROM V$LOG WHERE STATUS = 'CURRENT'",
+      {},
+      signal,
+    );
+    return Number(rows[0]?.THREADS ?? 1);
   }
 
   async readActiveTransactions(signal?: AbortSignal): Promise<readonly OracleTransactionStart[]> {
@@ -160,7 +187,7 @@ export class OracleConnection {
       {},
       signal,
     );
-    return Object.freeze(rows.flatMap((row) => typeof row.START_SCN === 'string'
+    return Object.freeze(rows.flatMap((row) => typeof row.START_SCN === 'string' && row.START_SCN !== '0'
       ? [Object.freeze({ transactionId: row.TRANSACTION_ID, startScn: Scn.valueOf(row.START_SCN) })]
       : []));
   }
@@ -179,9 +206,8 @@ export class OracleConnection {
   async readFirstAvailableScn(signal?: AbortSignal): Promise<Scn> {
     const rows = await this.query<{ readonly FIRST_SCN: string | null }>(
       "SELECT TO_CHAR(MIN(FIRST_CHANGE#), 'TM9') AS FIRST_SCN FROM (" +
-        "SELECT FIRST_CHANGE# FROM V$ARCHIVED_LOG WHERE NAME IS NOT NULL AND DELETED = 'NO' " +
-          'AND RESETLOGS_ID = (SELECT RESETLOGS_ID FROM V$DATABASE) ' +
-        'UNION ALL SELECT FIRST_CHANGE# FROM V$LOG)',
+        `SELECT FIRST_CHANGE# FROM V$ARCHIVED_LOG WHERE ${AVAILABLE_ARCHIVED_LOG} ` +
+        `UNION ALL SELECT FIRST_CHANGE# FROM V$LOG WHERE ${WRITTEN_ONLINE_LOG})`,
       {},
       signal,
     );
@@ -194,7 +220,8 @@ export class OracleConnection {
       readonly OWNER: string;
       readonly TABLE_NAME: string;
     }>(
-      "SELECT OWNER, TABLE_NAME FROM ALL_TABLES WHERE TEMPORARY = 'N' AND NESTED = 'NO' ORDER BY OWNER, TABLE_NAME",
+      "SELECT OWNER, TABLE_NAME FROM ALL_TABLES WHERE TEMPORARY = 'N' AND NESTED = 'NO' " +
+        "AND IOT_NAME IS NULL AND DROPPED = 'NO' ORDER BY OWNER, TABLE_NAME",
       {},
       signal,
     );
@@ -224,7 +251,7 @@ export class OracleConnection {
         ' c.DATA_LENGTH, c.CHAR_LENGTH, c.NULLABLE, c.COLUMN_ID, c.HIDDEN_COLUMN,' +
         ' c.IDENTITY_COLUMN, c.VIRTUAL_COLUMN, c.DATA_DEFAULT,' +
         ' cc.COMMENTS AS COLUMN_COMMENT, tc.COMMENTS AS TABLE_COMMENT ' +
-        'FROM ALL_TAB_COLUMNS c ' +
+        'FROM ALL_TAB_COLS c ' +
         'LEFT JOIN ALL_COL_COMMENTS cc ON cc.OWNER = c.OWNER AND cc.TABLE_NAME = c.TABLE_NAME AND cc.COLUMN_NAME = c.COLUMN_NAME ' +
         'LEFT JOIN ALL_TAB_COMMENTS tc ON tc.OWNER = c.OWNER AND tc.TABLE_NAME = c.TABLE_NAME ' +
         "WHERE c.HIDDEN_COLUMN = 'NO' ORDER BY c.OWNER, c.TABLE_NAME, c.COLUMN_ID",
@@ -324,7 +351,7 @@ export class OracleConnection {
     fetchSize: number,
     signal?: AbortSignal,
   ): Promise<readonly Readonly<Record<string, unknown>>[]> {
-    const columns = table.columns.map((column) => quoteIdentifier(column.name)).join(', ');
+    const columns = table.columns.map((column) => selectColumn(column)).join(', ');
     const rowFilter = lastRowId === null ? '' : 'WHERE ROWID > CHARTOROWID(:last_row_id) ';
     const sql = `SELECT * FROM (SELECT ROWIDTOCHAR(ROWID) AS "__dbz_rowid", ${columns} ` +
       `FROM ${qualifiedName(table)} AS OF SCN TO_NUMBER(:snapshot_scn) ${rowFilter}ORDER BY ROWID) ` +
@@ -334,7 +361,7 @@ export class OracleConnection {
       fetch_size: fetchSize,
       ...(lastRowId === null ? {} : { last_row_id: lastRowId }),
     };
-    return this.query(sql, binds, signal);
+    return normalizeRows(table, await this.query(sql, binds, signal));
   }
 
   async readIncrementalSnapshotMaximumKey(
@@ -343,16 +370,20 @@ export class OracleConnection {
     additionalCondition: string,
     signal?: AbortSignal,
   ): Promise<readonly unknown[] | null> {
-    const selection = keyColumns.map((name) =>
-      `${oracleIncrementalKeyExpression(name)} AS ${quoteIdentifier(name)}`).join(', ');
+    const selection = keyColumns.map((name) => {
+      const column = table.columns.find((candidate) => candidate.name === name);
+      return column === undefined
+        ? `${oracleIncrementalKeyExpression(name)} AS ${quoteIdentifier(name)}`
+        : selectColumn(column, 'source_row.');
+    }).join(', ');
     const order = keyColumns.map((name) => `${oracleIncrementalKeyExpression(name)} DESC`).join(', ');
     const where = additionalCondition.trim().length === 0 ? '' : ` WHERE (${additionalCondition})`;
-    const rows = await this.query<RawOracleRow>(
+    const rows = normalizeRows(table, await this.query<RawOracleRow>(
       `SELECT ${selection} FROM ${qualifiedName(table)} source_row${where} ORDER BY ${order} FETCH FIRST 1 ROWS ONLY`,
       {},
       signal,
       1,
-    );
+    ));
     const row = rows[0];
     return row === undefined ? null : Object.freeze(keyColumns.map((name) => row[name]));
   }
@@ -371,9 +402,9 @@ export class OracleConnection {
       ...(physicalRowId ? [`source_row.ROWID AS ${quoteIdentifier('ROWID')}`] : []),
       ...table.columns
         .filter((column) => !physicalRowId || column.name.toUpperCase() !== 'ROWID')
-        .map((column) => `source_row.${quoteIdentifier(column.name)} AS ${quoteIdentifier(column.name)}`),
+        .map((column) => selectColumn(column, 'source_row.')),
     ].join(', ');
-    const range = buildOracleKeyRange(keyColumns, startKey, maximumKey);
+    const range = buildOracleKeyRange(table, keyColumns, startKey, maximumKey);
     const conditions = [additionalCondition.trim().length === 0 ? null : `(${additionalCondition})`, range.sql]
       .filter((condition): condition is string => condition !== null);
     const rows = await this.query<RawOracleRow>(
@@ -382,7 +413,7 @@ export class OracleConnection {
       { ...range.binds, fetch_size: fetchSize },
       signal,
     );
-    return Object.freeze(rows.map((row) => Object.freeze(row)));
+    return Object.freeze(normalizeRows(table, rows).map((row) => Object.freeze(row)));
   }
 
   async readIncrementalSnapshotRowCount(
@@ -392,7 +423,7 @@ export class OracleConnection {
     maximumKey: readonly unknown[],
     signal?: AbortSignal,
   ): Promise<number | null> {
-    const range = buildOracleKeyRange(keyColumns, null, maximumKey);
+    const range = buildOracleKeyRange(table, keyColumns, null, maximumKey);
     const where = additionalCondition.trim().length === 0 ? range.sql : `(${additionalCondition}) AND ${range.sql}`;
     const rows = await this.query<{ readonly TOTAL: string | number | bigint }>(
       `SELECT COUNT(*) AS TOTAL FROM ${qualifiedName(table)} source_row WHERE ${where}`,
@@ -438,7 +469,7 @@ export class OracleConnection {
     snapshotScn: Scn,
     signal?: AbortSignal,
   ): Promise<Readonly<Record<string, unknown>> | null> {
-    const columns = table.columns.map((column) => quoteIdentifier(column.name)).join(', ');
+    const columns = table.columns.map((column) => selectColumn(column)).join(', ');
     const rows = await this.query(
       `SELECT ${columns} FROM ${qualifiedName(table)} AS OF SCN TO_NUMBER(:snapshot_scn) ` +
         'WHERE ROWID = CHARTOROWID(:row_id)',
@@ -446,16 +477,20 @@ export class OracleConnection {
       signal,
       1,
     );
-    return rows[0] ?? null;
+    return normalizeRows(table, rows)[0] ?? null;
   }
 
+  /**
+   * Returns the changes of transactions that committed at or after `fromCommitScn`, in the order LogMiner
+   * reports them: by commit, and by execution order within one transaction.
+   */
   async readLogMinerChanges(
     miningStartScn: Scn,
-    afterCommitScn: Scn,
+    fromCommitScn: Scn,
     toScn: Scn,
     signal?: AbortSignal,
   ): Promise<readonly OracleLogMinerChange[]> {
-    if (toScn.compareTo(miningStartScn) <= 0 || toScn.compareTo(afterCommitScn) <= 0) return Object.freeze([]);
+    if (toScn.compareTo(miningStartScn) <= 0 || toScn.compareTo(fromCommitScn) < 0) return Object.freeze([]);
     const logFiles = await this.readLogFiles(miningStartScn, toScn, signal);
     if (logFiles.length === 0) {
       throw new SourceError(`Oracle has no redo logs available for SCNs ${miningStartScn} through ${toScn}`);
@@ -478,83 +513,47 @@ export class OracleConnection {
         signal,
       );
       started = true;
-      const rows = await this.query<{
-        readonly SCN: string;
-        readonly START_SCN: string;
-        readonly COMMIT_SCN: string | null;
-        readonly XID: string | null;
-        readonly ROW_ID: string | null;
-        readonly OPERATION_CODE: number | string;
-        readonly SEG_OWNER: string | null;
-        readonly TABLE_NAME: string | null;
-        readonly SSN: string | null;
-        readonly RS_ID: string | null;
-        readonly TIMESTAMP: Date | string | null;
-        readonly START_TIMESTAMP?: Date | string | null;
-        readonly COMMIT_TIMESTAMP?: Date | string | null;
-        readonly SQL_REDO: string | null;
-        readonly INFO: string | null;
-        readonly USERNAME: string | null;
-      }>(
+      const rows = await this.query<OracleLogMinerRow>(
         'SELECT TO_CHAR(SCN, \'TM9\') AS SCN, TO_CHAR(START_SCN, \'TM9\') AS START_SCN, ' +
           'TO_CHAR(COMMIT_SCN, \'TM9\') AS COMMIT_SCN, RAWTOHEX(XID) AS XID, ROW_ID, ' +
-          'OPERATION_CODE, SEG_OWNER, TABLE_NAME, TO_CHAR(SSN, \'TM9\') AS SSN, RS_ID, TIMESTAMP, ' +
-          `${this.options.logMiningBufferTrackStartTimestamp ? 'START_TIMESTAMP, ' : ''}` +
-          `${this.options.logMiningBufferTrackCommitTimestamp ? 'COMMIT_TIMESTAMP, ' : ''}` +
-          'SQL_REDO, INFO, USERNAME ' +
+          'OPERATION_CODE, SEG_OWNER, TABLE_NAME, TO_CHAR(SSN, \'TM9\') AS SSN, RS_ID, ' +
+          `${logMinerTimestamp('TIMESTAMP')}, ` +
+          `${this.options.logMiningBufferTrackStartTimestamp ? `${logMinerTimestamp('START_TIMESTAMP')}, ` : ''}` +
+          `${this.options.logMiningBufferTrackCommitTimestamp ? `${logMinerTimestamp('COMMIT_TIMESTAMP')}, ` : ''}` +
+          'SQL_REDO, CSF, ROLLBACK, INFO, USERNAME ' +
           'FROM V$LOGMNR_CONTENTS WHERE SCN > TO_NUMBER(:mining_start_scn) ' +
           'AND SCN <= TO_NUMBER(:end_scn) ' +
-          'AND ((COMMIT_SCN > TO_NUMBER(:after_commit_scn) AND COMMIT_SCN <= TO_NUMBER(:end_scn)) OR ' +
-          "(COMMIT_SCN IS NULL AND OPERATION_CODE = 5 AND INFO IN (' DDL', 'USER DDL (PlSql=0 RecDep=0)') " +
-          'AND SCN > TO_NUMBER(:after_commit_scn))) AND OPERATION_CODE IN (1, 2, 3, 5) ' +
-          'AND (OPERATION_CODE = 5 OR (ROW_ID IS NOT NULL AND SEG_OWNER IS NOT NULL AND TABLE_NAME IS NOT NULL)) ' +
-          'ORDER BY NVL(COMMIT_SCN, SCN), SCN, RS_ID, SSN',
+          'AND NVL(COMMIT_SCN, SCN) >= TO_NUMBER(:from_commit_scn) AND NVL(COMMIT_SCN, SCN) <= TO_NUMBER(:end_scn) ' +
+          'AND ((OPERATION_CODE IN (1, 2, 3) AND COMMIT_SCN IS NOT NULL) OR ' +
+          "(OPERATION_CODE = 5 AND (INFO IS NULL OR INFO NOT LIKE 'INTERNAL DDL%')))",
         {
           mining_start_scn: miningStartScn.toString(),
-          after_commit_scn: afterCommitScn.toString(),
+          from_commit_scn: fromCommitScn.toString(),
           end_scn: toScn.toString(),
         },
         signal,
       );
-      return Object.freeze(rows.flatMap((row) => {
-        const operation = Number(row.OPERATION_CODE);
-        if (operation !== 1 && operation !== 2 && operation !== 3 && operation !== 5) return [];
-        if (operation !== 5 && (row.ROW_ID === null || row.SEG_OWNER === null || row.TABLE_NAME === null)) return [];
-        if (operation === 5 && (row.SEG_OWNER === null || row.TABLE_NAME === null || row.SQL_REDO === null)) return [];
-        return [Object.freeze({
-          scn: Scn.valueOf(row.SCN),
-          startScn: Scn.valueOf(row.START_SCN),
-          commitScn: Scn.valueOf(row.COMMIT_SCN ?? row.SCN),
-          transactionId: row.XID ?? `${row.SCN}:DDL`,
-          rowId: row.ROW_ID,
-          operation,
-          schema: row.SEG_OWNER,
-          table: row.TABLE_NAME,
-          sequence: row.SSN === null ? null : Scn.valueOf(row.SSN),
-          recordId: row.RS_ID ?? '',
-          timestamp: row.TIMESTAMP,
-          startTimestamp: row.START_TIMESTAMP ?? null,
-          commitTimestamp: row.COMMIT_TIMESTAMP ?? null,
-          redoSql: row.SQL_REDO,
-          username: row.USERNAME,
-        })];
-      }));
+      return joinLogMinerRows(rows);
     } finally {
       if (started) await this.execute('BEGIN SYS.DBMS_LOGMNR.END_LOGMNR; END;', {}, signal).catch(() => undefined);
     }
   }
 
   private async readLogFiles(fromScn: Scn, toScn: Scn, signal?: AbortSignal): Promise<readonly string[]> {
-    const rows = await this.query<{ readonly NAME: string | null }>(
-      "SELECT NAME FROM V$ARCHIVED_LOG WHERE NAME IS NOT NULL AND DELETED = 'NO' " +
-        'AND RESETLOGS_ID = (SELECT RESETLOGS_ID FROM V$DATABASE) ' +
-        'AND FIRST_CHANGE# <= TO_NUMBER(:end_scn) AND NEXT_CHANGE# > TO_NUMBER(:start_scn) ' +
-        'UNION SELECT lf.MEMBER AS NAME FROM V$LOGFILE lf INNER JOIN V$LOG l ON l.GROUP# = lf.GROUP# ' +
-        "WHERE lf.MEMBER IS NOT NULL AND l.STATUS IN ('CURRENT', 'ACTIVE') AND (lf.STATUS IS NULL OR lf.STATUS = 'VALID')",
+    const overlapsRange = 'FIRST_CHANGE# <= TO_NUMBER(:end_scn) AND NEXT_CHANGE# > TO_NUMBER(:start_scn)';
+    const rows = await this.query<OracleLogFile & RawOracleRow>(
+      `SELECT 'ARCHIVED' AS TYPE, CASE WHEN ${AVAILABLE_ARCHIVED_LOG} THEN NAME END AS NAME, ` +
+        "TO_CHAR(THREAD#, 'TM9') AS THREAD_ID, TO_CHAR(SEQUENCE#, 'TM9') AS SEQUENCE_ID FROM V$ARCHIVED_LOG " +
+        `WHERE ${CURRENT_INCARNATION_LOG} AND STANDBY_DEST = 'NO' AND ${overlapsRange} ` +
+        "UNION ALL SELECT 'ONLINE' AS TYPE, MIN(lf.MEMBER) AS NAME, " +
+        "TO_CHAR(l.THREAD#, 'TM9') AS THREAD_ID, TO_CHAR(l.SEQUENCE#, 'TM9') AS SEQUENCE_ID " +
+        `FROM (SELECT GROUP#, THREAD#, SEQUENCE# FROM V$LOG WHERE ${WRITTEN_ONLINE_LOG} AND ${overlapsRange}) l ` +
+        'INNER JOIN V$LOGFILE lf ON lf.GROUP# = l.GROUP# WHERE lf.MEMBER IS NOT NULL AND lf.STATUS IS NULL ' +
+        'GROUP BY l.THREAD#, l.SEQUENCE#',
       { start_scn: fromScn.toString(), end_scn: toScn.toString() },
       signal,
     );
-    return Object.freeze([...new Set(rows.flatMap((row) => typeof row.NAME === 'string' ? [row.NAME] : []))]);
+    return selectLogFiles(rows, fromScn, toScn);
   }
 
   private async query<T extends RawOracleRow>(
@@ -640,6 +639,108 @@ export class OracleConnection {
   }
 }
 
+interface OracleLogMinerRow extends RawOracleRow {
+  readonly SCN: string;
+  readonly START_SCN: string | null;
+  readonly COMMIT_SCN: string | null;
+  readonly XID: string | null;
+  readonly ROW_ID: string | null;
+  readonly OPERATION_CODE: number | string;
+  readonly SEG_OWNER: string | null;
+  readonly TABLE_NAME: string | null;
+  readonly SSN: string | null;
+  readonly RS_ID: string | null;
+  readonly TIMESTAMP: string | null;
+  readonly START_TIMESTAMP?: string | null;
+  readonly COMMIT_TIMESTAMP?: string | null;
+  readonly SQL_REDO: string | null;
+  readonly CSF: number | string | null;
+  readonly ROLLBACK: number | string | null;
+  readonly INFO: string | null;
+  readonly USERNAME: string | null;
+}
+
+const CURRENT_INCARNATION_LOG = 'RESETLOGS_CHANGE# = (SELECT RESETLOGS_CHANGE# FROM V$DATABASE)';
+const AVAILABLE_ARCHIVED_LOG =
+  `NAME IS NOT NULL AND ARCHIVED = 'YES' AND DELETED = 'NO' AND STATUS = 'A' AND STANDBY_DEST = 'NO' AND ${CURRENT_INCARNATION_LOG}`;
+const WRITTEN_ONLINE_LOG = "STATUS NOT IN ('UNUSED', 'CLEARING', 'CLEARING_CURRENT')";
+
+// LogMiner reports these DATE columns in the time zone of the database server.
+function logMinerTimestamp(column: string): string {
+  return `NVL2(${column}, TO_CHAR(${column}, '${ORACLE_DATE_FORMAT}') || TO_CHAR(SYSTIMESTAMP, 'TZH:TZM'), NULL) AS "${column}"`;
+}
+
+function joinLogMinerRows(rows: readonly OracleLogMinerRow[]): readonly OracleLogMinerChange[] {
+  const changes: OracleLogMinerChange[] = [];
+  let redoSql: string | null = null;
+  let first: OracleLogMinerRow | null = null;
+  for (const row of rows) {
+    first ??= row;
+    redoSql = row.SQL_REDO === null ? redoSql : (redoSql ?? '') + row.SQL_REDO;
+    // CSF marks a statement that continues in the next row of the view.
+    if (Number(row.CSF ?? 0) === 1) continue;
+    const change = logMinerChange(first, redoSql);
+    if (change !== null) changes.push(change);
+    first = null;
+    redoSql = null;
+  }
+  if (first !== null) throw new SourceError(`Oracle LogMiner returned an incomplete SQL_REDO statement at SCN ${first.SCN}`);
+  return Object.freeze(changes);
+}
+
+function logMinerChange(row: OracleLogMinerRow, redoSql: string | null): OracleLogMinerChange | null {
+  const operation = Number(row.OPERATION_CODE);
+  if (operation !== 1 && operation !== 2 && operation !== 3 && operation !== 5) return null;
+  return Object.freeze({
+    scn: Scn.valueOf(row.SCN),
+    startScn: Scn.valueOf(row.START_SCN),
+    commitScn: Scn.valueOf(row.COMMIT_SCN ?? row.SCN),
+    transactionId: row.XID ?? `${row.SCN}:DDL`,
+    rowId: row.ROW_ID,
+    operation,
+    schema: row.SEG_OWNER,
+    table: row.TABLE_NAME,
+    sequence: row.SSN === null ? null : Scn.valueOf(row.SSN),
+    recordId: row.RS_ID ?? '',
+    timestamp: row.TIMESTAMP,
+    startTimestamp: row.START_TIMESTAMP ?? null,
+    commitTimestamp: row.COMMIT_TIMESTAMP ?? null,
+    redoSql,
+    username: row.USERNAME,
+    rollback: Number(row.ROLLBACK ?? 0) === 1,
+  });
+}
+
+/** Picks one file per redo log, because LogMiner rejects a second copy of the same log (ORA-01289). */
+function selectLogFiles(rows: readonly OracleLogFile[], fromScn: Scn, toScn: Scn): readonly string[] {
+  const threads = new Map<string, Map<bigint, OracleLogFile>>();
+  for (const row of rows) {
+    const logs = threads.get(row.THREAD_ID) ?? new Map<bigint, OracleLogFile>();
+    threads.set(row.THREAD_ID, logs);
+    const sequence = BigInt(row.SEQUENCE_ID);
+    const existing = logs.get(sequence);
+    if (existing === undefined || existing.NAME === null ||
+      (row.NAME !== null && existing.TYPE === 'ONLINE' && row.TYPE === 'ARCHIVED')) logs.set(sequence, row);
+  }
+  const files: string[] = [];
+  for (const [thread, logs] of threads) {
+    let previous: bigint | null = null;
+    for (const sequence of [...logs.keys()].sort((left, right) => left < right ? -1 : left > right ? 1 : 0)) {
+      const name = logs.get(sequence)!.NAME;
+      const missing = name === null ? sequence : previous !== null && sequence !== previous + 1n ? previous + 1n : null;
+      if (missing !== null || name === null) {
+        throw new SourceError(
+          `Oracle redo log sequence ${missing} of thread ${thread} is no longer available, but SCNs ` +
+            `${fromScn} through ${toScn} still have to be mined`,
+        );
+      }
+      files.push(name);
+      previous = sequence;
+    }
+  }
+  return Object.freeze(files);
+}
+
 const SYSTEM_SCHEMAS = new Set([
   'ANONYMOUS', 'APEX_PUBLIC_USER', 'APPQOSSYS', 'AUDSYS', 'CTXSYS', 'DBSFWUSER', 'DBSNMP', 'DIP', 'DVSYS',
   'DVF', 'GGSYS', 'GSMADMIN_INTERNAL', 'GSMCATUSER', 'GSMUSER', 'LBACSYS', 'MDDATA', 'MDSYS', 'OJVMSYS',
@@ -650,8 +751,6 @@ const SYSTEM_SCHEMAS = new Set([
 function fetchType(metadata: Metadata<unknown>): ReturnType<NonNullable<ExecuteOptions['fetchTypeHandler']>> {
   const typeName = metadata.dbTypeName?.toUpperCase();
   if (typeName === 'NUMBER') return { type: optionalOracledb.STRING };
-  if (typeName === 'DATE' || typeName === 'TIMESTAMP' || typeName === 'TIMESTAMP WITH TIME ZONE' ||
-    typeName === 'TIMESTAMP WITH LOCAL TIME ZONE') return { type: optionalOracledb.STRING };
   if (typeName === 'CLOB' || typeName === 'NCLOB' || typeName === 'LONG') return { type: optionalOracledb.STRING };
   if (typeName === 'BLOB' || typeName === 'RAW' || typeName === 'LONG RAW') return { type: optionalOracledb.BUFFER };
   return undefined;
@@ -672,6 +771,7 @@ function tableIdentity(owner: string, table: string): string {
 }
 
 function buildOracleKeyRange(
+  table: OracleCapturedTable,
   keyColumns: readonly string[],
   startKey: readonly unknown[] | null,
   maximumKey: readonly unknown[],
@@ -682,26 +782,83 @@ function buildOracleKeyRange(
   }
   const binds: Record<string, unknown> = {};
   const expression = oracleIncrementalKeyExpression;
+  const placeholder = (prefix: 'maximum' | 'start', index: number, value: unknown): string => {
+    const name = `${prefix}_${index}`;
+    const typeName = table.columns.find((column) => column.name === keyColumns[index])?.typeName;
+    if (typeName !== undefined && isOracleTemporalType(typeName) && typeof value === 'string') {
+      return temporalPlaceholder(oracleBaseTypeName(typeName), name, value, binds);
+    }
+    binds[name] = value;
+    return `:${name}`;
+  };
+  const maximumValues = maximumKey.map((value, index) => placeholder('maximum', index, value));
   const maximum = keyColumns.map((name, index) => {
-    binds[`maximum_${index}`] = maximumKey[index];
     const equalPrefix = keyColumns.slice(0, index).map((prefixName, prefixIndex) =>
-      `${expression(prefixName)} = :maximum_${prefixIndex}`);
-    equalPrefix.push(`${expression(name)} < :maximum_${index}`);
+      `${expression(prefixName)} = ${maximumValues[prefixIndex]}`);
+    equalPrefix.push(`${expression(name)} < ${maximumValues[index]}`);
     return `(${equalPrefix.join(' AND ')})`;
   });
-  maximum.push(`(${keyColumns.map((name, index) => `${expression(name)} = :maximum_${index}`).join(' AND ')})`);
+  maximum.push(`(${keyColumns.map((name, index) => `${expression(name)} = ${maximumValues[index]}`).join(' AND ')})`);
   const conditions = [`(${maximum.join(' OR ')})`];
   if (startKey !== null) {
+    const startValues = startKey.map((value, index) => placeholder('start', index, value));
     const after = keyColumns.map((name, index) => {
-      binds[`start_${index}`] = startKey[index];
       const equalPrefix = keyColumns.slice(0, index).map((prefixName, prefixIndex) =>
-        `${expression(prefixName)} = :start_${prefixIndex}`);
-      equalPrefix.push(`${expression(name)} > :start_${index}`);
+        `${expression(prefixName)} = ${startValues[prefixIndex]}`);
+      equalPrefix.push(`${expression(name)} > ${startValues[index]}`);
       return `(${equalPrefix.join(' AND ')})`;
     });
     conditions.push(`(${after.join(' OR ')})`);
   }
   return Object.freeze({ sql: conditions.join(' AND '), binds });
+}
+
+function temporalPlaceholder(typeName: string, name: string, value: string, binds: Record<string, unknown>): string {
+  const parsed = parseOracleDateTime(value);
+  if (parsed === null) throw new SourceError(`Oracle incremental snapshot key value '${value}' is not a timestamp`);
+  const canonical = formatOracleDateTime(parsed);
+  const signed = canonical.startsWith('-') ? canonical : ` ${canonical}`;
+  if (typeName === 'DATE') {
+    binds[name] = signed.replace(/\.\d+.*$/, '');
+    return `TO_DATE(:${name}, '${ORACLE_DATE_FORMAT}')`;
+  }
+  binds[name] = signed;
+  return typeName === 'TIMESTAMP'
+    ? `TO_TIMESTAMP(:${name}, '${ORACLE_TIMESTAMP_FORMAT}')`
+    : `TO_TIMESTAMP_TZ(:${name}, '${ORACLE_TIMESTAMP_TZ_FORMAT}')`;
+}
+
+// Thin mode turns a date fetched as a string into JavaScript's Date text, so Oracle formats these columns itself.
+function selectColumn(column: OracleCapturedColumn, qualifier = ''): string {
+  const name = quoteIdentifier(column.name);
+  switch (oracleBaseTypeName(column.typeName)) {
+    case 'DATE': return `TO_CHAR(${qualifier}${name}, '${ORACLE_DATE_FORMAT}') AS ${name}`;
+    case 'TIMESTAMP':
+    case 'TIMESTAMP WITH LOCAL TIME ZONE':
+      return `TO_CHAR(${qualifier}${name}, '${ORACLE_TIMESTAMP_FORMAT}') AS ${name}`;
+    case 'TIMESTAMP WITH TIME ZONE': return `TO_CHAR(${qualifier}${name}, '${ORACLE_TIMESTAMP_TZ_FORMAT}') AS ${name}`;
+    default: return qualifier.length === 0 ? name : `${qualifier}${name} AS ${name}`;
+  }
+}
+
+function normalizeRows<T extends RawOracleRow>(table: OracleCapturedTable, rows: readonly T[]): readonly T[] {
+  const temporal = table.columns.filter((column) => isOracleTemporalType(column.typeName));
+  if (temporal.length === 0) return rows;
+  return Object.freeze(rows.map((row) => {
+    const normalized: RawOracleRow = { ...row };
+    for (const column of temporal) {
+      const value = row[column.name];
+      if (typeof value !== 'string') continue;
+      const parsed = parseOracleDateTime(value);
+      if (parsed === null) {
+        throw new SourceError(`Oracle returned an unreadable value '${value}' for ${table.schema}.${table.name}.${column.name}`);
+      }
+      normalized[column.name] = formatOracleDateTime(oracleBaseTypeName(column.typeName) === 'TIMESTAMP WITH LOCAL TIME ZONE'
+        ? { ...parsed, offsetMinutes: 0 }
+        : parsed);
+    }
+    return normalized as T;
+  }));
 }
 
 function oracleIncrementalKeyExpression(name: string): string {

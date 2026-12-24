@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { Client, TypeOverrides } from 'pg';
 import type { ClientConfig, FieldDef } from 'pg';
@@ -26,8 +27,7 @@ import {
   quoteLiteral,
 } from './protocol.js';
 import {
-  EMPTY_POSTGRES_TYPE_MAPPINGS,
-  parsePostgresTextValue,
+  createPostgresTextParser,
   POSTGRES_ARRAY_TYPE_OIDS,
   representPostgresBinaryValue,
   type PostgresTypeMappings,
@@ -37,8 +37,15 @@ import { createPostgresColumnMatcher, filterPostgresRow, type PostgresColumnMatc
 import {
   attachChangeRecordSchemaMetadata,
   createPostgresRecordSchemaMetadata,
-  postgresLogicalTypeMetadata,
+  describePostgresColumns,
+  getPostgresSnapshotMarker,
+  setPostgresSnapshotMarker,
+  type PostgresSnapshotMarker,
+  type PostgresTableDescription,
 } from './record-schema-metadata.js';
+import { postgresColumnDefault } from './default-value.js';
+import { messageKeyColumnsFor } from './message-key.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
 import { createPostgresTableMatcher } from './table-filter.js';
 
 const optionalPg = optionalDependency<typeof import('pg')>('pg');
@@ -165,6 +172,15 @@ interface PostgresTypeRow {
   readonly range_type_oid: number | null;
   readonly range_subtype_oid: number | null;
   readonly multirange_type_oid: number | null;
+  readonly enum_labels: string | null;
+}
+
+interface PostgresColumnDetailsRow {
+  readonly name: string;
+  readonly type_oid: number;
+  readonly type_mod: number;
+  readonly optional: boolean;
+  readonly default_expression: string | null;
 }
 
 const SNAPSHOT_RAW_TEXT_TYPE_OIDS = [
@@ -356,7 +372,7 @@ export async function applyReplicaIdentityOverrides(
 ): Promise<readonly ReplicaIdentityUpdateFailure[]> {
   const overrides = options.replicaIdentityOverrides;
   if (overrides.length === 0) return [];
-  const matchesTable = createPostgresTableMatcher(options.tableIncludeList, options.tableExcludeList);
+  const matchesTable = createPostgresTableMatcher(options);
   const client = new optionalPg.Client(createPgClientConfig(options.connection));
   try {
     await client.connect();
@@ -469,7 +485,7 @@ async function loadFilteredPublicationTables(
         AND n.nspname !~ '^pg_(toast|temp)(_|$)'
       ORDER BY n.nspname, c.relname`,
   );
-  const matchesTable = createPostgresTableMatcher(options.tableIncludeList, options.tableExcludeList);
+  const matchesTable = createPostgresTableMatcher(options);
   return result.rows.filter((table) => matchesTable(table.schemaname, table.tablename));
 }
 
@@ -558,6 +574,45 @@ export async function closeReplicationSlotConnection(slot: ReplicationSlot): Pro
   await slot.client.end().catch((error: unknown) => {
     throw new SourceError('Could not close the replication slot connection', { cause: error });
   });
+}
+
+/**
+ * Returns a WAL position for which every earlier commit is visible to transactions that start from now on. A commit has
+ * its position before other sessions can see it, so this waits for the transactions that were open at that position, as
+ * PostgreSQL does when it creates a slot.
+ */
+export async function visibleWalPosition(
+  options: NormalizedPostgresConnectorOptions,
+  serverVersion: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  const client = new optionalPg.Client(createPgClientConfig(options.connection));
+  try {
+    await client.connect();
+    await configurePgClientSession(client);
+    const position = serverVersion >= 100_000
+      ? '(CASE WHEN pg_catalog.pg_is_in_recovery() THEN pg_catalog.pg_last_wal_replay_lsn() ELSE pg_catalog.pg_current_wal_lsn() END)'
+      : 'pg_catalog.pg_current_xlog_location()';
+    // Two statements: within one, PostgreSQL would list the open transactions before it reads the position.
+    const lsn = (await client.query<{ readonly lsn: string | null }>(`SELECT ${position}::text AS lsn`)).rows[0]?.lsn;
+    if (typeof lsn !== 'string') throw new SourceError('PostgreSQL did not return its WAL position');
+    const next = (await client.query<{ readonly next: string }>(
+      'SELECT pg_catalog.txid_snapshot_xmax(pg_catalog.txid_current_snapshot())::text AS next',
+    )).rows[0]!.next;
+    while (true) {
+      throwIfAborted(signal);
+      const oldest = (await client.query<{ readonly oldest: string }>(
+        'SELECT pg_catalog.txid_snapshot_xmin(pg_catalog.txid_current_snapshot())::text AS oldest',
+      )).rows[0]!.oldest;
+      if (BigInt(oldest) >= BigInt(next)) return lsn;
+      await delay(100, undefined, { signal }).catch(() => undefined);
+    }
+  } catch (error) {
+    if (error instanceof SourceError || signal?.aborted === true) throw error;
+    throw new SourceError('Could not read the PostgreSQL WAL position', { cause: error });
+  } finally {
+    await client.end().catch(() => undefined);
+  }
 }
 
 export async function beginPostgresSnapshotTransaction(
@@ -703,8 +758,8 @@ export async function snapshotPublication(
     if (options.pluginName === 'pgoutput' && publicationRows.length === 0) {
       await assertPublicationExists(client, options.publicationName);
     }
-    const matchesTable = createPostgresTableMatcher(options.tableIncludeList, options.tableExcludeList);
-    const matchesSnapshotCollection = createPostgresTableMatcher(options.snapshotIncludeCollectionList, []);
+    const matchesTable = createPostgresTableMatcher(options);
+    const matchesSnapshotCollection = createPostgresTableMatcher({ tableIncludeList: options.snapshotIncludeCollectionList });
     const capturedTables = publicationRows.filter((table) =>
       matchesTable(table.schemaname, table.tablename) &&
       matchesSnapshotCollection(table.schemaname, table.tablename));
@@ -721,7 +776,7 @@ export async function snapshotPublication(
     const tableKeys = new Map<string, readonly string[]>();
     const columnMatcher = createPostgresColumnMatcher(options.columnIncludeList, options.columnExcludeList);
     const snapshotSource = (schema: string, table: string): PostgresSourceMetadata => ({
-      version: '0.1.0',
+      version: DEBEZIUM_VERSION,
       connector: 'postgresql',
       name: options.topicPrefix,
       ts_ms: snapshotTime.ts_ms,
@@ -739,6 +794,7 @@ export async function snapshotPublication(
       origin_lsn: null,
     });
 
+    const writer = new SnapshotRecordWriter(sink);
     for (let index = 0; index < capturedTables.length; index++) {
       if (signal?.aborted) throw signal.reason ?? new Error('Capture was stopped');
       const table = capturedTables[index];
@@ -791,8 +847,8 @@ export async function snapshotPublication(
         table,
         table.snapshotColumns ?? table.attnames ?? [],
         publishedKeys,
-        snapshotSource,
-        sink,
+        snapshotSource(table.schemaname, table.tablename),
+        writer,
         index,
         columnMatcher,
         signal,
@@ -803,6 +859,7 @@ export async function snapshotPublication(
       );
       logger?.({ level: 'info', message: `Snapshotted ${rowsCopied} rows from ${tableName}` });
     }
+    await writer.endSnapshot();
     if (snapshotTransaction !== undefined) {
       await snapshotTransaction.finish(true);
     } else {
@@ -980,8 +1037,8 @@ async function snapshotTable(
   table: PublicationTable,
   publishedColumns: readonly string[],
   keys: readonly string[],
-  sourceFor: (schema: string, table: string) => PostgresSourceMetadata,
-  sink: ChangeEventSink,
+  source: PostgresSourceMetadata,
+  writer: SnapshotRecordWriter,
   tableIndex: number,
   columnMatcher: PostgresColumnMatcher,
   signal?: AbortSignal,
@@ -993,21 +1050,24 @@ async function snapshotTable(
     ? '1 AS "__debezium_snapshot_empty_row__"'
     : publishedColumns.map(quoteIdentifier).join(', ');
   const filter = table.rowfilter === null ? '' : ` WHERE (${table.rowfilter})`;
-  const inheritanceScope = table.relkind === 'p' ? '' : 'ONLY ';
+  const override = options.snapshotSelectStatementOverrides[`${table.schemaname}.${table.tablename}`];
+  const rowSource = override === undefined
+    ? `${table.relkind === 'p' ? '' : 'ONLY '}${qualifiedTable}`
+    : `(${override.trim().replace(/;$/, '')}) AS ${quoteIdentifier(table.tablename)}`;
   const orderBy = keys.length === 0
     ? ''
     : ` ORDER BY ${keys.map((key) => quoteIdentifier(key)).join(', ')}`;
   const cursorName = `debezium_snapshot_${tableIndex}_${randomUUID().replaceAll('-', '')}`;
   const quotedCursor = quoteIdentifier(cursorName);
   await client.query(
-    `DECLARE ${quotedCursor} NO SCROLL CURSOR FOR SELECT ${columns} FROM ${inheritanceScope}${qualifiedTable}${filter}${orderBy}`,
+    `DECLARE ${quotedCursor} NO SCROLL CURSOR FOR SELECT ${columns} FROM ${rowSource}${filter}${orderBy}`,
   );
 
   let rowsCopied = 0;
   let lastLoggedRows = 0;
   let lastLoggedAt = Date.now();
   try {
-    let typeMappings: PostgresTypeMappings | null = null;
+    let factory: SnapshotRecordFactory | null = null;
     while (true) {
       if (signal?.aborted) throw signal.reason ?? new Error('Capture was stopped');
       const fetched = await client.query<unknown[]>({
@@ -1016,50 +1076,75 @@ async function snapshotTable(
       });
       throwIfAborted(signal);
       if (fetched.rows.length === 0) break;
-      const batchRows = fetched.rows.length;
-      if (publishedColumns.length > 0) {
-        typeMappings ??= await loadPostgresTypeMappings(
+      const fields = publishedColumns.length === 0 ? [] : fetched.fields;
+      factory ??= createSnapshotRecordFactory(
+        options,
+        table,
+        messageKeyColumnsFor(options, table.schemaname, table.tablename, publishedColumns) ?? keys,
+        columnMatcher,
+        fields,
+        await loadPostgresTableDescription(
           client,
-          fetched.fields.map((field) => field.dataTypeID),
-        );
-      }
-      throwIfAborted(signal);
-      const records = fetched.rows.map((values) => {
-        const row = publishedColumns.length === 0
-          ? Object.create(null) as JsonObject
-          : snapshotRow(
-            fetched.fields,
-            values,
-            typeMappings!,
-            options.hstoreHandlingMode,
-            options.binaryHandlingMode,
-            options.intervalHandlingMode,
-            options.decimalHandlingMode,
-            options.moneyFractionDigits,
-          );
-        return snapshotRecord(
           options,
-          table,
-          keys,
-          row,
-          sourceFor(table.schemaname, table.tablename),
-          columnMatcher,
-          fetched.fields,
-          typeMappings ?? EMPTY_POSTGRES_TYPE_MAPPINGS,
-        );
-      });
-      await sink.writeBatch(records);
-      rowsCopied += batchRows;
+          table.schemaname,
+          table.tablename,
+          fields.map((field) => field.dataTypeID),
+        ),
+      );
+      throwIfAborted(signal);
+      const { row, record } = factory;
+      await writer.write(fetched.rows.map((values) => record(row(values), source)));
+      rowsCopied += fetched.rows.length;
       if (rowsCopied - lastLoggedRows >= 10_000 || Date.now() - lastLoggedAt >= 60_000) {
         onProgress?.(rowsCopied);
         lastLoggedRows = rowsCopied;
         lastLoggedAt = Date.now();
       }
     }
+    writer.endTable();
   } finally {
     await client.query(`CLOSE ${quotedCursor}`).catch(() => undefined);
   }
   return rowsCopied;
+}
+
+/**
+ * Writes snapshot records with their position in the snapshot. Whether a record is the last one is only known
+ * once the next read comes back, so one record is always held back.
+ */
+class SnapshotRecordWriter {
+  private pending: ChangeRecord | null = null;
+  private nextMarker: PostgresSnapshotMarker = 'first';
+
+  constructor(private readonly sink: ChangeEventSink) {}
+
+  async write(records: readonly ChangeRecord[]): Promise<void> {
+    const ready: ChangeRecord[] = [];
+    for (const record of records) {
+      if (this.pending !== null) ready.push(this.pending);
+      setPostgresSnapshotMarker(record, this.nextMarker);
+      this.nextMarker = 'true';
+      this.pending = record;
+    }
+    if (ready.length > 0) await this.sink.writeBatch(ready);
+  }
+
+  endTable(): void {
+    // An empty table leaves the marker of the row before it alone, and Debezium keeps `first` on a one-row table.
+    if (this.nextMarker !== 'true') return;
+    this.nextMarker = 'first_in_data_collection';
+    if (this.pending !== null && getPostgresSnapshotMarker(this.pending) !== 'first') {
+      setPostgresSnapshotMarker(this.pending, 'last_in_data_collection');
+    }
+  }
+
+  async endSnapshot(): Promise<void> {
+    if (this.pending === null) return;
+    const last = this.pending;
+    this.pending = null;
+    setPostgresSnapshotMarker(last, 'last');
+    await this.sink.writeBatch([last]);
+  }
 }
 
 interface AbortableClient {
@@ -1144,7 +1229,12 @@ export async function loadPostgresTypeMappings(
          LEFT JOIN pg_catalog.pg_extension AS e ON e.oid = d.refobjid
      )
      SELECT oid, typelem, typbasetype, typtypmod, typcategory, typdelim, typname, extension_name,
-            range_type_oid, range_subtype_oid, multirange_type_oid
+            range_type_oid, range_subtype_oid, multirange_type_oid,
+            CASE WHEN typcategory = 'E' AND typbasetype = 0 THEN (
+              SELECT json_agg(enum.enumlabel ORDER BY enum.enumsortorder)
+                FROM pg_catalog.pg_enum AS enum
+               WHERE enum.enumtypid = type_tree.oid
+            ) END::text AS enum_labels
        FROM type_tree`,
     [uniqueTypeOids],
   );
@@ -1161,6 +1251,7 @@ export async function loadPostgresTypeMappings(
   const rangeSubtypeTypeOids = new Map<number, number>();
   const multirangeRangeTypeOids = new Map<number, number>();
   const enumTypeOids = new Set<number>();
+  const enumLabels = new Map<number, readonly string[]>();
   for (const row of result.rows) {
     typeNames.set(row.oid, row.typname);
     if (row.typcategory === 'A' && row.typelem !== 0) {
@@ -1192,7 +1283,11 @@ export async function loadPostgresTypeMappings(
     ) {
       postgisTypeOids.set(row.oid, row.typname);
     }
-    if (row.typcategory === 'E') enumTypeOids.add(row.oid);
+    // Domains over enums share the enum category, but only the enum itself has labels.
+    if (row.typcategory === 'E' && row.typbasetype === 0) {
+      enumTypeOids.add(row.oid);
+      if (row.enum_labels !== null) enumLabels.set(row.oid, JSON.parse(row.enum_labels) as string[]);
+    }
   }
   const mappings: PostgresTypeMappings = {
     arrayElementTypeOids,
@@ -1208,6 +1303,7 @@ export async function loadPostgresTypeMappings(
     rangeSubtypeTypeOids,
     multirangeRangeTypeOids,
     enumTypeOids,
+    enumLabels,
   };
   if (!result.rows.some((row) => row.oid === 790)) return mappings;
   const moneySettings = await client.query<{ lc_monetary: string; money_scale: number }>(
@@ -1218,6 +1314,48 @@ export async function loadPostgresTypeMappings(
   return settings === undefined
     ? mappings
     : { ...mappings, lcMonetary: settings.lc_monetary, moneyScale: Number(settings.money_scale) };
+}
+
+/** Reads the types, nullability and defaults of a table, which query results and pgoutput carry only in part. */
+export async function loadPostgresTableDescription(
+  client: Client,
+  options: NormalizedPostgresConnectorOptions,
+  schema: string,
+  table: string,
+  typeOids: readonly number[] = [],
+): Promise<PostgresTableDescription> {
+  const result = await client.query<PostgresColumnDetailsRow>(
+    `SELECT a.attname::text AS name, a.atttypid AS type_oid, a.atttypmod AS type_mod,
+            NOT (a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS optional,
+            pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_expression
+       FROM pg_catalog.pg_class AS c
+       JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+       JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid
+       JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid
+       LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = c.oid AND d.adnum = a.attnum
+      WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped`,
+    [schema, table],
+  );
+  const typeMappings = await loadPostgresTypeMappings(
+    client,
+    [...typeOids, ...result.rows.map((column) => column.type_oid)],
+  );
+  return {
+    typeMappings,
+    columns: new Map(result.rows.map((column) => [column.name, {
+      nativeType: column.type_oid,
+      nativeTypeModifier: column.type_mod,
+      optional: column.optional,
+      // A default on a nullable column would let consumers read a stored NULL as the default.
+      ...(column.optional ? { hasDefaultValue: false } : postgresColumnDefault(
+        column.default_expression,
+        column.type_oid,
+        column.type_mod,
+        typeMappings,
+        options,
+      )),
+    }])),
+  };
 }
 
 export async function loadPublicationPostgresTypeMappings(
@@ -1261,43 +1399,78 @@ export function createPostgresSnapshotTypeOverrides(): TypeOverrides {
   return overrides;
 }
 
-function snapshotRow(
+/** Turns the raw rows of one table into change records. */
+interface SnapshotRecordFactory {
+  row(values: readonly unknown[]): JsonObject;
+  record(row: JsonObject, source: PostgresSourceMetadata): ChangeRecord;
+}
+
+function createSnapshotRecordFactory(
+  options: NormalizedPostgresConnectorOptions,
+  table: PublicationTable,
+  keyColumns: readonly string[],
+  columnMatcher: PostgresColumnMatcher,
   fields: readonly FieldDef[],
-  values: readonly unknown[],
-  typeMappings: PostgresTypeMappings,
-  hstoreHandlingMode: NormalizedPostgresConnectorOptions['hstoreHandlingMode'],
-  binaryHandlingMode: NormalizedPostgresConnectorOptions['binaryHandlingMode'],
-  intervalHandlingMode: NormalizedPostgresConnectorOptions['intervalHandlingMode'],
-  decimalHandlingMode: NormalizedPostgresConnectorOptions['decimalHandlingMode'],
-  moneyFractionDigits: NormalizedPostgresConnectorOptions['moneyFractionDigits'],
-): JsonObject {
-  const row = Object.create(null) as JsonObject;
-  for (let index = 0; index < fields.length; index++) {
-    const field = fields[index];
-    if (field === undefined) continue;
-    const value = values[index];
-    const parsedValue = typeof value === 'string'
-      ? parsePostgresTextValue(
-        field.dataTypeID,
-        field.dataTypeModifier,
-        value,
-        optionalPg.types.getTypeParser(field.dataTypeID, 'text'),
-        typeMappings,
-        hstoreHandlingMode,
-        binaryHandlingMode,
-        intervalHandlingMode,
-        decimalHandlingMode,
-        moneyFractionDigits,
-      )
-      : value;
-    row[field.name] = representPostgresBinaryValue(
-      field.dataTypeID,
-      parsedValue,
-      typeMappings,
-      binaryHandlingMode,
-    );
-  }
-  return row;
+  description: PostgresTableDescription,
+): SnapshotRecordFactory {
+  const { typeMappings } = description;
+  const columns = fields.map((field) => ({
+    name: field.name,
+    typeOid: field.dataTypeID,
+    parse: createPostgresTextParser(field.dataTypeID, field.dataTypeModifier, typeMappings, options),
+  }));
+  const collection = dataCollectionId({
+    identifier: collectionName(table.schemaname, table.tablename),
+    catalog: options.connection.database,
+    schema: table.schemaname,
+    table: table.tablename,
+  });
+  const topic = options.topicNamingStrategy.dataChangeTopic(collection);
+  const schemaMetadata = createPostgresRecordSchemaMetadata(
+    describePostgresColumns(fields.map((field) => {
+      // Query results name the base type of a domain, whereas pgoutput names the domain itself.
+      const details = description.columns.get(field.name);
+      return {
+        name: field.name,
+        type: details?.nativeType ?? field.dataTypeID,
+        modifier: details?.nativeTypeModifier ?? field.dataTypeModifier,
+      };
+    }), description),
+    keyColumns,
+    table.schemaname,
+    table.tablename,
+    columnMatcher,
+    typeMappings,
+  );
+  return {
+    row: (values) => {
+      const row = Object.create(null) as JsonObject;
+      for (let index = 0; index < columns.length; index++) {
+        const column = columns[index]!;
+        const value = values[index];
+        row[column.name] = typeof value === 'string'
+          ? column.parse(value)
+          : representPostgresBinaryValue(column.typeOid, value, typeMappings, options.binaryHandlingMode);
+      }
+      return row;
+    },
+    record: (row, source) => {
+      const processedTimestamp = processingTimestamp();
+      return attachChangeRecordSchemaMetadata({
+        topic,
+        key: rowKey(row, keyColumns),
+        value: {
+          before: null,
+          after: filterPostgresRow(row, table.schemaname, table.tablename, columnMatcher),
+          source,
+          op: 'r' as const,
+          ts_ms: processedTimestamp.ts_ms,
+          ts_us: processedTimestamp.ts_us,
+          ts_ns: processedTimestamp.ts_ns,
+        },
+      }, schemaMetadata, collection);
+    },
+  };
 }
 
 async function preferredTableKeyColumns(
@@ -1471,34 +1644,28 @@ export async function readIncrementalSnapshotPage(
     values,
     rowMode: 'array',
   });
-  const typeMappings = result.rows.length === 0
-    ? EMPTY_POSTGRES_TYPE_MAPPINGS
-    : await loadPostgresTypeMappings(client, result.fields.map((field) => field.dataTypeID));
-  const rows = result.rows.map((valuesRow) => snapshotRow(
+  if (result.rows.length === 0) return Object.freeze({ rows: [], keys: [], records: [] });
+  const factory = createSnapshotRecordFactory(
+    options,
+    table,
+    messageKeyColumnsFor(options, table.schemaname, table.tablename, publishedColumns) ?? keyColumns,
+    columnMatcher,
     result.fields,
-    valuesRow,
-    typeMappings,
-    options.hstoreHandlingMode,
-    options.binaryHandlingMode,
-    options.intervalHandlingMode,
-    options.decimalHandlingMode,
-    options.moneyFractionDigits,
-  ));
+    await loadPostgresTableDescription(
+      client,
+      options,
+      table.schemaname,
+      table.tablename,
+      result.fields.map((field) => field.dataTypeID),
+    ),
+  );
+  const rows = result.rows.map((valuesRow) => factory.row(valuesRow));
   const keyIndexes = keyColumns.map((column) => result.fields.findIndex((field) => field.name === column));
   if (keyIndexes.some((index) => index < 0)) {
     throw new SourceError(`PostgreSQL incremental snapshot result is missing a key column for '${table.schemaname}.${table.tablename}'`);
   }
   const keys = result.rows.map((valuesRow) => Object.freeze(keyIndexes.map((index) => valuesRow[index])));
-  const records = rows.map((row) => snapshotRecord(
-    options,
-    table,
-    keyColumns,
-    row,
-    source,
-    columnMatcher,
-    result.fields,
-    typeMappings,
-  ));
+  const records = rows.map((row) => factory.record(row, source));
   return Object.freeze({ rows: Object.freeze(rows), keys: Object.freeze(keys), records: Object.freeze(records) });
 }
 
@@ -1606,7 +1773,7 @@ export async function loadPublicationTableKeys(
       [options.publicationName],
     );
     const tableKeys = new Map<string, readonly string[]>();
-    const matchesTable = createPostgresTableMatcher(options.tableIncludeList, options.tableExcludeList);
+    const matchesTable = createPostgresTableMatcher(options);
     for (const table of publication.rows) {
       if (!matchesTable(table.schemaname, table.tablename)) continue;
       const publishedKeys = await loadTableKeyColumns(
@@ -1640,53 +1807,6 @@ function tableIdentity(schema: string, table: string): string {
   return JSON.stringify([schema, table]);
 }
 
-function snapshotRecord(
-  options: NormalizedPostgresConnectorOptions,
-  table: PublicationTable,
-  keyColumns: readonly string[],
-  row: JsonObject,
-  source: PostgresSourceMetadata,
-  columnMatcher: PostgresColumnMatcher,
-  fields: readonly FieldDef[],
-  typeMappings: PostgresTypeMappings,
-): ChangeRecord {
-  const key = rowKey(row, keyColumns);
-  const after = filterPostgresRow(row, table.schemaname, table.tablename, columnMatcher);
-  const processedTimestamp = processingTimestamp();
-  const value = {
-    before: null,
-    after,
-    source,
-    op: 'r' as const,
-    ts_ms: processedTimestamp.ts_ms,
-    ts_us: processedTimestamp.ts_us,
-    ts_ns: processedTimestamp.ts_ns,
-  };
-  const collection = dataCollectionId({
-    identifier: collectionName(table.schemaname, table.tablename),
-    catalog: options.connection.database,
-    schema: table.schemaname,
-    table: table.tablename,
-  });
-  return attachChangeRecordSchemaMetadata({
-    topic: options.topicNamingStrategy.dataChangeTopic(collection),
-    key,
-    value,
-  }, createPostgresRecordSchemaMetadata(
-      fields.map((field) => ({
-        name: field.name,
-        nativeType: field.dataTypeID,
-        nativeTypeModifier: field.dataTypeModifier,
-        ...postgresLogicalTypeMetadata(field.dataTypeID, typeMappings),
-      })),
-      keyColumns,
-      table.schemaname,
-      table.tablename,
-      columnMatcher,
-      typeMappings,
-    ), collection);
-}
-
 export function rowKey(row: JsonObject, columns: readonly string[]): JsonObject | null {
   if (columns.length === 0) return null;
   const key = Object.create(null) as JsonObject;
@@ -1699,6 +1819,12 @@ export function rowKey(row: JsonObject, columns: readonly string[]): JsonObject 
   return key;
 }
 
+/** Carries the SQLSTATE PostgreSQL uses for a slot in use, so it is retried like the server's own error. */
+function replicationSlotInUseError(slotName: string): SourceError {
+  const message = `Replication slot ${slotName} is active on another connection`;
+  return new SourceError(message, { cause: Object.assign(new Error(message), { code: '55006' }) });
+}
+
 export async function dropReplicationSlot(options: NormalizedPostgresConnectorOptions): Promise<void> {
   const client = new optionalPg.Client(createPgClientConfig(options.connection));
   try {
@@ -1708,7 +1834,7 @@ export async function dropReplicationSlot(options: NormalizedPostgresConnectorOp
     if (slot === null) return;
     assertReplicationSlotMatchesConnector(slot, options);
     if (slot.active) {
-      throw new SourceError(`Replication slot ${options.slotName} is active on another connection`);
+      throw replicationSlotInUseError(options.slotName);
     }
     await client.query('SELECT pg_drop_replication_slot($1)', [options.slotName]);
   } catch (error) {
@@ -1717,10 +1843,6 @@ export async function dropReplicationSlot(options: NormalizedPostgresConnectorOp
   } finally {
     await client.end().catch(() => undefined);
   }
-}
-
-export async function replicationSlotExists(options: NormalizedPostgresConnectorOptions): Promise<boolean> {
-  return await readReplicationSlot(options) !== null;
 }
 
 export async function replicationSlotMatchesConnector(
@@ -1736,7 +1858,7 @@ export async function replicationSlotMatchesConnector(
     );
   }
   if (slot.active) {
-    throw new SourceError(`Replication slot ${options.slotName} is active on another connection`);
+    throw replicationSlotInUseError(options.slotName);
   }
   return true;
 }
@@ -1751,7 +1873,7 @@ export async function replicationSlotResumeState(
   assertReplicationSlotMatchesConnector(slot, options);
   assertReplicationSlotFailoverEnabled(slot, options);
   if (slot.active) {
-    throw new SourceError(`Replication slot ${options.slotName} is active on another connection`);
+    throw replicationSlotInUseError(options.slotName);
   }
   if (checkpointLsn !== null && slot.wal_status === 'lost') {
     return { state: 'unavailable', reason: 'wal-lost' };

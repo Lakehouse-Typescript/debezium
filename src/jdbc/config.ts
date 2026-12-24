@@ -1,7 +1,9 @@
 import { ConfigDefinition, ConfigValidators, type ConfigValue } from '../config/configuration.js';
 import { ConfigurationError } from '../core/errors.js';
+import { isTimeZone } from './values.js';
 
 export type JdbcInsertMode = 'insert' | 'upsert' | 'update';
+export type JdbcSchemaEvolution = 'none' | 'basic';
 export type JdbcPrimaryKeyMode = 'none' | 'kafka' | 'record_key' | 'record_value' | 'record_header';
 
 export interface JdbcFieldSelector {
@@ -24,6 +26,10 @@ export interface NormalizedJdbcSinkOptions {
   readonly collectionNameFormat: string;
   readonly collectionTableFormat: string;
   readonly batchSize: number;
+  readonly schemaEvolution: JdbcSchemaEvolution;
+  readonly timeZone: string;
+  readonly flushMaxRetries: number;
+  readonly flushRetryDelayMs: number;
 }
 
 export const jdbcSinkConfigDefinition = new ConfigDefinition([
@@ -67,6 +73,23 @@ export const jdbcSinkConfigDefinition = new ConfigDefinition([
     documentation: 'Target table name pattern. Supports ${topic}, ${schema}, and ${table}.',
   },
   { name: 'batch.size', type: 'int', defaultValue: 500, importance: 'low', documentation: 'Maximum records processed in one sink batch.' },
+  {
+    name: 'schema.evolution', type: 'string', defaultValue: 'none', importance: 'medium', allowedValues: ['none', 'basic'],
+    documentation: 'With basic, create missing target tables and add missing columns. Supported for PostgreSQL and MySQL targets.',
+  },
+  {
+    name: 'use.time.zone', type: 'string', defaultValue: 'UTC', importance: 'medium',
+    documentation: 'Time zone used when a zoned value is written to a column without a time zone.',
+    validator: (value) => typeof value === 'string' && isTimeZone(value) ? undefined : 'Must be a valid time zone',
+  },
+  {
+    name: 'flush.max.retries', type: 'int', defaultValue: 5, importance: 'low', validator: ConfigValidators.range({ min: 0 }),
+    documentation: 'Maximum retries after a transient database error such as a deadlock or a lost connection.',
+  },
+  {
+    name: 'flush.retry.delay.ms', type: 'int', defaultValue: 1000, importance: 'low', validator: ConfigValidators.range({ min: 0 }),
+    documentation: 'Milliseconds to wait before each retry.',
+  },
 ], { componentName: 'JDBC sink connector' });
 
 export function normalizeJdbcSinkOptions(input: Readonly<Record<string, string>>): NormalizedJdbcSinkOptions {
@@ -110,6 +133,10 @@ export function normalizeJdbcSinkOptions(input: Readonly<Record<string, string>>
     collectionNameFormat: parsed.getString('collection.name.format') ?? '${topic}',
     collectionTableFormat: parsed.getString('collection.table.format') ?? '${table}',
     batchSize,
+    schemaEvolution: parsed.getString('schema.evolution') === 'basic' ? 'basic' : 'none',
+    timeZone: parsed.getString('use.time.zone') ?? 'UTC',
+    flushMaxRetries: parsed.getInt('flush.max.retries') ?? 5,
+    flushRetryDelayMs: parsed.getInt('flush.retry.delay.ms') ?? 1000,
   });
 }
 

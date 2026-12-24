@@ -4,9 +4,11 @@ Use the worker to run source and sink connectors as managed tasks. It provides a
 
 ## Built-in connectors
 
-`createBuiltInConnectorRegistry()` includes PostgreSQL, MySQL, MariaDB, MongoDB, Oracle, and SQL Server source connectors. It also includes JDBC, MongoDB, and Elasticsearch sinks. Register your own connector plugins alongside these built-ins.
+`createBuiltInConnectorRegistry()` includes PostgreSQL, MySQL, MariaDB, SQLite, CockroachDB, MongoDB, Oracle, and SQL Server source connectors. It also includes JDBC, MongoDB, and Elasticsearch sinks. Register your own connector plugins alongside these built-ins.
 
 The worker can manage several connectors at once. It regenerates task settings when a connector requests reconfiguration and keeps the connector's saved offsets.
+
+A source connector that starts with an option it does not know prints a `DEBEZIUM_UNUSED_OPTIONS` warning that names it, which helps to find spelling mistakes and unsupported Debezium options.
 
 ## REST API
 
@@ -60,6 +62,8 @@ Reference provider values in connector settings with expressions such as `${file
 
 ## Error handling and transformations
 
-Source and sink workers support Kafka Connect's transformation error settings, including retries, error tolerance, logs, and dead-letter queues. Supply an error reporter to connect these reports to your logging and Kafka setup.
+Source and sink workers support Kafka Connect's transformation error settings, including retries, error tolerance, logs, and dead-letter queues. Supply an error reporter to connect these reports to your logging and Kafka setup. The settings also cover errors in key, value, and header converters.
+
+A sink connector whose consumer group has no committed offsets starts at the beginning of its topics, as in Kafka Connect. Set `fromBeginning: false` on the record source to start with new records only.
 
 See the [transformation guide](transformations.md) for transformation and predicate configuration.

@@ -1,4 +1,5 @@
 import { ConnectDataError, Schema, Struct } from '../connect/data.js';
+import { civilDate, floorDivide, parseZonedTimestamp } from '../jdbc/values.js';
 
 export interface ConvertedNeo4jValue {
   readonly schema: Schema;
@@ -92,30 +93,28 @@ export function requiredSchema(schema: Schema): Schema {
 
 function epochDay(value: string | null): number | null {
   if (value === null) return null;
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new ConnectDataError(`Invalid Neo4j local date ${value}`);
-  const millis = Date.parse(`${value}T00:00:00.000Z`);
-  if (!Number.isFinite(millis) || new Date(millis).toISOString().slice(0, 10) !== value) {
+  const midnight = parseZonedTimestamp(`${value}T00:00:00Z`);
+  const days = midnight === null ? null : midnight / 86_400_000_000_000n;
+  if (days === null || !value.endsWith(civilDate(days).slice(1).map((part) => `-${part.toString().padStart(2, '0')}`).join(''))) {
     throw new ConnectDataError(`Invalid Neo4j local date ${value}`);
   }
-  return millis / 86_400_000;
+  return Number(days);
 }
 
 function epochMillis(value: string | null): bigint | null {
   if (value === null) return null;
-  const local = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
-  if (!local.test(value)) throw new ConnectDataError(`Invalid Neo4j local datetime ${value}`);
-  const millis = Date.parse(`${value}Z`);
-  if (!Number.isFinite(millis)) throw new ConnectDataError(`Invalid Neo4j local datetime ${value}`);
-  return BigInt(millis);
+  const nanoseconds = parseZonedTimestamp(`${value}Z`);
+  if (nanoseconds === null) throw new ConnectDataError(`Invalid Neo4j local datetime ${value}`);
+  return floorDivide(nanoseconds, 1_000_000n);
 }
 
 function microOfDay(value: string | null): bigint | null {
   if (value === null) return null;
-  const match = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?$/.exec(value);
+  const match = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?$/.exec(value);
   if (match === null) throw new ConnectDataError(`Invalid Neo4j local time ${value}`);
   const hours = Number(match[1]);
   const minutes = Number(match[2]);
-  const seconds = Number(match[3]);
+  const seconds = Number(match[3] ?? 0);
   if (hours > 23 || minutes > 59 || seconds > 59) throw new ConnectDataError(`Invalid Neo4j local time ${value}`);
   const fraction = BigInt((match[4] ?? '').padEnd(9, '0')) / 1_000n;
   return BigInt(hours * 3_600 + minutes * 60 + seconds) * 1_000_000n + fraction;
@@ -141,8 +140,9 @@ function durationToIso(value: Struct | null): string | null {
 
 function durationTimePart(totalNanos: bigint): string {
   if (totalNanos === 0n) return 'T0S';
-  const negative = totalNanos < 0n;
-  let remaining = negative ? -totalNanos : totalNanos;
+  // Like java.time.Duration, every component carries the sign.
+  const sign = totalNanos < 0n ? '-' : '';
+  let remaining = totalNanos < 0n ? -totalNanos : totalNanos;
   const hours = remaining / 3_600_000_000_000n;
   remaining %= 3_600_000_000_000n;
   const minutes = remaining / 60_000_000_000n;
@@ -150,13 +150,13 @@ function durationTimePart(totalNanos: bigint): string {
   const seconds = remaining / 1_000_000_000n;
   const nanos = remaining % 1_000_000_000n;
   let parts = 'T';
-  if (hours !== 0n) parts += `${hours}H`;
-  if (minutes !== 0n) parts += `${minutes}M`;
+  if (hours !== 0n) parts += `${sign}${hours}H`;
+  if (minutes !== 0n) parts += `${sign}${minutes}M`;
   if (seconds !== 0n || nanos !== 0n || (hours === 0n && minutes === 0n)) {
     const fraction = nanos === 0n ? '' : `.${nanos.toString().padStart(9, '0').replace(/0+$/, '')}`;
-    parts += `${seconds === 0n && negative ? '-0' : seconds}${fraction}S`;
+    parts += `${sign}${seconds}${fraction}S`;
   }
-  return negative && (hours !== 0n || minutes !== 0n) ? `-${parts}` : parts;
+  return parts;
 }
 
 function pointToMap(value: Struct | null): Record<string, unknown> | null {

@@ -14,6 +14,7 @@ import { PostgresConnectRecordBuilder } from './connect-record.js';
 import { ConnectPostgresOffsetStore } from './connect-offset-store.js';
 import { ColumnMappers } from '../relational/column-mappers.js';
 import { CustomConverterFactoryRegistry, CustomConverterRegistry } from '../relational/custom-converters.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
 
 export class PostgresSourceConnector implements SourceConnector {
   readonly options: ReturnType<typeof normalizePostgresOptions>;
@@ -61,7 +62,7 @@ export class PostgresSourceConnector implements SourceConnector {
   }
 
   version(): string {
-    return '0.1.0';
+    return DEBEZIUM_VERSION;
   }
 
   taskFactory(): { create(): SourceTask } {

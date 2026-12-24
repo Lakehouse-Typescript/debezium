@@ -254,7 +254,7 @@ export function normalizeOracleOptions(options: OracleConnectorOptions): Normali
     decimalHandlingMode,
     logMiningPollIntervalMs: nonNegativeInteger(options.logMiningPollIntervalMs, 1_000, 'logMiningPollIntervalMs'),
     maxBufferedTransactions: positiveInteger(options.maxBufferedTransactions, 8, 'maxBufferedTransactions'),
-    maxTransactionEvents: positiveInteger(options.maxTransactionEvents, 100_000, 'maxTransactionEvents'),
+    maxTransactionEvents: positiveInteger(options.maxTransactionEvents, Number.MAX_SAFE_INTEGER, 'maxTransactionEvents'),
     provideTransactionMetadata: options.provideTransactionMetadata ?? false,
     signalDataCollection,
     incrementalSnapshotChunkSize,

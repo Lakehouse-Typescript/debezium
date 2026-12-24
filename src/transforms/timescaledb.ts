@@ -209,6 +209,10 @@ export class TimescaleDb<R extends ConnectRecord<R>> implements Transformation<R
   private async databaseClient(): Promise<Client> {
     if (this.client !== null) return this.client;
     const client = new optionalPg.Client(this.clientConfig ?? {});
+    // The connection is idle between metadata queries, and losing it then must not end the process.
+    client.on('error', () => {
+      if (this.client === client) this.client = null;
+    });
     await client.connect();
     this.client = client;
     return client;

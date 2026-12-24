@@ -42,6 +42,8 @@ export class IncrementalSnapshotContext<T = string> {
   private readonly decodeKeys: (value: string) => readonly unknown[] | null;
   private readonly cloneKeys: (keys: readonly unknown[] | null) => readonly unknown[] | null;
   private readonly collectionsToStop: string[] = [];
+  /** The queued tables that a stop request matched when it arrived, so that it does not stop later requests. */
+  private readonly stoppedCollections = new Set<IncrementalSnapshotDataCollection<T>>();
   private paused = false;
   private windowOpened = false;
   private chunkEndPosition: readonly unknown[] | null = null;
@@ -87,6 +89,11 @@ export class IncrementalSnapshotContext<T = string> {
 
   get deduplicationNeeded(): boolean {
     return this.windowOpened;
+  }
+
+  /** Whether the current table has not delivered any row yet, also not before a restart. */
+  get beforeFirstRow(): boolean {
+    return this.chunkEndPosition === null && this.lastEventKeySent === null;
   }
 
   get nonInitialChunk(): boolean {
@@ -143,9 +150,9 @@ export class IncrementalSnapshotContext<T = string> {
         surrogateKey,
         correlationId: correlationId.length === 0 ? null : correlationId,
       });
-      this.collections.push(collection);
       added.push(collection);
     }
+    this.collections.push(...added);
     this.correlationIdValue = correlationId.length === 0 ? null : correlationId;
     return Object.freeze(added);
   }
@@ -201,18 +208,41 @@ export class IncrementalSnapshotContext<T = string> {
     this.totalRowsValue = totalRows;
   }
 
-  requestSnapshotStop(dataCollectionIds: readonly string[] | null): void {
+  /** Marks the matching tables. Offsets leave them out from now on; the open chunk ends before they are removed. */
+  requestSnapshotStop(
+    dataCollectionIds: readonly string[] | null,
+    matches: (pattern: string, identifier: string) => boolean = matchesPattern,
+  ): void {
     if (!this.snapshotRunning) return;
-    if (dataCollectionIds === null || dataCollectionIds.length === 0) this.collectionsToStop.push('.*');
-    else this.collectionsToStop.push(...dataCollectionIds);
+    const patterns = dataCollectionIds === null || dataCollectionIds.length === 0 ? ['.*'] : dataCollectionIds;
+    this.collectionsToStop.push(...patterns);
+    for (const collection of this.collections) {
+      if (patterns.some((pattern) => matches(pattern, collection.identifier))) this.stoppedCollections.add(collection);
+    }
   }
 
   getDataCollectionsToStop(): readonly string[] {
     return Object.freeze(this.collectionsToStop.splice(0));
   }
 
+  /** Removes the tables that stop requests matched. */
+  applySnapshotStops(): void {
+    for (const collection of this.stoppedCollections) {
+      const index = this.collections.indexOf(collection);
+      if (index === 0) this.nextDataCollection();
+      else if (index > 0) this.collections.splice(index, 1);
+    }
+    this.stoppedCollections.clear();
+    this.collectionsToStop.length = 0;
+  }
+
   removeDataCollectionFromSnapshot(identifier: string): boolean {
     const before = this.collections.length;
+    if (this.collections[0]?.identifier === identifier) {
+      // The next collection starts at its own first key.
+      this.resetChunk();
+      this.totalRowsValue = null;
+    }
     for (let index = this.collections.length - 1; index >= 0; index--) {
       if (this.collections[index]!.identifier === identifier) this.collections.splice(index, 1);
     }
@@ -229,13 +259,15 @@ export class IncrementalSnapshotContext<T = string> {
   }
 
   store(offset: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
-    if (!this.snapshotRunning) return offset;
+    const collections = this.collections.filter((collection) => !this.stoppedCollections.has(collection));
+    if (collections.length === 0) return offset;
+    const started = collections[0] === this.collections[0];
     const stored: Record<string, unknown> = { ...offset };
-    stored[INCREMENTAL_SNAPSHOT_OFFSET_KEYS.primaryKey] = this.encodeKeys(this.lastEventKeySent);
-    stored[INCREMENTAL_SNAPSHOT_OFFSET_KEYS.maximumKey] = this.encodeKeys(this.maximumKeyValue);
-    if (this.totalRowsValue === null) delete stored[INCREMENTAL_SNAPSHOT_OFFSET_KEYS.totalRows];
+    stored[INCREMENTAL_SNAPSHOT_OFFSET_KEYS.primaryKey] = this.encodeKeys(started ? this.lastEventKeySent : null);
+    stored[INCREMENTAL_SNAPSHOT_OFFSET_KEYS.maximumKey] = this.encodeKeys(started ? this.maximumKeyValue : null);
+    if (this.totalRowsValue === null || !started) delete stored[INCREMENTAL_SNAPSHOT_OFFSET_KEYS.totalRows];
     else stored[INCREMENTAL_SNAPSHOT_OFFSET_KEYS.totalRows] = String(this.totalRowsValue);
-    stored[INCREMENTAL_SNAPSHOT_OFFSET_KEYS.collections] = JSON.stringify(this.collections.map((collection) => ({
+    stored[INCREMENTAL_SNAPSHOT_OFFSET_KEYS.collections] = JSON.stringify(collections.map((collection) => ({
       [INCREMENTAL_SNAPSHOT_OFFSET_KEYS.collectionId]: collection.identifier,
       [INCREMENTAL_SNAPSHOT_OFFSET_KEYS.additionalCondition]: collection.additionalCondition || null,
       [INCREMENTAL_SNAPSHOT_OFFSET_KEYS.surrogateKey]: collection.surrogateKey || null,
@@ -250,10 +282,12 @@ export class IncrementalSnapshotContext<T = string> {
     this.resetChunk();
     this.collections.length = 0;
     this.collectionsToStop.length = 0;
+    this.stoppedCollections.clear();
     const primaryKey = offset[INCREMENTAL_SNAPSHOT_OFFSET_KEYS.primaryKey];
     this.chunkEndPosition = typeof primaryKey === 'string' ? this.decodeKeys(primaryKey) : null;
     this.chunkStartPosition = this.cloneKeys(this.chunkEndPosition);
-    this.lastEventKeySent = null;
+    // Offsets stored before the next row must still name the last one, or another restart would begin the table again.
+    this.lastEventKeySent = this.cloneKeys(this.chunkEndPosition);
     const maximumKey = offset[INCREMENTAL_SNAPSHOT_OFFSET_KEYS.maximumKey];
     this.maximumKeyValue = typeof maximumKey === 'string' ? this.decodeKeys(maximumKey) : null;
     const totalRows = offset[INCREMENTAL_SNAPSHOT_OFFSET_KEYS.totalRows];

@@ -3,11 +3,12 @@ import { randomBytes } from 'node:crypto';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
-import { EngineOffsetCommitStore, MemoryOffsetStore, MemorySourceOffsetStore, PostgresSourceConnector, SourceWorker } from '../dist/index.js';
+import { EngineOffsetCommitStore, MemoryOffsetStore, PostgresSourceConnector, SourceWorker } from '../dist/index.js';
 import { ConnectPostgresOffsetStore } from '../dist/postgres/connect-offset-store.js';
 import { normalizePostgresOptions } from '../dist/postgres/config.js';
 import { preparePublication } from '../dist/postgres/snapshot.js';
 import { lsnToBigInt } from '../dist/postgres/protocol.js';
+import { StoredOffsetStore } from '../scripts/fixtures/stored-offsets.mjs';
 
 const host = process.env.DEBEZIUM_TEST_POSTGRES_HOST;
 const connection = {
@@ -70,7 +71,7 @@ test('PostgreSQL snapshots, streams concurrent changes, and resumes from its che
   const publication = `dbz_pub_${suffix},'quote`;
   const admin = new pg.Client({ ...connection, connectionTimeoutMillis: 5000 });
   const checkpoints = new MemoryOffsetStore();
-  const offsets = new MemorySourceOffsetStore();
+  const offsets = new StoredOffsetStore();
   let controller;
   let running;
   const received = [];
@@ -195,7 +196,7 @@ test('PostgreSQL replays a partially delivered transaction without advancing its
     tableIncludeList: [`${schema}\\.items`], statusUpdateIntervalMs: 100,
   };
   const admin = new pg.Client({ ...connection, connectionTimeoutMillis: 5000 });
-  const persisted = new MemorySourceOffsetStore();
+  const persisted = new StoredOffsetStore();
   const offsets = new EngineOffsetCommitStore(persisted, { performCommit: () => false });
   const checkpoints = new ConnectPostgresOffsetStore(offsets, normalizePostgresOptions(options), 'source-record-queue:test');
   let controller;

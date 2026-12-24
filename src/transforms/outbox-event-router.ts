@@ -2,7 +2,8 @@ import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition } from '..
 import { Envelope, EnvelopeFieldName, Operation } from '../connect/envelope.js';
 import type { ConnectRecord, RecordHeader } from '../connect/record.js';
 import type { Transformation } from '../connect/transforms.js';
-import { applyJavaRegexReplacement } from './regex-router.js';
+import { expandJsonPayload, type JsonPayloadOptions } from './outbox-json-payload.js';
+import { applyJavaRegexReplacement, compileJavaFullMatch } from './regex-router.js';
 
 type AdditionalFieldPlacement = 'header' | 'envelope' | 'partition';
 type InvalidOperationBehavior = 'warn' | 'error' | 'fatal';
@@ -20,12 +21,13 @@ export class EventRouter<R extends ConnectRecord<R>> implements Transformation<R
   private eventTimestampField: string | null = null;
   private schemaVersionField: string | null = null;
   private routeByField = 'aggregatetype';
-  private routePattern = /(?<routedByValue>.*)/;
+  private routePattern = compileJavaFullMatch('(?<routedByValue>.*)');
   private routeReplacement = 'outbox.event.${routedByValue}';
   private additionalFields: readonly AdditionalField[] = Object.freeze([]);
   private missingFieldBehavior: 'error' | 'ignore' = 'error';
   private invalidOperationBehavior: InvalidOperationBehavior = 'warn';
   private tombstoneOnEmptyPayload = false;
+  private jsonPayload: JsonPayloadOptions | null = null;
 
   constructor(config: Readonly<Record<string, unknown>> = {}) {
     this.configure(config);
@@ -47,6 +49,13 @@ export class EventRouter<R extends ConnectRecord<R>> implements Transformation<R
       'table.op.invalid.behavior');
     this.tombstoneOnEmptyPayload = readBoolean(config['route.tombstone.on.empty.payload'], false,
       'route.tombstone.on.empty.payload');
+    const jsonPayload = Object.freeze({
+      nullBehavior: readEnum(config['table.json.payload.null.behavior'], 'ignore', ['ignore', 'optional_bytes'],
+        'table.json.payload.null.behavior'),
+      emptyArrayBehavior: readEnum(config['table.json.payload.empty.array.behavior'], 'ignore', ['ignore', 'optional_string'],
+        'table.json.payload.empty.array.behavior'),
+    });
+    this.jsonPayload = readBoolean(config['table.expand.json.payload'], false, 'table.expand.json.payload') ? jsonPayload : null;
   }
 
   apply(record: R): R | null {
@@ -73,10 +82,13 @@ export class EventRouter<R extends ConnectRecord<R>> implements Transformation<R
     const payloadField = requireField(event.schema, this.eventPayloadField);
     const idField = requireField(event.schema, this.eventIdField);
     requireField(event.schema, this.routeByField);
-    const payload = event.get(this.eventPayloadField);
+    let payloadSchema = payloadField.schema;
+    let payload = event.get<unknown>(this.eventPayloadField);
+    const expanded = this.jsonPayload !== null && typeof payload === 'string' ? expandJsonPayload(payload, this.jsonPayload) : null;
+    if (expanded !== null) ({ schema: payloadSchema, value: payload } = expanded);
     const routedBy = event.get<unknown>(this.routeByField);
-    if (typeof routedBy !== 'string' || routedBy.length === 0) {
-      throw new ConnectDataError(`EventRouter field ${this.routeByField} must contain a non-empty string`);
+    if (typeof routedBy !== 'string') {
+      throw new ConnectDataError(`EventRouter field ${this.routeByField} must contain a string`);
     }
 
     const eventTimestamp = this.eventTimestampField === null
@@ -87,7 +99,8 @@ export class EventRouter<R extends ConnectRecord<R>> implements Transformation<R
       ...record.headers,
       { key: 'id', schema: idField.schema, value: event.get(this.eventIdField) },
     ]);
-    let partition = record.kafkaPartition;
+    // The routed topic has its own partitions, so the outbox table's partition does not apply.
+    let partition: number | null = null;
     for (const addition of this.additionalFields) {
       const field = event.schema.field(addition.field);
       if (field === undefined) {
@@ -104,7 +117,7 @@ export class EventRouter<R extends ConnectRecord<R>> implements Transformation<R
         }]);
       } else if (addition.placement === 'partition') {
         const value = event.get<unknown>(addition.field);
-        if (typeof value !== 'number' || !Number.isInteger(value)) {
+        if (value !== null && (typeof value !== 'number' || !Number.isInteger(value))) {
           throw new ConnectDataError(`EventRouter partition field ${addition.field} must contain an integer`);
         }
         partition = value;
@@ -112,10 +125,10 @@ export class EventRouter<R extends ConnectRecord<R>> implements Transformation<R
     }
 
     const envelopeAdditions = this.additionalFields.filter((field) => field.placement === 'envelope');
-    let valueSchema: Schema | null = payloadField.schema;
+    let valueSchema: Schema | null = payloadSchema;
     let value = payload;
     if (envelopeAdditions.length > 0) {
-      const definitions: SchemaFieldDefinition[] = [{ name: 'payload', schema: payloadField.schema }];
+      const definitions: SchemaFieldDefinition[] = [{ name: 'payload', schema: payloadSchema }];
       for (const addition of envelopeAdditions) {
         const field = event.schema.field(addition.field);
         if (field === undefined) {
@@ -128,7 +141,7 @@ export class EventRouter<R extends ConnectRecord<R>> implements Transformation<R
         ? undefined
         : this.readSchemaVersion(event, this.schemaVersionField);
       valueSchema = Schema.struct(definitions, {
-        name: eventEnvelopeSchemaName(record.valueSchema?.name, routedBy),
+        name: eventEnvelopeSchemaName(event.schema.name, routedBy),
         ...(version === undefined ? {} : { version }),
       });
       const wrapped = new Struct(valueSchema).put('payload', payload);
@@ -156,24 +169,26 @@ export class EventRouter<R extends ConnectRecord<R>> implements Transformation<R
   private timestampFromField(event: Struct, fieldName: string, envelope: Struct): number | null {
     const field = event.schema.field(fieldName);
     if (field === undefined) throw new ConnectDataError(`EventRouter timestamp field ${fieldName} is missing from the outbox event`);
-    const value = readTimestamp(event.get(fieldName));
+    if (field.schema.type !== 'int64') throw new ConnectDataError(`EventRouter timestamp field ${fieldName} must be an int64`);
+    const value = event.get<unknown>(fieldName);
     if (value === null) return readTimestamp(envelope.get(EnvelopeFieldName.TIMESTAMP));
     switch (field.schema.name) {
       case 'io.debezium.time.Timestamp':
       case 'org.apache.kafka.connect.data.Timestamp':
-        return value;
+        return readTimestamp(value);
       case 'io.debezium.time.MicroTimestamp':
-        return Math.trunc(value / 1_000);
+        return epochMilliseconds(value, 1_000n);
       case 'io.debezium.time.NanoTimestamp':
-        return Math.trunc(value / 1_000_000);
+        return epochMilliseconds(value, 1_000_000n);
       default:
         throw new ConnectDataError(`EventRouter timestamp field ${fieldName} has unsupported schema ${field.schema.name ?? field.schema.type}`);
     }
   }
 
-  private readSchemaVersion(event: Struct, fieldName: string): number {
+  private readSchemaVersion(event: Struct, fieldName: string): number | undefined {
     const field = requireField(event.schema, fieldName);
     const value = event.get<unknown>(fieldName);
+    if (value === null) return undefined;
     if (field.schema.type !== 'int32' || typeof value !== 'number' || !Number.isInteger(value)) {
       throw new ConnectDataError(`EventRouter schema version field ${fieldName} must be an int32`);
     }
@@ -182,9 +197,8 @@ export class EventRouter<R extends ConnectRecord<R>> implements Transformation<R
 }
 
 function routeTopic(value: string, pattern: RegExp, replacement: string): string {
-  pattern.lastIndex = 0;
   const match = pattern.exec(value);
-  if (match === null || match.index !== 0 || match[0].length !== value.length) return value;
+  if (match === null) return value;
   return applyJavaRegexReplacement(match, replacement, 'EventRouter');
 }
 
@@ -235,10 +249,10 @@ function optionalString(value: unknown, name: string): string | null {
 }
 
 function readPattern(value: unknown, fallback: string): RegExp {
-  if (value === undefined || value === null) return new RegExp(fallback);
+  if (value === undefined || value === null) return compileJavaFullMatch(fallback);
   if (typeof value !== 'string') throw new ConnectDataError('route.topic.regex must be a string');
   try {
-    return new RegExp(value);
+    return compileJavaFullMatch(value);
   } catch (error) {
     throw new ConnectDataError('route.topic.regex is invalid', { cause: error });
   }
@@ -268,6 +282,12 @@ function readTimestamp(value: unknown): number | null {
     return Number.isSafeInteger(timestamp) ? timestamp : null;
   }
   return typeof value === 'number' && Number.isSafeInteger(value) ? value : null;
+}
+
+function epochMilliseconds(value: unknown, unitsPerMillisecond: bigint): number {
+  const units = typeof value === 'bigint' ? value : BigInt(value as number);
+  const quotient = units / unitsPerMillisecond;
+  return Number(units % unitsPerMillisecond < 0n ? quotient - 1n : quotient);
 }
 
 function isEmptyPayload(value: unknown): boolean {

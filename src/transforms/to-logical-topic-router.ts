@@ -2,7 +2,7 @@ import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition, type Sche
 import { Envelope } from '../connect/envelope.js';
 import type { ConnectRecord } from '../connect/record.js';
 import type { Transformation } from '../connect/transforms.js';
-import { applyJavaRegexReplacement } from './regex-router.js';
+import { applyJavaRegexReplacement, compileJavaFullMatch } from './regex-router.js';
 
 export interface ToLogicalTopicRouterConfig extends Readonly<Record<string, unknown>> {
   readonly 'topic.regex'?: string;
@@ -130,7 +130,7 @@ export class ToLogicalTopicRouter<R extends ConnectRecord<R>> implements Transfo
     const regex = this.topicRegex;
     if (regex === null) throw new ConnectDataError('ToLogicalTopicRouter has not been configured');
     const match = regex.exec(oldTopic);
-    const newTopic = match !== null && match.index === 0 && match[0].length === oldTopic.length
+    const newTopic = match !== null
       ? applyJavaRegexReplacement(match, this.topicReplacement, 'ToLogicalTopicRouter')
       : null;
     this.setCacheValue(this.topicCache, oldTopic, newTopic);
@@ -142,7 +142,7 @@ export class ToLogicalTopicRouter<R extends ConnectRecord<R>> implements Transfo
     if (cached.found) return cached.value;
     const regex = this.keyFieldRegex;
     const match = regex?.exec(oldTopic) ?? null;
-    const identifier = match !== null && match.index === 0 && match[0].length === oldTopic.length
+    const identifier = match !== null
       ? applyJavaRegexReplacement(match, this.keyFieldReplacement, 'ToLogicalTopicRouter')
       : oldTopic;
     this.setCacheValue(this.keyValueCache, oldTopic, identifier);
@@ -219,13 +219,15 @@ export class ToLogicalTopicRouter<R extends ConnectRecord<R>> implements Transfo
     if (this.schemaNameAdjustmentMode === 'none') return name;
     let result = '';
     let first = true;
-    for (const character of name) {
-      if (first ? /^[A-Za-z_]$/.test(character) : /^[A-Za-z0-9_.]$/.test(character)) {
+    for (const character of name.split('')) {
+      if (character === '_' && this.schemaNameAdjustmentMode === 'avro_unicode') {
+        result += '_u005f';
+      } else if (first ? /^[A-Za-z_]$/.test(character) : /^[A-Za-z0-9_.]$/.test(character)) {
         result += character;
       } else if (first && this.schemaNameAdjustmentMode === 'avro' && /^[0-9]$/.test(character)) {
         result += `_${character}`;
       } else if (this.schemaNameAdjustmentMode === 'avro_unicode') {
-        result += `_u${character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+        result += `_u${character.charCodeAt(0).toString(16).padStart(4, '0')}`;
       } else {
         result += '_';
       }
@@ -310,7 +312,7 @@ function readBoolean(value: unknown, fallback: boolean, name: string): boolean {
 
 function compileRegex(value: string, name: string): RegExp {
   try {
-    return new RegExp(value);
+    return compileJavaFullMatch(value);
   } catch (error) {
     throw new ConnectDataError(`${name} is invalid: ${value}`, { cause: error });
   }

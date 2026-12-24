@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { ConnectDataError } from '../connect/data.js';
 import { acquireFileLock, releaseFileLock, type FileLockHandle } from '../core/file-lock.js';
 import { canonicalizeStoragePath } from '../core/file-system.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
 import type {
   ConnectorConfig,
   SourceConnector,
@@ -42,7 +43,7 @@ export class SqliteSourceConnector implements SourceConnector {
   }
 
   version(): string {
-    return '0.1.0';
+    return DEBEZIUM_VERSION;
   }
 
   taskFactory(): { create(): SourceTask } {
@@ -243,7 +244,7 @@ class SqliteSourceTask implements SourceTask {
     let transactionOpen = true;
     try {
       // This read establishes the WAL snapshot before any schema or row reads.
-      const changeId = this.latestChangeId();
+      const changeId = await retryBusy(() => this.latestChangeId(), signal);
       const tables = this.readCapturedTables();
       const snapshotSchemaVersion = this.readSchemaVersion();
       const rowCounts = tables.map((table) => this.countTableRows(table));
@@ -323,7 +324,7 @@ class SqliteSourceTask implements SourceTask {
       this.schemaVersion = snapshotSchemaVersion;
       this.log('info', 'SQLite snapshot completed for ' + tables.length + ' captured tables');
     } catch (error) {
-      if (transactionOpen) database.exec('ROLLBACK');
+      if (transactionOpen) rollback(database);
       throw error;
     }
   }
@@ -339,7 +340,7 @@ class SqliteSourceTask implements SourceTask {
     rows.setReadBigInts(true);
     while (!signal.aborted) {
       await this.refreshSchema(signal);
-      const changes = rows.all(this.lastEmittedChangeId, this.options.cdcLogBatchSize);
+      const changes = await retryBusy(() => rows.all(this.lastEmittedChangeId, this.options.cdcLogBatchSize), signal);
       if (changes.length === 0) {
         await wait(this.options.pollIntervalMs, signal);
         continue;
@@ -387,7 +388,7 @@ class SqliteSourceTask implements SourceTask {
   }
 
   private async refreshSchema(signal: AbortSignal): Promise<void> {
-    if (this.readSchemaVersion() === this.schemaVersion) return;
+    if (await retryBusy(() => this.readSchemaVersion(), signal) === this.schemaVersion) return;
     this.throwIfAborted(signal);
     const { tables } = await this.reconcileCaptureTriggers(false, true, signal);
     this.schemaVersion = this.readSchemaVersion();
@@ -503,10 +504,24 @@ class SqliteSourceTask implements SourceTask {
       }
       database.exec('CREATE INDEX IF NOT EXISTS ' + sqliteQuoteIdentifier(this.logTable + '_legacy_schema') +
         ' ON ' + sqliteQuoteIdentifier(this.logTable) + ' (table_name) WHERE schema_id IS NULL');
+      if (resuming) this.requireLogReachesCheckpoint();
       database.exec('COMMIT');
     } catch (error) {
-      database.exec('ROLLBACK');
+      rollback(database);
       throw error;
+    }
+  }
+
+  /** Change ids only ever grow, so a checkpoint ahead of the log belongs to a newer copy of the database. */
+  private requireLogReachesCheckpoint(): void {
+    const statement = this.requireDatabase().prepare('SELECT seq FROM sqlite_sequence WHERE name = ?');
+    statement.setReadBigInts(true);
+    const highest = requiredBigInt(statement.get(this.logTable)?.seq ?? 0n, 'change_id');
+    if (this.lastCommittedChangeId !== null && this.lastCommittedChangeId > highest) {
+      throw new ConnectDataError(
+        `The saved SQLite offset ${this.lastCommittedChangeId} is ahead of the capture log, which ends at ${highest}. ` +
+        'The database was probably restored from a backup. Use snapshotMode=always to establish a new snapshot',
+      );
     }
   }
 
@@ -649,7 +664,7 @@ class SqliteSourceTask implements SourceTask {
       transactionOpen = false;
       return Object.freeze({ tables, boundary });
     } catch (error) {
-      if (transactionOpen) database.exec('ROLLBACK');
+      if (transactionOpen) rollback(database);
       throw error;
     }
   }
@@ -711,18 +726,17 @@ class SqliteSourceTask implements SourceTask {
 
   private async compactCommittedLog(): Promise<void> {
     const committed = this.lastCommittedChangeId;
-    if (committed === null) return;
+    const signal = this.signal;
+    if (committed === null || signal === null) return;
     const count = this.requireDatabase().prepare(
       'SELECT COUNT(*) AS row_count FROM ' + sqliteQuoteIdentifier(this.logTable) + ' WHERE change_id <= ?',
     );
     count.setReadBigInts(true);
-    const depth = requiredBigInt(count.get(committed)?.row_count, 'row_count');
+    const depth = requiredBigInt((await retryBusy(() => count.get(committed), signal))?.row_count, 'row_count');
     if (depth < BigInt(this.options.logCompactionThreshold) || this.sourceOffsets === undefined) return;
     // A periodic Engine may still have the acknowledged offset in memory.
     // Keep the log until its checkpoint has reached the backing store.
     await this.sourceOffsets.flush?.();
-    const signal = this.signal;
-    if (signal === null) return;
     await retryBusy(() => this.requireDatabase().prepare(
       'DELETE FROM ' + sqliteQuoteIdentifier(this.logTable) + ' WHERE change_id <= ?',
     ).run(committed), signal);
@@ -770,6 +784,8 @@ class SqliteSourceTask implements SourceTask {
 
 interface PendingRecordBatch {
   readonly records: readonly SourceRecord[];
+  /** The same records as a set, because every one of them is looked up. */
+  readonly members: ReadonlySet<SourceRecord>;
   readonly processed: Set<SourceRecord>;
   readonly resolve: () => void;
   readonly reject: (error: unknown) => void;
@@ -797,7 +813,7 @@ class SqliteRecordQueue {
       resolve = resolvePromise;
       reject = rejectPromise;
     });
-    this.pending = { records: Object.freeze([...records]), processed: new Set(), resolve, reject, settled: false };
+    this.pending = { records: Object.freeze([...records]), members: new Set(records), processed: new Set(), resolve, reject, settled: false };
     this.wakeReaders();
     await committed;
     return true;
@@ -822,7 +838,7 @@ class SqliteRecordQueue {
 
   markProcessed(record: SourceRecord): void {
     const batch = this.active;
-    if (batch === null || !batch.records.includes(record)) {
+    if (batch === null || !batch.members.has(record)) {
       throw new ConnectDataError('SQLite source task received a commit for a record outside the active batch');
     }
     if (batch.processed.has(record)) throw new ConnectDataError('SQLite source task record was committed more than once');
@@ -1074,6 +1090,15 @@ function sqliteTimestamp(value: unknown): number {
 
 function quoteSqlLiteral(value: string): string {
   return "'" + value.replaceAll("'", "''") + "'";
+}
+
+/** Ends a failed transaction without hiding why it failed; SQLite has already ended it after some errors. */
+function rollback(database: DatabaseSync): void {
+  try {
+    database.exec('ROLLBACK');
+  } catch {
+    // No transaction is active any more.
+  }
 }
 
 async function retryBusy<Result>(operation: () => Result, signal: AbortSignal): Promise<Result> {

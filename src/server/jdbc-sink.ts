@@ -53,6 +53,9 @@ export class JdbcServerSink implements DebeziumServerSink<JdbcServerRecord> {
   async start(): Promise<void> {
     if (this.closed) throw new ConnectDataError('JDBC Server sink is closed');
     if (this.started) throw new ConnectDataError('JDBC Server sink has already started');
+    if (this.config['primary.key.mode']?.trim().toLowerCase() === 'kafka') {
+      throw new ConnectDataError('primary.key.mode=kafka needs Kafka offsets, which records in Debezium Server do not have');
+    }
     this.connector.start(this.config, connectorContext);
     const task = this.connector.taskFactory().create();
     this.task = task;

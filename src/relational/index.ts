@@ -28,6 +28,11 @@ export {
   ZeroDateFallbackConverter,
   registerBuiltInCustomConverterFactories,
 } from './builtin-custom-converters.js';
+export {
+  temporalConversion,
+  type TemporalConversion,
+  type TemporalPrecisionMode,
+} from './temporal-precision.js';
 export { buildRelationalFieldSchema, convertRelationalValue } from './record-conversion.js';
 export {
   DefaultRegexTopicNamingStrategy,

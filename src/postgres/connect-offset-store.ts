@@ -41,7 +41,7 @@ export class ConnectPostgresOffsetStore implements OffsetStore {
       const metadata = parseCheckpointMetadata(offset[OFFSET_METADATA_KEY]);
       return Object.freeze({
         version: 1,
-        identity: metadata.identity,
+        identity: this.withCurrentOptions(metadata.identity),
         lsn: normalizeLsn(metadata.lsn),
         snapshotCompleted: metadata.snapshotCompleted,
       });
@@ -57,6 +57,22 @@ export class ConnectPostgresOffsetStore implements OffsetStore {
       identity: this.fallbackIdentity,
       lsn,
       snapshotCompleted,
+    });
+  }
+
+  /**
+   * Connect lets users change a connector's options between runs, for example to capture one more table. Only the
+   * parts that say where the position belongs have to match.
+   */
+  private withCurrentOptions(saved: SourceIdentity): SourceIdentity {
+    const { host, port, database, slotName, systemIdentifier } = saved;
+    return Object.freeze({
+      ...this.fallbackIdentity,
+      host,
+      port,
+      database,
+      slotName,
+      ...(systemIdentifier === undefined ? {} : { systemIdentifier }),
     });
   }
 
@@ -120,15 +136,16 @@ export class ConnectPostgresOffsetStore implements OffsetStore {
   }
 }
 
+/** Kafka, Redis, and Java's offset files return every integer as a bigint. */
 function parseCheckpointMetadata(value: unknown): OffsetCheckpointMetadata {
-  if (!isRecord(value) || value.version !== 1 ||
+  if (!isRecord(value) || Number(value.version) !== 1 ||
     !isRecord(value.identity) || typeof value.lsn !== 'string' ||
     typeof value.snapshotCompleted !== 'boolean') {
     throw new CheckpointError('PostgreSQL Connect offset contains invalid TypeScript checkpoint metadata');
   }
   return {
     version: 1,
-    identity: value.identity as unknown as Checkpoint['identity'],
+    identity: { ...value.identity, port: Number(value.identity.port) } as unknown as Checkpoint['identity'],
     lsn: value.lsn,
     snapshotCompleted: value.snapshotCompleted,
   };

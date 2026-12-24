@@ -2,7 +2,10 @@ import { ConnectDataError, Struct } from '../connect/data.js';
 import { Envelope } from '../connect/envelope.js';
 import type { ConnectRecord } from '../connect/record.js';
 import type { Transformation } from '../connect/transforms.js';
+import { floorDivide, isoDate, parseZonedTimestamp, zoneOffsetNanos } from '../jdbc/values.js';
 
+// Timestamps without a time zone hold a wall clock time as if it were UTC. Converting one gives the instant at which
+// the configured time zone shows that wall clock time. Zoned types already are instants and only change their offset.
 const SUPPORTED_LOGICAL_TYPES = new Set([
   'io.debezium.time.MicroTimestamp',
   'io.debezium.time.NanoTimestamp',
@@ -21,9 +24,15 @@ const UNSUPPORTED_LOGICAL_TYPES = new Set([
 ]);
 const SOURCE_EPOCH_FIELDS = new Set(['ts_ms', 'ts_us', 'ts_ns']);
 const FIXED_ZONE_PATTERN = /^([+-])(\d{2}):(\d{2})(?::(\d{2}))?$/;
-const OFFSET_DATE_TIME_PATTERN = /^(\d{4,6}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2}(?::\d{2})?)$/;
 const OFFSET_TIME_PATTERN = /^(\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2}(?::\d{2})?)$/;
 const SECTIONS = new Set(['before', 'after', 'source']);
+// Leaves room to the limits of Date for the local time at the instant.
+const MAX_DATE_MILLISECONDS = 8_639_000_000_000_000;
+const GREGORIAN_CYCLE_MILLISECONDS = 12_622_780_800_000;
+// PostgreSQL connectors represent infinity as these values, in microseconds and milliseconds.
+const INFINITE_TIMESTAMPS = new Set([
+  9_223_372_036_825_200_000n, -9_223_372_036_832_400_000n, 9_223_372_036_825_200n, -9_223_372_036_832_400n,
+]);
 
 interface Rule {
   readonly prefix: 'source' | 'topic' | null;
@@ -103,9 +112,11 @@ export class TimezoneConverter<R extends ConnectRecord<R>> implements Transforma
       if (schemaName !== undefined && UNSUPPORTED_LOGICAL_TYPES.has(schemaName)) continue;
       const supportedType = schemaName !== undefined && SUPPORTED_LOGICAL_TYPES.has(schemaName);
       if (!supportedType && !epochField) continue;
-      const selected = mode === 'all' || (mode === 'include'
-        ? selectedFields.has(field.name)
-        : !selectedFields.has(field.name));
+      const selected = epochField
+        ? mode === 'include' && selectedFields.has(field.name)
+        : mode === 'all' || (mode === 'include'
+          ? selectedFields.has(field.name)
+          : !selectedFields.has(field.name));
       if (!selected) continue;
       const current = value.get<unknown>(field.name);
       if (current === null) continue;
@@ -210,23 +221,18 @@ function convertLogicalTimestamp(schemaName: string, value: unknown, zone: strin
   if (schemaName === 'io.debezium.time.ZonedTime') return convertZonedTime(value, zone);
   if (schemaName === 'io.debezium.time.MicroTimestamp') {
     const epoch = readBigInt(value, schemaName);
-    const offset = zoneOffsetAt(zone, Number(epoch / 1000n));
-    return epoch + BigInt(offset) * 1_000_000n;
+    if (INFINITE_TIMESTAMPS.has(epoch)) return value;
+    return epoch - BigInt(zoneOffsetOfLocal(zone, Number(epoch / 1000n))) * 1_000_000n;
   }
   if (schemaName === 'io.debezium.time.NanoTimestamp') {
     const epoch = readBigInt(value, schemaName);
-    const offset = zoneOffsetAt(zone, Number(epoch / 1_000_000n));
-    return epoch + BigInt(offset) * 1_000_000_000n;
+    return epoch - BigInt(zoneOffsetOfLocal(zone, Number(epoch / 1_000_000n))) * 1_000_000_000n;
   }
-  if (schemaName === 'io.debezium.time.Timestamp') {
-    if (value instanceof Date) return new Date(value.getTime() + zoneOffsetAt(zone, value.getTime()) * 1000);
+  if (schemaName === 'io.debezium.time.Timestamp' || schemaName === 'org.apache.kafka.connect.data.Timestamp') {
+    if (value instanceof Date) return new Date(value.getTime() - zoneOffsetOfLocal(zone, value.getTime()) * 1000);
     const epoch = readBigInt(value, schemaName);
-    return epoch + BigInt(zoneOffsetAt(zone, Number(epoch))) * 1000n;
-  }
-  if (schemaName === 'org.apache.kafka.connect.data.Timestamp') {
-    if (value instanceof Date) return new Date(value.getTime() + zoneOffsetAt(zone, value.getTime()) * 1000);
-    const epoch = readBigInt(value, schemaName);
-    return epoch + BigInt(zoneOffsetAt(zone, Number(epoch))) * 1000n;
+    if (INFINITE_TIMESTAMPS.has(epoch)) return value;
+    return epoch - BigInt(zoneOffsetOfLocal(zone, Number(epoch))) * 1000n;
   }
   return value;
 }
@@ -247,12 +253,13 @@ function convertSourceEpoch(fieldName: string, value: unknown, zone: string): bi
 
 function convertZonedTimestamp(value: unknown, zone: string): string {
   if (typeof value !== 'string') throw new ConnectDataError('ZonedTimestamp field must be a string');
-  const match = OFFSET_DATE_TIME_PATTERN.exec(value);
-  const instant = Date.parse(value);
-  if (match === null || !Number.isFinite(instant)) throw new ConnectDataError(`Invalid ZonedTimestamp value ${value}`);
-  const parts = zonedParts(zone, instant);
-  const offset = formatOffset(zoneOffsetAt(zone, instant));
-  return `${parts.date}T${parts.time}${match[3] === undefined ? '' : `.${match[3]}`}${offset}`;
+  const instant = parseZonedTimestamp(value);
+  if (instant === null) throw new ConnectDataError(`Invalid ZonedTimestamp value ${value}`);
+  const offset = zoneOffsetAt(zone, Number(floorDivide(instant, 1_000_000n)));
+  const localSeconds = floorDivide(instant, 1_000_000_000n) + BigInt(offset);
+  const days = floorDivide(localSeconds, 86_400n);
+  const fraction = /\.\d+/.exec(value)?.[0] ?? '';
+  return `${isoDate(days)}T${clockText(Number(localSeconds - days * 86_400n))}${fraction}${formatOffset(offset)}`;
 }
 
 function convertZonedTime(value: unknown, zone: string): string {
@@ -263,11 +270,7 @@ function convertZonedTime(value: unknown, zone: string): string {
   const sourceOffset = match[3] === 'Z' ? 0 : parseFixedOffset(match[3]!);
   const seconds = parseClock(match[1]!);
   const shifted = modulo(seconds - sourceOffset + targetOffset, 86_400);
-  const hour = Math.floor(shifted / 3600);
-  const minute = Math.floor((shifted % 3600) / 60);
-  const second = shifted % 60;
-  const localTime = `${twoDigits(hour)}:${twoDigits(minute)}:${twoDigits(second)}`;
-  return `${localTime}${match[2] === undefined ? '' : `.${match[2]}`}${formatOffset(targetOffset)}`;
+  return `${clockText(shifted)}${match[2] === undefined ? '' : `.${match[2]}`}${formatOffset(targetOffset)}`;
 }
 
 function readBigInt(value: unknown, name: string): bigint {
@@ -290,51 +293,21 @@ function validateZone(zone: string): void {
 }
 
 function zoneOffsetAt(zone: string, epochMilliseconds: number): number {
-  const fixed = FIXED_ZONE_PATTERN.exec(zone);
-  if (fixed !== null) return parseFixedOffset(zone);
-  if (!Number.isFinite(epochMilliseconds) || Math.abs(epochMilliseconds) > 8.64e15) {
-    throw new ConnectDataError('Timestamp is outside the supported timezone conversion range');
-  }
-  const instant = new Date(epochMilliseconds);
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: zone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(instant);
-  const values = new Map(parts.map((part) => [part.type, part.value]));
-  const localAsUtc = Date.UTC(
-    Number(values.get('year')),
-    Number(values.get('month')) - 1,
-    Number(values.get('day')),
-    Number(values.get('hour')),
-    Number(values.get('minute')),
-    Number(values.get('second')),
-  );
-  return Math.round((localAsUtc - Math.floor(epochMilliseconds / 1000) * 1000) / 1000);
+  if (FIXED_ZONE_PATTERN.test(zone)) return parseFixedOffset(zone);
+  // Time zone rules repeat every 400 years, which gives the offset for instants after the last Date.
+  const instant = epochMilliseconds > MAX_DATE_MILLISECONDS
+    ? GREGORIAN_CYCLE_MILLISECONDS + epochMilliseconds % GREGORIAN_CYCLE_MILLISECONDS
+    : Math.max(Math.floor(epochMilliseconds), -MAX_DATE_MILLISECONDS);
+  return Number(zoneOffsetNanos(zone, BigInt(instant) * 1_000_000n) / 1_000_000_000n);
 }
 
-function zonedParts(zone: string, epochMilliseconds: number): { readonly date: string; readonly time: string } {
-  const instant = new Date(epochMilliseconds);
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: zone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(instant);
-  const values = new Map(parts.map((part) => [part.type, part.value]));
-  return {
-    date: `${values.get('year')}-${values.get('month')}-${values.get('day')}`,
-    time: `${values.get('hour')}:${values.get('minute')}:${values.get('second')}`,
-  };
+/** Returns the offset in effect at a wall clock time, like Java's ZoneRules.getOffset(LocalDateTime). */
+function zoneOffsetOfLocal(zone: string, localMilliseconds: number): number {
+  const before = zoneOffsetAt(zone, localMilliseconds - 86_400_000);
+  const after = zoneOffsetAt(zone, localMilliseconds + 86_400_000);
+  const isAfterTransition = zoneOffsetAt(zone, localMilliseconds - before * 1000) !== before &&
+    zoneOffsetAt(zone, localMilliseconds - after * 1000) === after;
+  return isAfterTransition ? after : before;
 }
 
 function parseFixedOffset(value: string): number {
@@ -350,7 +323,12 @@ function parseFixedOffset(value: string): number {
   return sign * (hours * 3600 + minutes * 60 + seconds);
 }
 
+function clockText(seconds: number): string {
+  return `${twoDigits(Math.floor(seconds / 3600))}:${twoDigits(Math.floor((seconds % 3600) / 60))}:${twoDigits(seconds % 60)}`;
+}
+
 function formatOffset(seconds: number): string {
+  if (seconds === 0) return 'Z';
   const sign = seconds < 0 ? '-' : '+';
   const absolute = Math.abs(seconds);
   const hours = Math.floor(absolute / 3600);

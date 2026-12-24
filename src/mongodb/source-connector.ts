@@ -1,6 +1,5 @@
-import { EJSON, deserialize, serialize } from 'bson';
 import { optionalDependency } from '../core/optional-dependency.js';
-import type { MongoClient, Timestamp, ChangeStream, Document, MongoClientOptions } from 'mongodb';
+import type { BSONSerializeOptions, MongoClient, Timestamp, ChangeStream, Document, MongoClientOptions } from 'mongodb';
 import type {
   ConnectorConfig,
   ConnectorContext,
@@ -13,11 +12,12 @@ import type {
 import { ConnectDataError, Schema, Struct } from '../connect/data.js';
 import { IncrementalSnapshotContext } from '../connect/incremental-snapshot.js';
 import { SourceRecord } from '../connect/record.js';
-import { parseStandardSignalCommand, type DebeziumSignal, type StandardSignalCommand } from '../connect/signals.js';
+import { parseStandardSignalCommand, rejectUnreadableSignal, warnIgnoredSignal, warnSkippedSnapshot, type DebeziumSignal, type StandardSignalCommand } from '../connect/signals.js';
 import { transactionBlockSchema } from '../connect/transaction.js';
 import { MongoFieldSelector } from './field-selector.js';
 import { createSnapshotterForMode, type Snapshotter, type SnapshotterProperties } from '../connect/snapshotter.js';
 import { augmentSourceRecordKey, DefaultTopicNamingStrategy, mongoDataCollectionId, type TopicNamingStrategy } from '../relational/topic-naming-strategy.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
 
 const optionalMongodb = optionalDependency<typeof import('mongodb')>('mongodb');
 
@@ -46,7 +46,7 @@ interface MongoChangeEvent extends Document {
   readonly lsid?: Document;
   readonly txnNumber?: unknown;
   readonly wallTime?: Date;
-  readonly splitEvent?: { readonly fragment: number; readonly of: number } | null;
+  readonly splitEvent?: { readonly fragment: unknown; readonly of: unknown } | null;
 }
 
 export interface MongoDbSourceConnectorOptions {
@@ -81,6 +81,12 @@ export interface MongoDbSourceConnectorOptions {
   readonly incrementalSnapshotWatermarkingStrategy?: 'insert_insert' | 'insert_delete';
   readonly maxBufferedBatches?: number;
   readonly maxAwaitTimeMs?: number;
+  /** Retries of the change stream and of incremental snapshots after a transient MongoDB or network error. */
+  readonly reconnect?: {
+    readonly initialDelayMs?: number;
+    readonly maxDelayMs?: number;
+    readonly maxRetries?: number;
+  };
   readonly fullDocumentBeforeChange?: 'off' | 'whenAvailable' | 'required';
   readonly jsonSerializationMode?: MongoJsonMode;
   readonly tombstonesOnDelete?: boolean;
@@ -119,6 +125,7 @@ interface NormalizedMongoOptions {
   readonly incrementalSnapshotWatermarkingStrategy: 'insert_insert' | 'insert_delete';
   readonly maxBufferedBatches: number;
   readonly maxAwaitTimeMs: number;
+  readonly reconnect: { readonly initialDelayMs: number; readonly maxDelayMs: number; readonly maxRetries: number };
   readonly jsonSerializationMode: MongoJsonMode;
   readonly tombstonesOnDelete: boolean;
 }
@@ -149,6 +156,14 @@ interface CollectionNamespace {
   readonly collection: string;
 }
 
+/** Without these the driver turns int64 and double into the same number, and rejects regular expressions JavaScript lacks. */
+const LOSSLESS_BSON: BSONSerializeOptions = Object.freeze({
+  promoteValues: false,
+  promoteLongs: false,
+  promoteBuffers: false,
+  useBigInt64: false,
+  bsonRegExp: true,
+});
 const SYSTEM_DATABASES = new Set(['admin', 'config', 'local']);
 const MONGO_CONNECTOR_NAME = 'mongodb';
 const MONGO_SOURCE_SCHEMA_NAME = 'io.debezium.connector.mongo.Source';
@@ -169,7 +184,7 @@ export class MongoDbSourceConnector implements SourceConnector {
   }
 
   version(): string {
-    return '0.1.0';
+    return DEBEZIUM_VERSION;
   }
 
   taskFactory(): { create(): SourceTask } {
@@ -222,6 +237,8 @@ class MongoSourceTask implements SourceTask {
   private readonly watermarkWaiters = new Map<string, () => void>();
   private signalOperations: Promise<void> = Promise.resolve();
   private currentPosition: MongoPosition | null = null;
+  private resumePosition: MongoPosition | null = null;
+  private streaming = false;
   private finished = false;
   private started = false;
 
@@ -272,20 +289,19 @@ class MongoSourceTask implements SourceTask {
         const position = previousOffset === null
           ? this.options.captureStartPosition ?? await this.captureOperationTime()
           : positionFromOffset(previousOffset);
-        if (this.options.snapshotMode === 'when_needed' && previousOffset !== null) {
-          try {
-            await this.startChangeStream(position);
-          } catch (error) {
-            if (!isUnavailableResumePosition(error)) throw error;
-            await this.closeChangeStream();
-            const freshPosition = await this.captureMongoPosition();
-            if (this.signal.aborted) return;
-            this.startInitialSnapshot(freshPosition);
-            return;
-          }
-        } else {
-          await this.startChangeStream(position);
+        this.beginStreaming(position);
+        try {
+          await this.readNextChange();
+        } catch (error) {
+          if (this.options.snapshotMode !== 'when_needed' || previousOffset === null ||
+            !isUnavailableResumePosition(error)) throw error;
+          await this.endStreaming();
+          const freshPosition = await this.captureMongoPosition();
+          if (this.signal.aborted) return;
+          this.startInitialSnapshot(freshPosition);
+          return;
         }
+        this.consumeChanges();
         this.snapshotBatches.finish();
         this.startPendingIncrementalSnapshot();
       }
@@ -329,7 +345,7 @@ class MongoSourceTask implements SourceTask {
 
   private async processSignal(signal: DebeziumSignal, command?: StandardSignalCommand): Promise<void> {
     const parsed = command ?? parseStandardSignalCommand(signal) ?? undefined;
-    if (parsed === undefined) return;
+    if (parsed === undefined) return rejectUnreadableSignal(signal);
     if (parsed.action === 'execute-snapshot') {
       if (parsed.type !== 'INCREMENTAL') {
         throw new ConnectDataError('MongoDB signal snapshots support type=INCREMENTAL');
@@ -339,6 +355,9 @@ class MongoSourceTask implements SourceTask {
       }
       if (parsed.surrogateKey !== null) throw new ConnectDataError('MongoDB incremental snapshots do not support surrogate-key');
       const collections = await this.expandSnapshotCollections(parsed.dataCollections);
+      if (collections.length === 0) {
+        throw new ConnectDataError('The incremental snapshot signal did not match any captured MongoDB collections');
+      }
       this.incrementalContext.addDataCollectionNamesToSnapshot(
         signal.id,
         collections,
@@ -348,7 +367,9 @@ class MongoSourceTask implements SourceTask {
       return;
     }
     if (parsed.action === 'stop-snapshot') {
-      this.incrementalContext.requestSnapshotStop(parsed.dataCollections);
+      for (const pattern of parsed.dataCollections ?? []) compileSnapshotPattern(pattern);
+      this.incrementalContext.requestSnapshotStop(parsed.dataCollections, (pattern, identifier) =>
+        compileSnapshotPattern(pattern).test(identifier));
       return;
     }
     if (parsed.action === 'pause-snapshot') {
@@ -431,7 +452,7 @@ class MongoSourceTask implements SourceTask {
       const collectionFilter = this.options.snapshotCollectionFilterOverrides[collection.database + '.' + collection.name] ?? {};
       const cursor = this.client!.db(collection.database)
         .collection(collection.name)
-        .find(collectionFilter, { batchSize: this.options.snapshotFetchSize, signal });
+        .find(collectionFilter, { raw: true, batchSize: this.options.snapshotFetchSize, signal });
       try {
         for await (const document of cursor) {
           if (signal.aborted) return;
@@ -443,7 +464,7 @@ class MongoSourceTask implements SourceTask {
               batch = [];
             }
           }
-          pending = { collection, document };
+          pending = { collection, document: decodeRawDocument(document) };
         }
       } finally {
         await cursor.close().catch(() => undefined);
@@ -464,7 +485,8 @@ class MongoSourceTask implements SourceTask {
       await this.closeClient();
       return;
     }
-    await this.startChangeStream(position);
+    this.beginStreaming(position);
+    this.consumeChanges();
     this.startPendingIncrementalSnapshot();
   }
 
@@ -472,16 +494,6 @@ class MongoSourceTask implements SourceTask {
     this.snapshotRun = this.runInitialSnapshot(position).catch((error: unknown) => {
       if (!this.signal?.aborted) this.fail(asError(error));
     }).finally(() => this.snapshotBatches.finish());
-  }
-
-  private async closeChangeStream(): Promise<void> {
-    if (this.abortListener !== null) {
-      this.signal?.removeEventListener('abort', this.abortListener);
-      this.abortListener = null;
-    }
-    const stream = this.changeStream;
-    this.changeStream = null;
-    await stream?.close().catch(() => undefined);
   }
 
   private async listSnapshotCollections(): Promise<readonly SnapshotCollection[]> {
@@ -513,38 +525,88 @@ class MongoSourceTask implements SourceTask {
     }
   }
 
-  private async startChangeStream(position: MongoPosition, startAfter = false): Promise<void> {
-    if (this.signal?.aborted) return;
+  private beginStreaming(position: MongoPosition): void {
     this.currentPosition = position;
-    const resumeToken = position.resumeToken;
-    const options = {
-      ...this.changeStreamOptions(),
-      ...(resumeToken === null
-        ? { startAtOperationTime: new optionalMongodb.Timestamp({ t: position.sec, i: position.ord }) }
-        : startAfter ? { startAfter: resumeToken } : { resumeAfter: resumeToken }),
-    };
-    const stream = this.openChangeStream(options);
-    this.changeStream = stream;
+    this.resumePosition = position;
+    this.streaming = true;
     this.abortListener = () => {
-      void stream.close().catch(() => undefined);
+      void this.closeChangeStream();
       this.finish();
     };
     this.signal!.addEventListener('abort', this.abortListener, { once: true });
+    if (this.signal!.aborted) this.abortListener();
+  }
 
-    const first = await stream.tryNext();
-    if (first !== null) {
-      const complete = this.splitEventHandler.handle(first);
+  private async endStreaming(): Promise<void> {
+    this.streaming = false;
+    if (this.abortListener !== null) {
+      this.signal?.removeEventListener('abort', this.abortListener);
+      this.abortListener = null;
+    }
+    await this.closeChangeStream();
+  }
+
+  private async closeChangeStream(): Promise<void> {
+    const stream = this.changeStream;
+    this.changeStream = null;
+    await stream?.close().catch(() => undefined);
+  }
+
+  /** Opens the change stream when necessary, and handles its next event or moves the resume position when there is none. */
+  private async readNextChange(): Promise<void> {
+    const signal = this.signal!;
+    if (signal.aborted) return;
+    const position = this.resumePosition!;
+    const stream = this.changeStream ??= this.openChangeStream({
+      ...this.changeStreamOptions(),
+      ...(position.resumeToken === null
+        ? { startAtOperationTime: new optionalMongodb.Timestamp({ t: position.sec, i: position.ord }) }
+        : { startAfter: position.resumeToken }),
+    });
+    const event = await stream.tryNext();
+    if (event !== null && event.operationType !== 'invalidate') {
+      const complete = this.splitEventHandler.handle(event);
       if (complete !== null) await this.handleChange(complete);
     }
-    this.streamRun = this.consumeChanges(stream).catch((error: unknown) => {
-      if (!this.signal?.aborted) this.fail(asError(error));
+    const resumeToken = event?.operationType === 'invalidate' ? event._id : stream.resumeToken;
+    if (isDocument(resumeToken)) this.resumePosition = { ...position, resumeToken };
+    if (event?.operationType === 'invalidate' || (event === null && stream.closed && !signal.aborted)) {
+      // The server ends the cursor when the watched collection or database is dropped or renamed.
+      await this.closeChangeStream();
+      await waitFor(this.options.reconnect.initialDelayMs, signal);
+    }
+  }
+
+  private consumeChanges(): void {
+    const signal = this.signal!;
+    this.streamRun = (async () => {
+      let retries = 0;
+      while (!signal.aborted) {
+        try {
+          await this.readNextChange();
+          retries = 0;
+        } catch (error) {
+          if (signal.aborted) return;
+          await this.closeChangeStream();
+          await this.waitBeforeRetry('change stream', error, retries++, signal);
+        }
+      }
+    })().catch((error: unknown) => {
+      if (!signal.aborted) this.fail(asError(error));
     });
-    this.startPendingIncrementalSnapshot();
+  }
+
+  private async waitBeforeRetry(operation: string, error: unknown, retries: number, signal: AbortSignal): Promise<void> {
+    const { initialDelayMs, maxDelayMs, maxRetries } = this.options.reconnect;
+    if (!isTransientMongoError(error) || retries >= maxRetries) throw error;
+    const delay = Math.min(initialDelayMs * 2 ** Math.min(retries, 30), maxDelayMs);
+    process.emitWarning(`MongoDB ${operation} stopped with a transient error (${asError(error).message}); retrying in ${delay} ms`);
+    await waitFor(delay, signal);
   }
 
   private startPendingIncrementalSnapshot(): void {
     if (this.incrementalSnapshotRun !== null || !this.incrementalContext.snapshotRunning ||
-      this.signal === null || this.signal.aborted || this.changeStream === null) return;
+      this.signal === null || this.signal.aborted || !this.streaming) return;
     let tracked: Promise<void>;
     tracked = this.runIncrementalSnapshot().catch((error: unknown) => {
       if (!this.signal?.aborted) this.fail(asError(error));
@@ -559,57 +621,83 @@ class MongoSourceTask implements SourceTask {
 
   private async runIncrementalSnapshot(): Promise<void> {
     const signal = this.signal!;
+    let retries = 0;
     while (!signal.aborted && this.incrementalContext.snapshotRunning) {
       this.applySnapshotStopRequests();
       while (this.incrementalContext.snapshotPaused && !signal.aborted && this.incrementalContext.snapshotRunning) {
-        await delay(100);
+        await waitFor(100, signal);
         this.applySnapshotStopRequests();
       }
       if (signal.aborted) return;
       const current = this.incrementalContext.currentDataCollection;
       if (current === null) break;
-      const collectionId = parseCollectionIdentifier(current.identifier);
-      const collection = this.client!.db(collectionId.database).collection(collectionId.collection);
-      const condition = parseMongoFilter(current.additionalCondition);
-      const chunkId = this.incrementalContext.startNewChunk();
-      this.incrementalWindow.clear();
-      this.incrementalChangedKeys.clear();
-      this.incrementalWindowCollection = current.identifier;
-      await this.emitSnapshotWatermark(chunkId + '-open', 'snapshot-window-open', signal);
-
-      if (this.incrementalContext.maximumKey === null) {
-        const maximum = await collection.find(condition, { signal }).sort({ _id: -1 }).limit(1).next();
-        if (maximum === null) {
-          await this.emitSnapshotWatermark(chunkId + '-close', 'snapshot-window-close', signal);
-          this.completeCurrentCollection();
+      try {
+        await this.readIncrementalSnapshotChunk(current, signal);
+        retries = 0;
+      } catch (error) {
+        if (signal.aborted) return;
+        await this.serializeSignalOperation(async () => {
+          this.incrementalContext.revertChunk();
+          this.clearIncrementalWindow();
+        });
+        if (isTransientMongoError(error)) {
+          await this.waitBeforeRetry('incremental snapshot', error, retries++, signal);
           continue;
         }
-        this.incrementalContext.setMaximumKey([maximum._id]);
-        this.incrementalContext.setTotalRows(await this.resolveIncrementalSnapshotTotalRows(
-          collection,
-          condition,
-          maximum._id,
-        ));
+        if (!this.incrementalContext.beforeFirstRow) throw error;
+        warnSkippedSnapshot(current.identifier, error);
+        this.completeCurrentCollection();
       }
-
-      const maximumKey = this.incrementalContext.maximumKey?.[0];
-      const chunkStart = this.incrementalContext.chunkEnd?.[0];
-      const predicate = buildMongoChunkPredicate(condition, chunkStart, maximumKey);
-      const documents = await collection.find(predicate, { signal })
-        .sort({ _id: 1 })
-        .limit(this.options.incrementalSnapshotChunkSize)
-        .toArray();
-      for (const document of documents) {
-        const key = serializeMongoKey(document._id);
-        if (!this.incrementalChangedKeys.has(key)) this.incrementalWindow.set(key, document);
-      }
-      const lastKey = documents.at(-1)?._id;
-      if (lastKey !== undefined) this.incrementalContext.nextChunkPosition([lastKey]);
-
-      await this.emitSnapshotWatermark(chunkId + '-close', 'snapshot-window-close', signal);
-      if (documents.length < this.options.incrementalSnapshotChunkSize) this.completeCurrentCollection();
     }
     if (!this.incrementalContext.snapshotRunning) this.incrementalContext.unsetCorrelationId();
+  }
+
+  private async readIncrementalSnapshotChunk(
+    current: NonNullable<IncrementalSnapshotContext<string>['currentDataCollection']>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const collectionId = parseCollectionIdentifier(current.identifier);
+    const collection = this.client!.db(collectionId.database).collection(collectionId.collection);
+    const condition = parseMongoFilter(current.additionalCondition);
+    const chunkId = this.incrementalContext.startNewChunk();
+    this.clearIncrementalWindow();
+    this.incrementalWindowCollection = current.identifier;
+    await this.emitSnapshotWatermark(chunkId + '-open', 'snapshot-window-open', signal);
+
+    if (this.incrementalContext.maximumKey === null) {
+      const maximum = await collection.find(condition, { raw: true, signal }).sort({ _id: -1 }).limit(1).next();
+      if (maximum === null) {
+        await this.emitSnapshotWatermark(chunkId + '-close', 'snapshot-window-close', signal);
+        this.completeCurrentCollection();
+        return;
+      }
+      const key: unknown = decodeRawDocument(maximum)._id;
+      this.incrementalContext.setMaximumKey([key]);
+      this.incrementalContext.setTotalRows(await this.resolveIncrementalSnapshotTotalRows(collection, condition, key));
+    }
+
+    const maximumKey = this.incrementalContext.maximumKey?.[0];
+    const chunkStart = this.incrementalContext.chunkEnd?.[0];
+    const predicate = buildMongoChunkPredicate(condition, chunkStart, maximumKey);
+    const documents = (await collection.find(predicate, { raw: true, signal })
+      .sort({ _id: 1 })
+      .limit(this.options.incrementalSnapshotChunkSize)
+      .toArray()).map(decodeRawDocument);
+    for (const document of documents) {
+      const key = serializeMongoKey(document._id);
+      if (!this.incrementalChangedKeys.has(key)) this.incrementalWindow.set(key, document);
+    }
+    const lastKey = documents.at(-1)?._id;
+    if (lastKey !== undefined) this.incrementalContext.nextChunkPosition([lastKey]);
+
+    await this.emitSnapshotWatermark(chunkId + '-close', 'snapshot-window-close', signal);
+    if (documents.length < this.options.incrementalSnapshotChunkSize) this.completeCurrentCollection();
+  }
+
+  private clearIncrementalWindow(): void {
+    this.incrementalWindow.clear();
+    this.incrementalChangedKeys.clear();
+    this.incrementalWindowCollection = null;
   }
 
   private async resolveIncrementalSnapshotTotalRows(
@@ -697,9 +785,7 @@ class MongoSourceTask implements SourceTask {
     }
     if (records.length > 0) await this.pushIncrementalRecords(records);
 
-    this.incrementalWindow.clear();
-    this.incrementalChangedKeys.clear();
-    this.incrementalWindowCollection = null;
+    this.clearIncrementalWindow();
     this.watermarkWaiters.get(id)?.();
   }
 
@@ -719,22 +805,33 @@ class MongoSourceTask implements SourceTask {
     }
     if (type === null || id.length === 0) return;
     const rawData = document.data ?? document.payload;
-    const data = typeof rawData === 'string' ? rawData : JSON.stringify(rawData ?? {});
+    const data = typeof rawData === 'string' ? rawData : stringifyMongo(rawData ?? {}, 'relaxed');
     const signal: DebeziumSignal = Object.freeze({ id, type, data });
-    const command = parseStandardSignalCommand(signal);
-    if (command !== null) await this.handleSignal(signal, command);
+    try {
+      const command = parseStandardSignalCommand(signal);
+      if (command === null) rejectUnreadableSignal(signal);
+      else await this.handleSignal(signal, command);
+    } catch (error) {
+      if (this.signal!.aborted || isTransientMongoError(error)) throw error;
+      warnIgnoredSignal(signal, error);
+    }
   }
 
   private async expandSnapshotCollections(patterns: readonly string[]): Promise<readonly string[]> {
-    const available = await this.listSnapshotCollections();
+    const signal = this.signal!;
+    let available: Awaited<ReturnType<MongoSourceTask['listSnapshotCollections']>> | null = null;
+    for (let retries = 0; available === null; retries++) {
+      try {
+        available = await this.listSnapshotCollections();
+      } catch (error) {
+        signal.throwIfAborted();
+        await this.waitBeforeRetry('incremental snapshot signal', error, retries, signal);
+        signal.throwIfAborted();
+      }
+    }
     const result = new Set<string>();
     for (const pattern of patterns) {
-      let compiled: RegExp;
-      try {
-        compiled = new RegExp(`^(?:${pattern})$`);
-      } catch (error) {
-        throw new ConnectDataError(`Invalid MongoDB snapshot data-collection pattern '${pattern}'`, { cause: error });
-      }
+      const compiled = compileSnapshotPattern(pattern);
       for (const collection of available) {
         const identifier = collection.database + '.' + collection.name;
         if (compiled.test(identifier)) result.add(identifier);
@@ -744,19 +841,7 @@ class MongoSourceTask implements SourceTask {
   }
 
   private applySnapshotStopRequests(): void {
-    for (const pattern of this.incrementalContext.getDataCollectionsToStop()) {
-      let compiled: RegExp;
-      try {
-        compiled = new RegExp(`^(?:${pattern})$`);
-      } catch (error) {
-        throw new ConnectDataError(`Invalid MongoDB snapshot stop pattern '${pattern}'`, { cause: error });
-      }
-      const current = this.incrementalContext.currentDataCollection;
-      if (current !== null && compiled.test(current.identifier)) this.incrementalContext.nextDataCollection();
-      for (const collection of this.incrementalContext.getDataCollections()) {
-        if (compiled.test(collection.identifier)) this.incrementalContext.removeDataCollectionFromSnapshot(collection.identifier);
-      }
-    }
+    this.incrementalContext.applySnapshotStops();
     if (!this.incrementalContext.snapshotRunning) this.incrementalContext.unsetCorrelationId();
   }
 
@@ -768,15 +853,6 @@ class MongoSourceTask implements SourceTask {
   private isSignalCollection(namespace: CollectionNamespace): boolean {
     const target = this.options.signalDataCollection;
     return target !== null && target.database === namespace.database && target.collection === namespace.collection;
-  }
-
-  private async consumeChanges(stream: ChangeStream<Document, MongoChangeEvent>): Promise<void> {
-    while (!this.signal?.aborted) {
-      const event = await stream.tryNext();
-      if (event === null) continue;
-      const complete = this.splitEventHandler.handle(event);
-      if (complete !== null) await this.handleChange(complete);
-    }
   }
 
   private async handleChange(event: MongoChangeEvent): Promise<void> {
@@ -805,10 +881,6 @@ class MongoSourceTask implements SourceTask {
         const key = event.documentKey?._id;
         if (key !== undefined) {
           const serialized = serializeMongoKey(key);
-          if (!this.incrementalChangedKeys.has(serialized) &&
-            this.incrementalChangedKeys.size >= this.options.maxBufferedBatches * this.options.snapshotFetchSize) {
-            throw new ConnectDataError('MongoDB incremental snapshot exceeded its bounded change-key buffer');
-          }
           this.incrementalChangedKeys.add(serialized);
           this.incrementalWindow.delete(serialized);
         }
@@ -853,7 +925,7 @@ class MongoSourceTask implements SourceTask {
     const valueSchema = mongoEnvelopeSchema(topic);
     const timestamp = Date.now();
     const source = mongoSourceStruct(this.options, namespace, position, timestamp, marker, null);
-    const key = mongoKey(document._id, topic, this.options.jsonSerializationMode);
+    const key = mongoKey(document._id, topic);
     const filteredDocument = this.options.fieldSelector.transformDocument(
       namespace.database + '.' + namespace.collection,
       document,
@@ -950,14 +1022,14 @@ class MongoSourceTask implements SourceTask {
       sourceOffset,
       topic,
       keySchema: mongoKeySchema(topic),
-      key: mongoKey(keyValue, topic, this.options.jsonSerializationMode),
+      key: mongoKey(keyValue, topic),
       valueSchema,
       value,
       timestamp,
     }), this.options.topicNamingStrategy, collectionId);
   }
 
-  private changeStreamOptions(): {
+  private changeStreamOptions(): BSONSerializeOptions & {
     readonly fullDocument: 'off' | 'updateLookup' | 'whenAvailable' | 'required';
     readonly maxAwaitTimeMS: number;
     readonly fullDocumentBeforeChange?: 'whenAvailable' | 'required';
@@ -973,19 +1045,20 @@ class MongoSourceTask implements SourceTask {
       ? undefined
       : this.options.preImageMode === 'when_available' ? 'whenAvailable' : 'required';
     return {
+      ...LOSSLESS_BSON,
+      enableUtf8Validation: false,
       fullDocument,
       maxAwaitTimeMS: this.options.maxAwaitTimeMs,
       ...(fullDocumentBeforeChange === undefined ? {} : { fullDocumentBeforeChange }),
     };
   }
 
-  private openChangeStream(options: {
+  private openChangeStream(options: BSONSerializeOptions & {
     readonly fullDocument: 'off' | 'updateLookup' | 'whenAvailable' | 'required';
     readonly maxAwaitTimeMS: number;
     readonly fullDocumentBeforeChange?: 'whenAvailable' | 'required';
     readonly startAtOperationTime?: Timestamp;
     readonly startAfter?: Document;
-    readonly resumeAfter?: Document;
   }): ChangeStream<Document, MongoChangeEvent> {
     const client = this.client;
     if (client === null) throw new ConnectDataError('MongoDB source task is not connected');
@@ -1053,22 +1126,25 @@ class MongoSourceTask implements SourceTask {
     if (this.options.collectionExclude !== null) {
       conditions.push(collectionNameFilterCondition(collectionNamespaceExpression, this.options.collectionExclude, false));
     }
-    const captureFilter: Document = conditions.length === 0 ? {} : { $and: conditions };
-    const signalCollection = this.options.signalDataCollection;
-    const collectionFilter = signalCollection === null
-      ? captureFilter
-      : { $or: [captureFilter, { 'ns.db': signalCollection.database, 'ns.coll': signalCollection.collection }] };
     const skippedOperations = new Set(this.options.skippedOperations);
-    const operationTypes = [
-      ...(skippedOperations.has('c') ? [] : ['insert']),
-      ...(skippedOperations.has('u') ? [] : ['update', 'replace']),
-      ...(skippedOperations.has('d') ? [] : ['delete']),
-    ];
+    conditions.push({
+      operationType: {
+        $in: [
+          ...(skippedOperations.has('c') ? [] : ['insert']),
+          ...(skippedOperations.has('u') ? [] : ['update', 'replace']),
+          ...(skippedOperations.has('d') ? [] : ['delete']),
+        ],
+      },
+    });
+    const signalCollection = this.options.signalDataCollection;
     return [{
       $match: {
-        $and: [
-          collectionFilter,
-          { operationType: { $in: operationTypes } },
+        $or: [
+          { operationType: 'invalidate' },
+          { $and: conditions },
+          ...(signalCollection === null
+            ? []
+            : [{ 'ns.db': signalCollection.database, 'ns.coll': signalCollection.collection }]),
         ],
       },
     }];
@@ -1128,17 +1204,18 @@ class MongoSplitEventHandler {
       if (this.fragments.length > 0) throw new ConnectDataError('MongoDB change stream is missing an event fragment');
       return event;
     }
-    if (!Number.isSafeInteger(split.fragment) || !Number.isSafeInteger(split.of) ||
-      split.fragment < 1 || split.of < 1 || split.fragment > split.of) {
+    const fragment = Number(split.fragment);
+    const total = Number(split.of);
+    if (!Number.isSafeInteger(fragment) || !Number.isSafeInteger(total) || fragment < 1 || total < 1 || fragment > total) {
       throw new ConnectDataError('MongoDB change stream returned invalid split-event metadata');
     }
     const expectedFragment = this.fragments.length + 1;
     const expectedTotal = this.fragments[0]?.splitEvent?.of;
-    if (split.fragment !== expectedFragment || (expectedTotal !== undefined && split.of !== expectedTotal)) {
+    if (fragment !== expectedFragment || (expectedTotal !== undefined && total !== Number(expectedTotal))) {
       throw new ConnectDataError('MongoDB change stream returned a missing or out-of-order event fragment');
     }
     this.fragments.push(event);
-    if (split.fragment < split.of) return null;
+    if (fragment < total) return null;
     const complete = this.fragments.splice(0);
     return mergeMongoSplitEventFragments(complete);
   }
@@ -1252,12 +1329,13 @@ function normalizeOptions(options: MongoDbSourceConnectorOptions): NormalizedMon
     }
     captureDatabase = options.captureTarget;
   } else if (captureScope === 'collection') {
-    const parts = options.captureTarget?.split('.') ?? [];
-    if (parts.length !== 2 || parts[0]!.trim().length === 0 || parts[1]!.trim().length === 0) {
+    const target = options.captureTarget ?? '';
+    const separator = target.indexOf('.');
+    if (target.slice(0, Math.max(separator, 0)).trim().length === 0 || target.slice(separator + 1).trim().length === 0) {
       throw new ConnectDataError('captureTarget must be <databaseName>.<collectionName> when captureScope is collection');
     }
-    captureDatabase = parts[0]!;
-    captureCollection = parts[1]!;
+    captureDatabase = target.slice(0, separator);
+    captureCollection = target.slice(separator + 1);
   }
   const snapshotMode = options.snapshotMode ?? 'initial';
   if (!['initial', 'never', 'no_data', 'always', 'initial_only', 'when_needed', 'configuration_based', 'custom'].includes(snapshotMode)) {
@@ -1309,6 +1387,16 @@ function normalizeOptions(options: MongoDbSourceConnectorOptions): NormalizedMon
   }
   if (!Number.isSafeInteger(maxAwaitTimeMs) || maxAwaitTimeMs < 0) {
     throw new ConnectDataError('maxAwaitTimeMs must be a non-negative safe integer');
+  }
+  const initialDelayMs = options.reconnect?.initialDelayMs ?? 1_000;
+  const maxDelayMs = options.reconnect?.maxDelayMs ?? Math.max(30_000, initialDelayMs);
+  const maxRetries = options.reconnect?.maxRetries ?? Number.POSITIVE_INFINITY;
+  if (!Number.isSafeInteger(initialDelayMs) || initialDelayMs < 0 || !Number.isSafeInteger(maxDelayMs) ||
+    maxDelayMs < initialDelayMs || maxDelayMs > 2_147_483_647) {
+    throw new ConnectDataError('reconnect delays must satisfy 0 <= initialDelayMs <= maxDelayMs <= 2147483647');
+  }
+  if (maxRetries !== Number.POSITIVE_INFINITY && (!Number.isSafeInteger(maxRetries) || maxRetries < 0)) {
+    throw new ConnectDataError('reconnect.maxRetries must be a non-negative safe integer');
   }
   const legacyFullDocumentBeforeChange = options.fullDocumentBeforeChange ?? 'off';
   if (!['off', 'whenAvailable', 'required'].includes(legacyFullDocumentBeforeChange)) {
@@ -1366,6 +1454,7 @@ function normalizeOptions(options: MongoDbSourceConnectorOptions): NormalizedMon
     incrementalSnapshotWatermarkingStrategy,
     maxBufferedBatches,
     maxAwaitTimeMs,
+    reconnect: Object.freeze({ initialDelayMs, maxDelayMs, maxRetries }),
     jsonSerializationMode,
     tombstonesOnDelete: options.tombstonesOnDelete ?? true,
   });
@@ -1384,16 +1473,16 @@ function parseMongoSignalCollection(value: string | undefined): MongoSignalColle
 
 function createMongoIncrementalSnapshotContext(): IncrementalSnapshotContext<string> {
   return new IncrementalSnapshotContext({
-    encodeKeys: (keys) => EJSON.stringify(keys, { relaxed: false }),
+    encodeKeys: (keys) => optionalMongodb.BSON.EJSON.stringify(keys, { relaxed: false }),
     decodeKeys: (value) => {
-      const parsed = EJSON.parse(value, { relaxed: false }) as unknown;
+      const parsed = optionalMongodb.BSON.EJSON.parse(value, { relaxed: false }) as unknown;
       if (parsed === null) return null;
       if (!Array.isArray(parsed)) throw new ConnectDataError('MongoDB incremental snapshot key must be an array or null');
       return parsed;
     },
     cloneKeys: (keys) => {
       if (keys === null) return null;
-      const parsed = EJSON.parse(EJSON.stringify(keys, { relaxed: false }), { relaxed: false }) as unknown;
+      const parsed = optionalMongodb.BSON.EJSON.parse(optionalMongodb.BSON.EJSON.stringify(keys, { relaxed: false }), { relaxed: false }) as unknown;
       if (!Array.isArray(parsed)) throw new ConnectDataError('MongoDB incremental snapshot key must be an array');
       return Object.freeze(parsed);
     },
@@ -1412,7 +1501,7 @@ function parseMongoFilter(value: string): Document {
   if (value.trim().length === 0) return {};
   let parsed: unknown;
   try {
-    parsed = EJSON.parse(value, { relaxed: false }) as unknown;
+    parsed = optionalMongodb.BSON.EJSON.parse(value, { relaxed: false }) as unknown;
   } catch (error) {
     throw new ConnectDataError('MongoDB incremental snapshot filter contains invalid Extended JSON', { cause: error });
   }
@@ -1420,21 +1509,44 @@ function parseMongoFilter(value: string): Document {
   return parsed;
 }
 
+/** Query operators compare only values of the same BSON type; $expr compares in the order that the _id index has. */
 function buildMongoChunkPredicate(condition: Document, startKey: unknown, maximumKey: unknown): Document {
   const predicates: Document[] = [];
-  if (startKey !== undefined) predicates.push({ _id: { $gt: startKey } });
-  if (maximumKey !== undefined) predicates.push({ _id: { $lte: maximumKey } });
+  if (startKey !== undefined) predicates.push({ $expr: { $gt: ['$_id', { $literal: startKey }] } });
+  if (maximumKey !== undefined) predicates.push({ $expr: { $lte: ['$_id', { $literal: maximumKey }] } });
   if (Object.keys(condition).length > 0) predicates.push(condition);
   if (predicates.length === 0) return {};
   return predicates.length === 1 ? predicates[0]! : { $and: predicates };
 }
 
-function serializeMongoKey(value: unknown): string {
-  return EJSON.stringify(value, { relaxed: false });
+/** Queries return raw documents because with promoteValues=false the driver does not retry a query after an error with a code. */
+function decodeRawDocument(document: Document): Document {
+  return optionalMongodb.BSON.deserialize(document as Uint8Array, { ...LOSSLESS_BSON, validation: { utf8: false } });
 }
 
-function delay(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+function serializeMongoKey(value: unknown): string {
+  return optionalMongodb.BSON.EJSON.stringify(value, { relaxed: false });
+}
+
+function compileSnapshotPattern(pattern: string): RegExp {
+  try {
+    return new RegExp(`^(?:${pattern})$`);
+  } catch (error) {
+    throw new ConnectDataError(`Invalid MongoDB snapshot data-collection pattern '${pattern}'`, { cause: error });
+  }
+}
+
+function waitFor(milliseconds: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, milliseconds);
+    signal.addEventListener('abort', done, { once: true });
+  });
 }
 
 function compileMongoNameFilter(
@@ -1536,11 +1648,31 @@ function isUnavailableResumePosition(error: unknown): boolean {
   let current: unknown = error;
   while (typeof current === 'object' && current !== null) {
     const details = current as { readonly code?: unknown; readonly codeName?: unknown; readonly cause?: unknown };
-    if (details.code === 260 || details.code === 286 ||
+    if (UNAVAILABLE_RESUME_POSITION_CODES.has(Number(details.code)) ||
       details.codeName === 'InvalidResumeToken' || details.codeName === 'ChangeStreamHistoryLost') {
       return true;
     }
     current = details.cause;
+  }
+  return false;
+}
+
+/** CappedPositionLost, InvalidResumeToken, ChangeStreamFatalError ("the resume token was not found") and ChangeStreamHistoryLost. */
+const UNAVAILABLE_RESUME_POSITION_CODES = new Set([136, 260, 280, 286]);
+/** Server errors of the retryable reads and change streams specifications, and NamespaceNotFound for a database being recreated. */
+const TRANSIENT_ERROR_CODES = new Set([
+  6, 7, 26, 43, 50, 63, 89, 91, 133, 134, 150, 189, 234, 262, 9001, 10107, 11600, 11602, 13388, 13435, 13436,
+]);
+
+function isTransientMongoError(error: unknown): boolean {
+  for (let current = error; current instanceof Error; current = current.cause) {
+    const { code, errorLabels } = current as { readonly code?: unknown; readonly errorLabels?: unknown };
+    const labels = Array.isArray(errorLabels) ? errorLabels as readonly unknown[] : [];
+    if (labels.includes('NonResumableChangeStreamError')) return false;
+    if (labels.includes('ResumableChangeStreamError') || labels.includes('RetryableWriteError')) return true;
+    // The code is a BSON Int32 when the command had promoteValues=false.
+    if (TRANSIENT_ERROR_CODES.has(Number(code))) return true;
+    if (/^Mongo(?:Network|ServerSelection|PoolCleared|WaitQueueTimeout|OperationTimeout)/.test(current.name)) return true;
   }
   return false;
 }
@@ -1550,7 +1682,7 @@ function positionFromOffset(offset: SourceOffset): MongoPosition {
   let resumeToken: Document | null = null;
   if (typeof encodedToken === 'string' && encodedToken.length > 0) {
     try {
-      resumeToken = deserialize(Buffer.from(encodedToken, 'base64'));
+      resumeToken = optionalMongodb.BSON.deserialize(Buffer.from(encodedToken, 'base64'));
     } catch (error) {
       throw new ConnectDataError('Saved MongoDB resume token is invalid', { cause: error });
     }
@@ -1593,7 +1725,7 @@ function offsetFromChange(event: MongoChangeEvent, position: { readonly sec: num
 }
 
 function encodeToken(token: Document): string {
-  return Buffer.from(serialize(token)).toString('base64');
+  return Buffer.from(optionalMongodb.BSON.serialize(token)).toString('base64');
 }
 
 function isDocument(value: unknown): value is Document {
@@ -1619,8 +1751,8 @@ function mongoKeySchema(topic: string): Schema {
   return Schema.struct([{ name: 'id', schema: Schema.STRING_SCHEMA }], { name: topic + '.Key' });
 }
 
-function mongoKey(value: unknown, topic: string, mode: MongoJsonMode): Struct {
-  return new Struct(mongoKeySchema(topic)).put('id', stringifyMongo(value, mode)).validate();
+function mongoKey(value: unknown, topic: string): Struct {
+  return new Struct(mongoKeySchema(topic)).put('id', writeMongoJson(value, 'relaxed', { plainLongs: true })).validate();
 }
 
 function mongoEnvelopeSchema(topic: string): Schema {
@@ -1686,7 +1818,7 @@ function mongoSourceStruct(
   event: MongoChangeEvent | null,
 ): Struct {
   const source = new Struct(MONGO_SOURCE_SCHEMA)
-    .put('version', '0.1.0')
+    .put('version', DEBEZIUM_VERSION)
     .put('connector', MONGO_CONNECTOR_NAME)
     .put('name', options.topicPrefix)
     .put('ts_ms', BigInt(timestamp))
@@ -1725,11 +1857,13 @@ function updateDescriptionStruct(
     : null;
   const truncated = Array.isArray(value.truncatedArrays)
     ? value.truncatedArrays.flatMap((entry) => {
-      if (!isDocument(entry) || typeof entry.field !== 'string' || !Number.isSafeInteger(entry.newSize)) return [];
+      if (!isDocument(entry) || typeof entry.field !== 'string') return [];
+      const size = Number(entry.newSize);
+      if (!Number.isSafeInteger(size)) return [];
       const transformedField = fieldSelector.transformFieldPath(namespace, entry.field);
       if (transformedField === null) return [];
       const itemSchema = schema.field('truncatedArrays')!.schema.valueSchema!;
-      return [new Struct(itemSchema).put('field', transformedField).put('size', entry.newSize).validate()];
+      return [new Struct(itemSchema).put('field', transformedField).put('size', size).validate()];
     })
     : null;
   return new Struct(schema)
@@ -1739,15 +1873,85 @@ function updateDescriptionStruct(
     .validate();
 }
 
+type MongoJsonStyle = 'strict' | 'relaxed' | 'extended';
+
+/** Writes the JSON text that Debezium's connector for Java writes in the same mode, down to its spacing. */
 function stringifyMongo(value: unknown, mode: MongoJsonMode, updatedFields = false): string {
-  const options = mode === 'legacy'
-    ? updatedFields ? { relaxed: true } : { legacy: true, relaxed: false }
-    : mode === 'strict'
-      ? { legacy: true, relaxed: false }
-      : mode === 'canonical' || mode === 'extended'
-      ? { relaxed: false }
-      : { relaxed: true };
-  return EJSON.stringify(value, options);
+  const legacyUpdate = mode === 'legacy' && updatedFields;
+  const style = mode === 'canonical' || mode === 'extended' ? 'extended' : mode === 'relaxed' || legacyUpdate ? 'relaxed' : 'strict';
+  return writeMongoJson(value, style, { separator: legacyUpdate ? ', ' : ',' });
+}
+
+function writeMongoJson(
+  value: unknown,
+  style: MongoJsonStyle,
+  { separator = ',', plainLongs = false }: { readonly separator?: string; readonly plainLongs?: boolean } = {},
+): string {
+  const { EJSON } = optionalMongodb.BSON;
+  const options = style === 'strict' ? { legacy: true, relaxed: false } : { relaxed: style === 'relaxed' };
+  const list = (members: readonly unknown[], write: (member: unknown) => string): string =>
+    `[${members.map(write).join(separator)}]`;
+  const object = (members: object, write: (member: unknown) => string): string =>
+    `{${Object.entries(members).map(([name, member]) => `${writeMongoString(name)}: ${write(member)}`).join(separator)}}`;
+  const writeJson = (member: unknown): string => Array.isArray(member) ? list(member, writeJson)
+    : typeof member === 'object' && member !== null ? object(member, writeJson)
+      : typeof member === 'string' ? writeMongoString(member) : JSON.stringify(member);
+  const writeBson = (member: unknown): string => {
+    if (typeof member === 'string') return writeMongoString(member);
+    if (member === undefined) return writeJson({ $undefined: true });
+    if (Array.isArray(member)) return list(member, writeBson);
+    if (isPlainMongoDocument(member)) return object(member, writeBson);
+    if (member instanceof Date) return writeJson({ $date: mongoJsonDate(member, style) });
+    if (member instanceof optionalMongodb.Double) {
+      // Java writes NaN and Infinity without quotes by default, which is not JSON.
+      if (!Number.isFinite(member.value)) return writeJson({ $numberDouble: String(member.value) });
+      return style === 'extended' ? writeJson({ $numberDouble: writeDouble(member.value) }) : writeDouble(member.value);
+    }
+    if (member instanceof optionalMongodb.DBRef) {
+      const { collection, oid, db, fields } = member;
+      return object({ $ref: collection, $id: oid, ...(db === undefined ? {} : { $db: db }), ...fields }, writeBson);
+    }
+    if (member instanceof optionalMongodb.Code && member.scope !== null) {
+      return object({ $code: member.code, $scope: member.scope }, writeBson);
+    }
+    // A Timestamp is a Long, too.
+    if (style === 'relaxed' && member instanceof optionalMongodb.Long && !(member instanceof optionalMongodb.Timestamp)) {
+      // Java writes a plain number here too, but JSON.parse would change the digits of a large one.
+      return plainLongs || Number.isSafeInteger(member.toNumber()) ? member.toString() : writeJson({ $numberLong: member.toString() });
+    }
+    return writeJson(EJSON.serialize(member, options));
+  };
+  return writeBson(value);
+}
+
+const LAST_MILLISECOND_OF_YEAR_9999 = 253_402_300_799_999;
+
+function mongoJsonDate(date: Date, style: MongoJsonStyle): unknown {
+  const milliseconds = date.getTime();
+  if (style === 'strict') return milliseconds;
+  if (style === 'extended' || milliseconds < 0 || milliseconds > LAST_MILLISECOND_OF_YEAR_9999) {
+    return { $numberLong: String(milliseconds) };
+  }
+  return date.toISOString().replace(/\.?0+Z$/, 'Z');
+}
+
+/** Formats a double like Java, which uses an exponent below 0.001 and from 10,000,000. */
+function writeDouble(value: number): string {
+  if (Object.is(value, -0)) return '-0.0';
+  const magnitude = Math.abs(value);
+  if (magnitude === 0 || magnitude >= 1e-3 && magnitude < 1e7) return Number.isInteger(value) ? `${value}.0` : String(value);
+  const shortest = value.toExponential();
+  return (shortest.includes('.') ? shortest : value.toExponential(1)).replace(/e\+?/, 'E');
+}
+
+/** What the Java driver writes as an escape: marks, format and control characters, and everything outside the BMP. */
+const ESCAPED_BY_JAVA = /[^\p{Lu}\p{Ll}\p{Lt}\p{Lo}\p{N}\p{Zs}\p{P}\p{S}]|[\u{10000}-\u{10FFFF}]/gu;
+
+function writeMongoString(value: string): string {
+  const json = JSON.stringify(value);
+  if (/^[ -~]*$/.test(json)) return json;
+  return json.replace(ESCAPED_BY_JAVA, (character) => Array.from({ length: character.length }, (_, index) =>
+    `\\u${character.charCodeAt(index).toString(16).padStart(4, '0')}`).join(''));
 }
 
 function toOptionalBigInt(value: unknown): bigint | null {

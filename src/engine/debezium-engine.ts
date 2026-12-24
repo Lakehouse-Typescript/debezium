@@ -3,7 +3,6 @@ import { ConnectDataError } from '../connect/data.js';
 import { ConnectorRegistry } from '../connect/connector-registry.js';
 import { createBuiltInConnectorRegistry } from '../connect/builtin-connector-registry.js';
 import type { ConnectorConfig, SourceConnector, SourceOffset } from '../connect/connector.js';
-import { MemorySourceOffsetStore } from '../connect/offset-store.js';
 import type { SourceOffsetStore } from '../connect/offset-store.js';
 import type { ConverterRegistry } from '../connect/converter-registry.js';
 import type { SourceRecord } from '../connect/record.js';
@@ -22,6 +21,7 @@ import {
   resolveOffsetCommitPolicy,
   type OffsetCommitPolicy,
 } from './offset-commit-policy.js';
+import { offsetStoreFromConfig } from './configured-offset-store.js';
 
 export interface RecordCommitter<R> {
   markProcessed(record: R, sourceOffsets?: Offsets | Readonly<Record<string, unknown>>): void;
@@ -68,7 +68,8 @@ export interface EngineSignaler {
 export interface DebeziumEngineOptions<R> {
   readonly connector: SourceConnector;
   readonly config: ConnectorConfig;
-  readonly offsets: SourceOffsetStore;
+  /** Stays open when the engine stops. Without it, the engine uses the `offset.storage` properties, or else memory. */
+  readonly offsets?: SourceOffsetStore;
   readonly consumer: ChangeConsumer<R>;
   readonly formatRecord?: (record: SourceRecord) => R | null | Promise<R | null>;
   readonly format?: EngineFormatSelection;
@@ -107,6 +108,7 @@ export class DebeziumEngine<R = SourceRecord> {
   private readonly configuration: ConnectorConfig;
   private readonly shutdownPolicy: EngineShutdown<R> | undefined;
   private readonly offsetStore: EngineOffsetCommitStore;
+  private readonly ownOffsets: SourceOffsetStore | null;
   private readonly signaler: EngineSignaler;
   private readonly recordProcessingThreads: number;
   private readonly recordProcessingOrder: RecordProcessingOrder;
@@ -135,8 +137,9 @@ export class DebeziumEngine<R = SourceRecord> {
     this.onCompletion = options.onCompletion;
     this.configuration = options.config;
     this.shutdownPolicy = options.shutdown;
+    this.ownOffsets = options.offsets === undefined ? offsetStoreFromConfig(options.config) : null;
     this.offsetStore = new EngineOffsetCommitStore(
-      options.offsets,
+      options.offsets ?? this.ownOffsets!,
       resolveOffsetCommitPolicy(options.config, options.offsetCommitPolicy),
     );
     const connectorCallback = options.connectorCallback;
@@ -236,6 +239,11 @@ export class DebeziumEngine<R = SourceRecord> {
       const errors: unknown[] = [];
       try {
         await this.offsetStore.close();
+      } catch (error) {
+        errors.push(error);
+      }
+      try {
+        await this.ownOffsets?.close();
       } catch (error) {
         errors.push(error);
       }
@@ -434,7 +442,7 @@ export class DebeziumEngineBuilder<R = SourceRecord> {
   private readonly connectorName: string | undefined;
   private readonly registry: ConnectorRegistry;
   private config: ConnectorConfig;
-  private offsets: SourceOffsetStore;
+  private offsets: SourceOffsetStore | undefined;
   private formatRecord: ((record: SourceRecord) => R | null | Promise<R | null>) | undefined;
   private format: EngineFormatSelection | undefined;
   private converterRegistry: ConverterRegistry | undefined;
@@ -454,7 +462,7 @@ export class DebeziumEngineBuilder<R = SourceRecord> {
     this.connectorName = 'connectorName' in options ? options.connectorName : undefined;
     this.registry = options.registry ?? createBuiltInConnectorRegistry();
     this.config = Object.freeze({ ...(options.config ?? {}) });
-    this.offsets = options.offsets ?? new MemorySourceOffsetStore();
+    this.offsets = options.offsets;
     this.formatRecord = options.formatRecord;
     this.format = options.format;
     this.converterRegistry = options.converterRegistry;
@@ -563,7 +571,7 @@ export class DebeziumEngineBuilder<R = SourceRecord> {
     const engine = new DebeziumEngine({
       connector,
       config: this.config,
-      offsets: this.offsets,
+      ...(this.offsets === undefined ? {} : { offsets: this.offsets }),
       consumer: this.consumer,
       ...(this.formatRecord === undefined ? {} : { formatRecord: this.formatRecord }),
       ...(this.format === undefined ? {} : { format: this.format }),

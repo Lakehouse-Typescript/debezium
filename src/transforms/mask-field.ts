@@ -2,10 +2,13 @@ import { ConnectDataError, Schema, Struct } from '../connect/data.js';
 import type { ConnectRecord } from '../connect/record.js';
 import type { Transformation } from '../connect/transforms.js';
 
+const DECIMAL = 'org.apache.kafka.connect.data.Decimal';
+
 export type MaskFieldTarget = 'key' | 'value';
 
 export class MaskField<R extends ConnectRecord<R>> implements Transformation<R> {
   private fields: ReadonlySet<string> = new Set();
+  private replacement: string | null = null;
 
   constructor(
     private readonly target: MaskFieldTarget = 'value',
@@ -24,7 +27,12 @@ export class MaskField<R extends ConnectRecord<R>> implements Transformation<R> 
     if (fields === null || fields.length === 0 || fields.some((field) => field.length === 0)) {
       throw new ConnectDataError('fields must be a non-empty list of field names');
     }
+    const replacement = config['replacement'] ?? null;
+    if (replacement !== null && (typeof replacement !== 'string' || replacement.length === 0)) {
+      throw new ConnectDataError('replacement must be a non-empty string');
+    }
     this.fields = new Set(fields);
+    this.replacement = replacement;
   }
 
   apply(record: R): R {
@@ -34,9 +42,9 @@ export class MaskField<R extends ConnectRecord<R>> implements Transformation<R> 
 
     let transformedValue: unknown;
     if (schema === null) {
-      transformedValue = maskSchemaless(value, this.fields);
+      transformedValue = maskSchemaless(value, this.fields, this.replacement);
     } else if (schema.type === 'struct' && value instanceof Struct) {
-      transformedValue = maskStruct(value, schema, this.fields);
+      transformedValue = maskStruct(value, schema, this.fields, this.replacement);
     } else {
       throw new ConnectDataError('MaskField ' + this.target + ' requires a map or struct');
     }
@@ -68,16 +76,14 @@ export class MaskFieldValue<R extends ConnectRecord<R>> extends MaskField<R> {
   }
 }
 
-function maskStruct(source: Struct, schema: Schema, fields: ReadonlySet<string>): Struct {
-  for (const name of fields) {
-    if (schema.field(name) === undefined) throw new ConnectDataError('MaskField field ' + name + ' does not exist in the record schema');
-  }
+function maskStruct(source: Struct, schema: Schema, fields: ReadonlySet<string>, replacement: string | null): Struct {
   const result = new Struct(schema);
   for (const field of schema.fields) {
     const value = source.has(field.name)
       ? source.get(field.name)
       : field.schema.hasDefaultValue ? field.schema.defaultValue : null;
-    result.put(field.name, fields.has(field.name) ? maskSchemaValue(field.schema) : value);
+    if (!fields.has(field.name) || value === null) result.put(field.name, value);
+    else result.put(field.name, replacement === null ? maskSchemaValue(field.schema) : replaceSchemaValue(field.schema, replacement));
   }
   return result;
 }
@@ -92,7 +98,7 @@ function maskSchemaValue(schema: Schema): unknown {
     case 'int64': return 0n;
     case 'boolean': return false;
     case 'string': return '';
-    case 'bytes': return new Uint8Array();
+    case 'bytes': return schema.name === DECIMAL ? new Uint8Array(1) : new Uint8Array();
     case 'array': return [];
     case 'map': return new Map();
     case 'struct':
@@ -107,24 +113,59 @@ function maskEntireStruct(schema: Schema): Struct {
   return value;
 }
 
-function maskSchemaless(value: unknown, fields: ReadonlySet<string>): unknown {
+function replaceSchemaValue(schema: Schema, replacement: string): unknown {
+  switch (schema.type) {
+    case 'string': return replacement;
+    case 'int8': return replacementInteger(replacement, 8);
+    case 'int16': return replacementInteger(replacement, 16);
+    case 'int32': return replacementInteger(replacement, 32);
+    case 'int64': return replacementInteger(replacement, 64);
+    case 'float32':
+    case 'float64': return replacementNumber(replacement);
+    default: throw new ConnectDataError(`MaskField cannot mask ${schema.name ?? schema.type} values with a custom replacement`);
+  }
+}
+
+function replacementNumber(replacement: string): number {
+  const number = replacement.trim().length === 0 ? Number.NaN : Number(replacement);
+  if (!Number.isFinite(number)) throw new ConnectDataError(`Cannot convert replacement ${replacement} to a number`);
+  return number;
+}
+
+function replacementInteger(replacement: string, bits: number): number | bigint {
+  const integer = /^[-+]?\d+$/.test(replacement.trim())
+    ? BigInt(replacement.trim())
+    : BigInt(Math.trunc(replacementNumber(replacement)));
+  if (BigInt.asIntN(bits, integer) !== integer) {
+    throw new ConnectDataError(`Replacement ${replacement} is outside the int${bits} range`);
+  }
+  return bits === 64 ? integer : Number(integer);
+}
+
+function maskSchemaless(value: unknown, fields: ReadonlySet<string>, replacement: string | null): unknown {
   if (value instanceof Map) {
     const result = new Map(value);
     for (const field of fields) {
-      if (value.has(field)) result.set(field, maskUntypedValue(value.get(field)));
+      if (value.has(field)) result.set(field, maskUntypedValue(value.get(field), replacement));
     }
     return result;
   }
   if (!isRecord(value)) throw new ConnectDataError('MaskField requires a schemaless map or object');
   const result: Record<string, unknown> = Object.assign(Object.create(null) as Record<string, unknown>, value);
   for (const field of fields) {
-    if (Object.hasOwn(value, field)) result[field] = maskUntypedValue(value[field]);
+    if (Object.hasOwn(value, field)) result[field] = maskUntypedValue(value[field], replacement);
   }
   return result;
 }
 
-function maskUntypedValue(value: unknown): unknown {
+function maskUntypedValue(value: unknown, replacement: string | null): unknown {
   if (value === null) return null;
+  if (replacement !== null) {
+    if (typeof value === 'string') return replacement;
+    if (typeof value === 'number') return replacementNumber(replacement);
+    if (typeof value === 'bigint') return replacementInteger(replacement, 64);
+    throw new ConnectDataError('MaskField can only mask strings and numbers with a custom replacement');
+  }
   if (typeof value === 'boolean') return false;
   if (typeof value === 'number') return 0;
   if (typeof value === 'bigint') return 0n;

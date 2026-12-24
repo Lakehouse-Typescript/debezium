@@ -1,4 +1,4 @@
-import { Schema, Struct } from '../connect/data.js';
+import { Schema, SchemaBuilder, Struct } from '../connect/data.js';
 import { Circle, Geography, Geometry, Line, Point } from '../connect/geometry.js';
 import { Envelope } from '../connect/envelope.js';
 import { SourceRecord, type RecordHeader } from '../connect/record.js';
@@ -6,17 +6,31 @@ import { transactionBlockSchema, transactionSchemas } from '../connect/transacti
 import type {
   ChangeRecord,
   ChangeRecordColumnMetadata,
+  ChangeRecordLogicalType,
   JsonObject,
   PreciseDecimal,
   SchemaChangeEnvelope,
 } from '../core/types.js';
 import type { NormalizedPostgresConnectorOptions } from './config.js';
 import { temporalPrecision } from './type-modifiers.js';
-import { getChangeRecordDataCollectionId, getChangeRecordSchemaMetadata } from './record-schema-metadata.js';
+import {
+  getChangeRecordDataCollectionId,
+  getChangeRecordSchemaMetadata,
+  getPostgresSnapshotMarker,
+} from './record-schema-metadata.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
+import { decimalSchema, variableScaleDecimalSchema } from '../connect/decimal.js';
+import { isUnchangedToastColumn } from './pgoutput.js';
+import { unavailableConnectValue, zeroConnectValue } from './placeholder-values.js';
 import { SchemaChangeRecordBuilder } from '../connect/schema-change.js';
 import { ColumnMappers } from '../relational/column-mappers.js';
 import { CustomConverterRegistry } from '../relational/custom-converters.js';
-import { buildRelationalFieldSchema, convertRelationalValue } from '../relational/record-conversion.js';
+import {
+  buildRelationalFieldSchema,
+  resolveRelationalConversion,
+  type RelationalConversion,
+} from '../relational/record-conversion.js';
+import { temporalConversion, type TemporalConversion } from '../relational/temporal-precision.js';
 import type { RelationalColumnMetadata } from '../relational/column-metadata.js';
 import { augmentSourceRecordKey, dataCollectionId } from '../relational/topic-naming-strategy.js';
 
@@ -24,9 +38,20 @@ interface TableSchemas {
   readonly beforeRow: Schema;
   readonly afterRow: Schema;
   readonly envelope: Schema;
-  readonly valueColumns: readonly ChangeRecordColumnMetadata[];
+  readonly columns: readonly ColumnPlan[];
 }
 
+/** A column with its conversion already resolved. */
+interface ColumnPlan {
+  readonly metadata: ChangeRecordColumnMetadata;
+  readonly relational: RelationalColumnMetadata;
+  readonly convert: RelationalConversion;
+  readonly temporal: TemporalConversion | null;
+}
+
+const MAX_SCHEMA_VARIANTS = 256;
+
+const SPARSE_VECTOR_SCHEMA_NAME = 'io.debezium.data.SparseDoubleVector';
 const optionalLong = Schema.primitive('int64', { optional: true });
 const optionalString = Schema.primitive('string', { optional: true });
 const sourceSchema = Schema.struct([
@@ -39,8 +64,8 @@ const sourceSchema = Schema.struct([
   { name: 'sequence', schema: optionalString },
   { name: 'ts_us', schema: optionalLong },
   { name: 'ts_ns', schema: optionalLong },
-  { name: 'schema', schema: optionalString },
-  { name: 'table', schema: optionalString },
+  { name: 'schema', schema: Schema.STRING_SCHEMA },
+  { name: 'table', schema: Schema.STRING_SCHEMA },
   { name: 'txId', schema: optionalLong },
   { name: 'lsn', schema: optionalLong },
   { name: 'xmin', schema: optionalLong },
@@ -78,7 +103,9 @@ const arrayElementTypes = new Map<number, number>([
 ]);
 
 export class PostgresConnectRecordBuilder {
-  private readonly tableSchemas = new Map<string, { readonly fingerprint: string; readonly schemas: TableSchemas }>();
+  private readonly tableSchemas = new WeakMap<object, Map<string, TableSchemas>>();
+  private readonly inferredSchemas = new Map<string, { readonly fingerprint: string; readonly schemas: TableSchemas }>();
+  private readonly keySchemas = new WeakMap<object, Map<string, KeySchema>>();
   private readonly schemaChangeBuilder: SchemaChangeRecordBuilder;
 
   constructor(
@@ -175,18 +202,17 @@ export class PostgresConnectRecordBuilder {
       record.topic,
       dataCollection,
       metadata?.valueFields ?? [],
-      metadata?.keyFields ?? [],
       [before, after],
     );
     const key = this.buildKey(record.topic, record.key, metadata?.keyFields ?? [], dataCollection);
-    const source = makeSourceStruct(isRecord(value.source) ? value.source : {});
+    const source = makeSourceStruct(isRecord(value.source) ? value.source : {}, getPostgresSnapshotMarker(record));
     const envelope = new Struct(tableSchemas.envelope)
-      .put('before', makeRowStruct(
-        tableSchemas.beforeRow, before, tableSchemas.valueColumns, this.options, this.customConverters, this.columnMappers, dataCollection,
-      ))
-      .put('after', makeRowStruct(
-        tableSchemas.afterRow, after, tableSchemas.valueColumns, this.options, this.customConverters, this.columnMappers, dataCollection,
-      ))
+      .put('before', before === null
+        ? null
+        : makeStruct(tableSchemas.beforeRow, before, tableSchemas.columns, this.options))
+      .put('after', after === null
+        ? null
+        : makeStruct(tableSchemas.afterRow, after, tableSchemas.columns, this.options))
       .put('op', typeof value.op === 'string' ? value.op : 'u')
       .put('source', source)
       .put('transaction', makeTransactionBlock(value.transaction))
@@ -317,72 +343,88 @@ export class PostgresConnectRecordBuilder {
     const fields = metadataFields.length === 0
       ? Object.keys(value).map((name) => ({ name, nativeType: -1, nativeTypeModifier: -1 }))
       : metadataFields;
+    const { schema, columns } = this.getKeySchema(topic, value, fields, metadataFields.length > 0, dataCollection);
+    return { schema, value: makeStruct(schema, value, columns, this.options) };
+  }
+
+  private getKeySchema(
+    topic: string,
+    value: JsonObject,
+    fields: readonly ChangeRecordColumnMetadata[],
+    cacheable: boolean,
+    dataCollection: string,
+  ): KeySchema {
+    // Unique indexes that treat nulls as equal can put a null into the key.
+    const nullable = fields.filter((field) => value[field.name] === null || value[field.name] === undefined);
+    const variant = JSON.stringify([topic, arrayDepths(fields, value), nullable.map((field) => field.name)]);
+    const cache = cacheable ? variantsOf(this.keySchemas, fields) : undefined;
+    const cached = cache?.get(variant);
+    if (cached !== undefined) return cached;
     const schema = Schema.struct(fields.map((field) => ({
       name: field.name,
-      schema: buildRelationalFieldSchema(
-        postgresColumnMetadata(field, dataCollection, false),
-        postgresColumnSchema(field, false, [value[field.name]], this.options),
-        this.customConverters,
-        this.columnMappers,
-      ),
+      schema: this.buildFieldSchema(field, dataCollection, nullable.includes(field), [value[field.name]]),
     })), { name: topic + '.Key' });
-    return {
-      schema,
-      value: makeStruct(
-        schema,
-        value,
-        fields,
-        this.options,
-        this.customConverters,
-        this.columnMappers,
-        dataCollection,
-      ),
-    };
+    const result = Object.freeze({ schema, columns: this.planColumns(fields, dataCollection) });
+    cache?.set(variant, result);
+    return result;
   }
 
   private getTableSchemas(
     topic: string,
     dataCollection: string,
     valueFields: readonly ChangeRecordColumnMetadata[],
-    keyFields: readonly ChangeRecordColumnMetadata[],
-    samples: readonly (JsonObject | null)[],
+    samples: readonly [JsonObject | null, JsonObject | null],
   ): TableSchemas {
     const columns = valueFields.length === 0 ? inferFields(samples) : valueFields;
-    const beforeSamples = [samples[0] ?? samples[1] ?? null];
-    const afterSamples = [samples[1] ?? samples[0] ?? null];
-    const dimensions = (rows: readonly (JsonObject | null)[]): readonly number[] => columns.map((field) =>
-      field.arrayElementType !== undefined || arrayElementTypes.has(field.nativeType)
-        ? arrayDimensions(valuesFor(field.name, rows))
-        : 0);
-    const beforeDimensions = dimensions(beforeSamples);
-    const afterDimensions = dimensions(afterSamples);
-    const fingerprint = JSON.stringify([
-      columns.map(columnFingerprint),
-      keyFields.map(columnFingerprint),
-      beforeDimensions,
-      afterDimensions,
-      dataCollection,
-      this.options.decimalHandlingMode,
-      this.options.intervalHandlingMode,
-      this.options.hstoreHandlingMode,
-    ]);
-    const cached = this.tableSchemas.get(topic);
-    if (cached?.fingerprint === fingerprint) return cached.schemas;
+    const beforeSample = samples[0] ?? samples[1];
+    const afterSample = samples[1] ?? samples[0];
+    const beforeDepths = arrayDepths(columns, beforeSample);
+    const afterDepths = beforeSample === afterSample ? beforeDepths : arrayDepths(columns, afterSample);
+    const nullable = columns.filter((column) => column.optional === false &&
+      samples.some((row) => row !== null && hasNoValue(column, row, this.options))).map((column) => column.name);
+    const variant = [topic, beforeDepths, afterDepths, ...nullable].join('\u0000');
 
-    const makeRow = (rows: readonly (JsonObject | null)[]): Schema =>
-      Schema.struct(columns.map((field) => ({
-        name: field.name,
-        schema: buildRelationalFieldSchema(
-          postgresColumnMetadata(field, dataCollection),
-          postgresColumnSchema(field, field.optional ?? true, valuesFor(field.name, rows), this.options),
-          this.customConverters,
-          this.columnMappers,
-        ),
-      })), { name: topic + '.Value' }).withOptional();
-    const beforeRow = makeRow(beforeSamples);
-    const afterRow = beforeDimensions.every((depth, index) => depth === afterDimensions[index])
-      ? beforeRow
-      : makeRow(afterSamples);
+    if (valueFields.length === 0) {
+      const fingerprint = JSON.stringify([variant, columns.map((column) => column.name),
+        columns.map((column) => inferSchema(valuesFor(column.name, samples), true).type)]);
+      const cached = this.inferredSchemas.get(topic);
+      if (cached?.fingerprint === fingerprint) return cached.schemas;
+      const schemas = this.buildTableSchemas(topic, dataCollection, columns, nullable, beforeSample, afterSample, false);
+      this.inferredSchemas.set(topic, { fingerprint, schemas });
+      return schemas;
+    }
+
+    const variants = variantsOf(this.tableSchemas, valueFields);
+    let schemas = variants.get(variant);
+    if (schemas === undefined) {
+      schemas = this.buildTableSchemas(
+        topic, dataCollection, columns, nullable, beforeSample, afterSample, beforeDepths === afterDepths,
+      );
+      variants.set(variant, schemas);
+    }
+    return schemas;
+  }
+
+  private buildTableSchemas(
+    topic: string,
+    dataCollection: string,
+    columns: readonly ChangeRecordColumnMetadata[],
+    nullable: readonly string[],
+    beforeSample: JsonObject | null,
+    afterSample: JsonObject | null,
+    sameRow: boolean,
+  ): TableSchemas {
+    const makeRow = (sample: JsonObject | null): Schema => Schema.struct(columns.map((column) => ({
+      name: column.name,
+      schema: this.buildFieldSchema(
+        column,
+        dataCollection,
+        (column.optional ?? true) || nullable.includes(column.name),
+        valuesFor(column.name, [sample]),
+      ),
+    })), { name: topic + '.Value', optional: true });
+    const beforeRow = makeRow(beforeSample);
+    const afterRow = sameRow || beforeSample === afterSample ? beforeRow : makeRow(afterSample);
     const envelope = Envelope.defineSchema()
       .withName(Envelope.schemaName(topic))
       .withSchema(beforeRow, 'before')
@@ -391,10 +433,93 @@ export class PostgresConnectRecordBuilder {
       .withTransaction(transactionBlockSchema())
       .build()
       .schema;
-    const schemas = Object.freeze({ beforeRow, afterRow, envelope, valueColumns: columns });
-    this.tableSchemas.set(topic, { fingerprint, schemas });
-    return schemas;
+    return Object.freeze({ beforeRow, afterRow, envelope, columns: this.planColumns(columns, dataCollection) });
   }
+
+  private buildFieldSchema(
+    column: ChangeRecordColumnMetadata,
+    dataCollection: string,
+    optional: boolean,
+    samples: readonly unknown[],
+  ): Schema {
+    let schema = postgresColumnSchema(column, optional, samples, this.options);
+    if (column.hasDefaultValue === true && !optional) {
+      const defaultValue = toConnectValue(schema, column.defaultValue, column, this.options);
+      if (defaultValue !== null) schema = SchemaBuilder.from(schema).defaultValue(defaultValue).build();
+    }
+    schema = temporalConversion(schema, this.options.timePrecisionMode)?.schema ?? schema;
+    return buildRelationalFieldSchema(
+      postgresColumnMetadata(column, dataCollection, optional),
+      schema,
+      this.customConverters,
+      this.columnMappers,
+    );
+  }
+
+  private planColumns(columns: readonly ChangeRecordColumnMetadata[], dataCollection: string): readonly ColumnPlan[] {
+    return columns.map((metadata) => {
+      const relational = postgresColumnMetadata(metadata, dataCollection);
+      return {
+        metadata,
+        relational,
+        convert: resolveRelationalConversion(relational, this.customConverters, this.columnMappers),
+        temporal: temporalConversion(postgresColumnSchema(metadata, true, [], this.options), this.options.timePrecisionMode),
+      };
+    });
+  }
+}
+
+interface KeySchema {
+  readonly schema: Schema;
+  readonly columns: readonly ColumnPlan[];
+}
+
+/** Schemas of one table differ only in array depth and in required columns that turn out to hold no value. */
+function variantsOf<T>(cache: WeakMap<object, Map<string, T>>, owner: object): Map<string, T> {
+  let variants = cache.get(owner);
+  if (variants === undefined) {
+    variants = new Map();
+    cache.set(owner, variants);
+  } else if (variants.size > MAX_SCHEMA_VARIANTS) {
+    variants.clear();
+  }
+  return variants;
+}
+
+function arrayDepths(columns: readonly ChangeRecordColumnMetadata[], row: JsonObject | null): string {
+  let depths = '';
+  for (const column of columns) {
+    if (column.arrayElementType === undefined && !arrayElementTypes.has(column.baseType ?? column.nativeType)) continue;
+    depths += `${row === null ? 1 : arrayDimensions([row[column.name]])},`;
+  }
+  return depths;
+}
+
+/**
+ * Whether a column the catalog declares NOT NULL holds nothing that can be sent. The WAL may predate the constraint,
+ * and some values have no Connect form: NaN in a precise decimal, or an unchanged TOAST value without a placeholder.
+ */
+function hasNoValue(
+  column: ChangeRecordColumnMetadata,
+  row: JsonObject,
+  options: NormalizedPostgresConnectorOptions,
+): boolean {
+  if (!Object.hasOwn(row, column.name)) return false;
+  const value = row[column.name];
+  if (value === null || value === undefined) return true;
+  if (typeof value !== 'string' && !(value instanceof Uint8Array)) return false;
+  if (isSpecialNumber(value)) return isPreciseNumeric(column, options);
+  return isUnchangedToastColumn(row, column.name) &&
+    unavailableConnectValue(postgresColumnSchema(column, true, [], options), options.unavailableValuePlaceholder) === null;
+}
+
+function isPreciseNumeric(column: ChangeRecordColumnMetadata, options: NormalizedPostgresConnectorOptions): boolean {
+  return options.decimalHandlingMode === 'precise' && column.arrayElementType === undefined &&
+    (column.baseType ?? column.nativeType) === 1700;
+}
+
+function isSpecialNumber(value: unknown): value is string {
+  return value === 'NaN' || value === 'Infinity' || value === '-Infinity';
 }
 
 function isSchemaChangeEnvelope(value: unknown): value is SchemaChangeEnvelope {
@@ -417,21 +542,21 @@ function snapshotSchema(): Schema {
   });
 }
 
-function makeSourceStruct(source: JsonObject): Struct {
+function makeSourceStruct(source: JsonObject, snapshotMarker?: string): Struct {
   return new Struct(sourceSchema)
-    .put('version', stringValue(source.version ?? '0.1.0'))
+    .put('version', stringValue(source.version ?? DEBEZIUM_VERSION))
     .put('connector', stringValue(source.connector ?? 'postgresql'))
     .put('name', stringValue(source.name))
     .put('ts_ms', asInt64(source.ts_ms))
-    .put('snapshot', source.snapshot === 'incremental'
+    .put('snapshot', snapshotMarker ?? (source.snapshot === 'incremental'
       ? 'incremental'
-      : source.snapshot === true ? 'true' : source.snapshot === false ? 'false' : null)
+      : source.snapshot === true ? 'true' : source.snapshot === false ? 'false' : null))
     .put('db', stringValue(source.db))
     .put('sequence', nullableString(source.sequence))
     .put('ts_us', asOptionalInt64(source.ts_us))
     .put('ts_ns', asOptionalInt64(source.ts_ns))
-    .put('schema', nullableString(source.schema))
-    .put('table', nullableString(source.table))
+    .put('schema', stringValue(source.schema))
+    .put('table', stringValue(source.table))
     .put('txId', asOptionalInt64(source.txId))
     .put('lsn', asOptionalInt64(source.lsn))
     .put('xmin', asOptionalInt64(source.xmin))
@@ -448,44 +573,28 @@ function makeTransactionBlock(value: unknown): Struct | null {
     .put('data_collection_order', asInt64(value.data_collection_order));
 }
 
-function makeRowStruct(
-  schema: Schema,
-  row: JsonObject | null,
-  columns: readonly ChangeRecordColumnMetadata[],
-  options: NormalizedPostgresConnectorOptions,
-  customConverters: CustomConverterRegistry,
-  columnMappers: ColumnMappers,
-  dataCollection: string,
-): Struct | null {
-  return row === null
-    ? null
-    : makeStruct(schema, row, columns, options, customConverters, columnMappers, dataCollection);
-}
-
 function makeStruct(
   schema: Schema,
-  value: JsonObject,
-  columns: readonly ChangeRecordColumnMetadata[],
+  row: JsonObject,
+  columns: readonly ColumnPlan[],
   options: NormalizedPostgresConnectorOptions,
-  customConverters: CustomConverterRegistry,
-  columnMappers: ColumnMappers,
-  dataCollection: string,
 ): Struct {
-  const columnByName = new Map(columns.map((column) => [column.name, column]));
   const result = new Struct(schema);
-  for (const field of schema.fields) {
-    const raw = Object.hasOwn(value, field.name) ? value[field.name] : null;
-    const column = columnByName.get(field.name) ?? { name: field.name, nativeType: -1, nativeTypeModifier: -1 };
-    result.put(field.name, convertRelationalValue(
-      postgresColumnMetadata(column, dataCollection),
-      raw,
-      field.schema,
-      customConverters,
-      columnMappers,
-      (input, outputSchema) => toConnectValue(outputSchema, input, column, options),
-    ));
+  for (let index = 0; index < columns.length; index++) {
+    const { metadata, convert, temporal } = columns[index]!;
+    const field = schema.fields[index]!;
+    const present = Object.hasOwn(row, field.name);
+    let value = convert(present ? row[field.name] : null, field.schema, (input, outputSchema) =>
+      isUnchangedToastColumn(row, field.name)
+        ? unavailableConnectValue(outputSchema, options.unavailableValuePlaceholder, metadata.logicalType === 'hstore')
+        : temporal === null ? toConnectValue(outputSchema, input, metadata, options) : temporal.convert(input, !field.schema.optional));
+    if (value === null && !present && !field.schema.optional) {
+      // Without REPLICA IDENTITY FULL, PostgreSQL sends only the key of a deleted row.
+      value = field.schema.hasDefaultValue ? field.schema.defaultValue : zeroConnectValue(field.schema);
+    }
+    result.put(field.name, value);
   }
-  return result.validate();
+  return result;
 }
 
 function postgresColumnSchema(
@@ -494,15 +603,17 @@ function postgresColumnSchema(
   samples: readonly unknown[],
   options: NormalizedPostgresConnectorOptions,
 ): Schema {
-  const nativeType = column.nativeType;
+  const nativeType = column.baseType ?? column.nativeType;
+  const nativeTypeModifier = column.baseTypeModifier ?? column.nativeTypeModifier;
   const opts = { optional: optionalField };
   const arrayElementType = column.arrayElementType ?? arrayElementTypes.get(nativeType);
   if (arrayElementType !== undefined) {
     const elementColumn: ChangeRecordColumnMetadata = {
       name: column.name,
       nativeType: arrayElementType,
-      nativeTypeModifier: column.nativeTypeModifier,
+      nativeTypeModifier,
       ...(column.logicalType === undefined ? {} : { logicalType: column.logicalType }),
+      ...(column.enumValues === undefined ? {} : { enumValues: column.enumValues }),
     };
     const arraySamples = samples.flatMap((sample) => Array.isArray(sample) ? sample : []);
     let schema = postgresColumnSchema(elementColumn, true, arraySamples, options);
@@ -511,8 +622,7 @@ function postgresColumnSchema(
     }
     return schema;
   }
-  if (column.logicalType === 'geometry') return Geometry.schema();
-  if (column.logicalType === 'geography') return geographySchema(optionalField);
+  if (column.logicalType !== undefined) return logicalColumnSchema(column, column.logicalType, optionalField, options);
   switch (nativeType) {
     case 16: return Schema.primitive('boolean', opts);
     case 17: return Schema.primitive(options.binaryHandlingMode === 'bytes' ? 'bytes' : 'string', opts);
@@ -524,7 +634,7 @@ function postgresColumnSchema(
     case 700: return Schema.primitive('float32', opts);
     case 701: return Schema.primitive('float64', opts);
     case 790: return decimalColumnSchema(options.decimalHandlingMode, options.moneyFractionDigits, optionalField);
-    case 1700: return numericColumnSchema(column.nativeTypeModifier, options.decimalHandlingMode, optionalField);
+    case 1700: return numericColumnSchema(nativeTypeModifier, options.decimalHandlingMode, optionalField);
     case 25:
     case 1042:
     case 1043:
@@ -555,25 +665,27 @@ function postgresColumnSchema(
         ...opts,
         ...((nativeType === 114 || nativeType === 3802) ? { name: 'io.debezium.data.Json', version: 1 } : {}),
         ...(nativeType === 2950 ? { name: 'io.debezium.data.Uuid', version: 1 } : {}),
+        ...(nativeType === 142 ? { name: 'io.debezium.data.Xml', version: 1 } : {}),
+        ...(nativeType === 3614 ? { name: 'io.debezium.data.Tsvector', version: 1 } : {}),
       });
     case 600: return Point.schema(optionalField);
     case 601:
     case 602:
     case 603:
-    case 604: return Geometry.schema();
-    case 628: return Line.schema();
-    case 718: return Circle.schema();
+    case 604: return Geometry.schema().withOptional(optionalField);
+    case 628: return Line.schema().withOptional(optionalField);
+    case 718: return Circle.schema().withOptional(optionalField);
     case 1082:
       return Schema.primitive('int32', { name: 'io.debezium.time.Date', optional: optionalField, version: 1 });
     case 1083:
-      return Schema.primitive(temporalPrecision(column.nativeTypeModifier) > 3 ? 'int64' : 'int32', {
-        name: temporalPrecision(column.nativeTypeModifier) > 3 ? 'io.debezium.time.MicroTime' : 'io.debezium.time.Time',
+      return Schema.primitive(temporalPrecision(nativeTypeModifier) > 3 ? 'int64' : 'int32', {
+        name: temporalPrecision(nativeTypeModifier) > 3 ? 'io.debezium.time.MicroTime' : 'io.debezium.time.Time',
         optional: optionalField,
         version: 1,
       });
     case 1114:
       return Schema.primitive('int64', {
-        name: temporalPrecision(column.nativeTypeModifier) > 3 ? 'io.debezium.time.MicroTimestamp' : 'io.debezium.time.Timestamp',
+        name: temporalPrecision(nativeTypeModifier) > 3 ? 'io.debezium.time.MicroTimestamp' : 'io.debezium.time.Timestamp',
         optional: optionalField,
         version: 1,
       });
@@ -586,22 +698,22 @@ function postgresColumnSchema(
     case 1266:
       return Schema.primitive('string', { name: 'io.debezium.time.ZonedTime', optional: optionalField, version: 1 });
     case 1560:
-      if (column.nativeTypeModifier === 1 ||
-        (column.nativeTypeModifier < 0 && samples.some((sample) => typeof sample === 'boolean'))) {
+      if (nativeTypeModifier === 1 ||
+        (nativeTypeModifier < 0 && samples.some((sample) => typeof sample === 'boolean'))) {
         return Schema.primitive('boolean', opts);
       }
       return Schema.primitive('bytes', {
         ...opts,
         name: 'io.debezium.data.Bits',
         version: 1,
-        ...(column.nativeTypeModifier > 0 ? { parameters: { length: String(column.nativeTypeModifier) } } : {}),
+        ...(nativeTypeModifier > 0 ? { parameters: { length: String(nativeTypeModifier) } } : {}),
       });
     case 1562:
       return Schema.primitive('bytes', {
         ...opts,
         name: 'io.debezium.data.Bits',
         version: 1,
-        parameters: { length: String(column.nativeTypeModifier < 0 ? 2_147_483_647 : column.nativeTypeModifier) },
+        parameters: { length: String(nativeTypeModifier < 0 ? 2_147_483_647 : nativeTypeModifier) },
       });
     case 3904:
     case 3906:
@@ -615,42 +727,56 @@ function postgresColumnSchema(
   }
 }
 
-function numericColumnSchema(typeModifier: number, mode: 'precise' | 'string' | 'double', optionalField: boolean): Schema {
-  if (mode === 'string') return Schema.primitive('string', { optional: optionalField });
-  if (mode === 'double') return Schema.primitive('float64', { optional: optionalField });
-  if (typeModifier < 0) {
-    return Schema.struct([
-      { name: 'scale', schema: Schema.INT32_SCHEMA },
-      { name: 'value', schema: Schema.BYTES_SCHEMA },
-    ], {
-      name: 'io.debezium.data.VariableScaleDecimal',
-      version: 1,
-      optional: optionalField,
-      doc: 'Variable scaled decimal',
-    });
+function logicalColumnSchema(
+  column: ChangeRecordColumnMetadata,
+  logicalType: ChangeRecordLogicalType,
+  optional: boolean,
+  options: NormalizedPostgresConnectorOptions,
+): Schema {
+  switch (logicalType) {
+    case 'geometry': return Geometry.schema().withOptional(optional);
+    case 'geography': return geographySchema(optional);
+    case 'enum':
+      return Schema.primitive('string', {
+        name: 'io.debezium.data.Enum',
+        version: 1,
+        optional,
+        parameters: { allowed: (column.enumValues ?? []).join(',') },
+      });
+    case 'hstore':
+      if (options.hstoreHandlingMode === 'map') return Schema.map(Schema.STRING_SCHEMA, optionalString, { optional });
+      return options.hstoreHandlingMode === 'json'
+        ? Schema.primitive('string', { name: 'io.debezium.data.Json', version: 1, optional })
+        : Schema.primitive('string', { optional });
+    case 'ltree':
+      return Schema.primitive('string', { name: 'io.debezium.data.Ltree', version: 1, optional });
+    case 'vector':
+      return Schema.array(Schema.FLOAT64_SCHEMA, { name: 'io.debezium.data.DoubleVector', version: 1, optional });
+    case 'halfvec':
+      return Schema.array(Schema.FLOAT32_SCHEMA, { name: 'io.debezium.data.FloatVector', version: 1, optional });
+    case 'sparsevec':
+      return Schema.struct([
+        { name: 'dimensions', schema: Schema.INT16_SCHEMA },
+        { name: 'vector', schema: Schema.map(Schema.INT16_SCHEMA, Schema.FLOAT64_SCHEMA) },
+      ], { name: SPARSE_VECTOR_SCHEMA_NAME, version: 1, doc: 'Sparse double vector', optional });
   }
+}
+
+function numericColumnSchema(typeModifier: number, mode: 'precise' | 'string' | 'double', optional: boolean): Schema {
+  if (mode === 'string') return Schema.primitive('string', { optional });
+  if (mode === 'double') return Schema.primitive('float64', { optional });
+  if (typeModifier < 0) return variableScaleDecimalSchema(optional);
   const encoded = typeModifier - 4;
   const precision = (encoded >>> 16) & 0xffff;
   const rawScale = encoded & 0x7ff;
   const scale = (rawScale & 0x400) === 0 ? rawScale : rawScale - 0x800;
-  return Schema.primitive('bytes', {
-    name: 'org.apache.kafka.connect.data.Decimal',
-    optional: optionalField,
-    parameters: {
-      scale: String(scale),
-      ...(precision === 0 ? {} : { 'connect.decimal.precision': String(precision) }),
-    },
-  });
+  return decimalSchema(scale, { optional, ...(precision === 0 ? {} : { precision }) });
 }
 
-function decimalColumnSchema(mode: 'precise' | 'string' | 'double', scale: number, optionalField: boolean): Schema {
-  if (mode === 'string') return Schema.primitive('string', { optional: optionalField });
-  if (mode === 'double') return Schema.primitive('float64', { optional: optionalField });
-  return Schema.primitive('bytes', {
-    name: 'org.apache.kafka.connect.data.Decimal',
-    optional: optionalField,
-    parameters: { scale: String(scale) },
-  });
+function decimalColumnSchema(mode: 'precise' | 'string' | 'double', scale: number, optional: boolean): Schema {
+  if (mode === 'string') return Schema.primitive('string', { optional });
+  if (mode === 'double') return Schema.primitive('float64', { optional });
+  return decimalSchema(scale, { optional });
 }
 
 function toConnectValue(
@@ -660,17 +786,23 @@ function toConnectValue(
   options: NormalizedPostgresConnectorOptions,
 ): unknown {
   if (value === null || value === undefined) return null;
+  // Connect decimals have no NaN or infinity. Debezium sends null for them as well.
+  if (isSpecialNumber(value) && isDecimalSchema(schema)) return null;
   if (schema.name === 'io.debezium.data.VariableScaleDecimal') {
     if (!isPreciseDecimal(value)) throw new TypeError('PostgreSQL numeric field ' + column.name + ' requires a precise decimal value');
     return new Struct(schema).put('scale', value.scale).put('value', value.value);
   }
   if (schema.name === 'org.apache.kafka.connect.data.Decimal') {
-    if (typeof value === 'string' && options.decimalHandlingMode === 'precise') {
-      throw new TypeError('PostgreSQL decimal field ' + column.name + ' cannot encode special values in precise mode');
+    if (!isPreciseDecimal(value)) throw new TypeError('PostgreSQL decimal field ' + column.name + ' requires a precise decimal value');
+    return value.value;
+  }
+  if (schema.name === SPARSE_VECTOR_SCHEMA_NAME) {
+    if (!isRecord(value) || !isRecord(value.vector)) {
+      throw new TypeError('PostgreSQL sparse vector field ' + column.name + ' requires dimensions and elements');
     }
-    if (typeof value === 'string' && options.decimalHandlingMode === 'double') return Number(value);
-    if (typeof value === 'number' && options.decimalHandlingMode === 'double') return value;
-    if (isPreciseDecimal(value)) return value.value;
+    return new Struct(schema)
+      .put('dimensions', value.dimensions)
+      .put('vector', new Map(Object.entries(value.vector).map(([index, element]) => [Number(index), element])));
   }
   if (schema.name === Point.LOGICAL_NAME) {
     if (!isRecord(value)) throw new TypeError('PostgreSQL point field ' + column.name + ' requires coordinates');
@@ -731,8 +863,14 @@ function toConnectValue(
     return Number(value);
   }
   if (schema.type === 'int64' && typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
-  if ((schema.type === 'float32' || schema.type === 'float64') && typeof value === 'bigint') return Number(value);
+  if ((schema.type === 'float32' || schema.type === 'float64') &&
+    (typeof value === 'bigint' || isSpecialNumber(value))) return Number(value);
   return value;
+}
+
+function isDecimalSchema(schema: Schema): boolean {
+  return schema.name === 'org.apache.kafka.connect.data.Decimal' ||
+    schema.name === 'io.debezium.data.VariableScaleDecimal';
 }
 
 function geometricNumber(value: unknown, description: string, columnName: string): number {
@@ -794,25 +932,6 @@ function valuesFor(name: string, samples: readonly (JsonObject | null)[]): reado
 function arrayDimensions(samples: readonly unknown[]): number {
   const depth = (value: unknown): number => Array.isArray(value) ? 1 + depth(value[0]) : 0;
   return Math.max(1, ...samples.map(depth));
-}
-
-function columnFingerprint(column: ChangeRecordColumnMetadata): readonly unknown[] {
-  return [
-    column.name,
-    column.nativeType,
-    column.nativeTypeModifier,
-    column.logicalType ?? null,
-    column.arrayElementType ?? null,
-    column.jdbcType ?? null,
-    column.typeName ?? null,
-    column.typeExpression ?? null,
-    column.length ?? null,
-    column.scale ?? null,
-    column.optional ?? null,
-    column.hasDefaultValue ?? null,
-    column.charsetName ?? null,
-    column.comment ?? null,
-  ];
 }
 
 function postgresColumnMetadata(

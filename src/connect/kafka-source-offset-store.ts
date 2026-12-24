@@ -9,6 +9,7 @@ import {
   type ProducerConfig,
 } from 'kafkajs';
 import { ConnectDataError } from './data.js';
+import { fetchTopicOffsets } from './kafka-topic.js';
 import { JsonConverter } from './converter.js';
 import type { SourcePartition } from './connector.js';
 import { canonicalSourcePartition, MemorySourceOffsetStore } from './offset-store.js';
@@ -148,7 +149,7 @@ export class KafkaJsSourceOffsetStore extends MemorySourceOffsetStore {
       });
     }
 
-    const partitions = await this.admin.fetchTopicOffsets(this.topic);
+    const partitions = await fetchTopicOffsets(this.admin, this.topic);
     if (partitions.length === 0) throw new ConnectDataError(`Kafka offset topic ${this.topic} has no partitions`);
     for (const partition of partitions) this.snapshotPartitions.add(partition.partition);
 

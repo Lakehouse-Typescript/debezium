@@ -15,14 +15,21 @@ import { CustomConverterRegistry } from '../relational/custom-converters.js';
 import { buildRelationalFieldSchema, convertRelationalValue } from '../relational/record-conversion.js';
 import type { RelationalColumnMetadata } from '../relational/column-metadata.js';
 import { augmentSourceRecordKey, dataCollectionId } from '../relational/topic-naming-strategy.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
+import { decimalSchema } from '../connect/decimal.js';
 
 export interface SqlServerRecordPosition {
   readonly position: TxLogPosition;
   readonly eventSerialNo: number;
 }
 
+export interface SqlServerKeyChange {
+  readonly header: '__debezium.newkey' | '__debezium.oldkey';
+  readonly row: Readonly<Record<string, unknown>>;
+}
+
 export class SqlServerRecordBuilder {
-  private readonly tableSchemas = new Map<number, TableSchemas>();
+  private readonly tableSchemas = new WeakMap<SqlServerCapturedTable, TableSchemas>();
   private readonly transactionMaker = new TransactionStructMaker();
   private readonly schemaChangeBuilder: SchemaChangeRecordBuilder;
   private eventSerialNo = 0;
@@ -47,30 +54,33 @@ export class SqlServerRecordBuilder {
     snapshot?: 'true' | 'last' | 'incremental',
     eventSerialNo?: number,
     sourceOffset?: SourceOffset,
+    keyChange?: SqlServerKeyChange,
   ): SourceRecord {
     const schemas = this.schemasFor(table);
     const before = beforeRow === null ? null : mapRow(schemas.row, beforeRow, table, this.customConverters, this.columnMappers);
     const after = afterRow === null ? null : mapRow(schemas.row, afterRow, table, this.customConverters, this.columnMappers);
     const keyRow = afterRow ?? beforeRow;
-    const key = schemas.key === null || keyRow === null
+    const keyFor = (row: Readonly<Record<string, unknown>> | null): Struct | null => schemas.key === null || row === null
       ? null
       : mapRow(
         schemas.key,
-        keyRow,
+        row,
         { ...table, columns: table.columns.filter((column) => table.primaryKey.includes(column.name)) },
         this.customConverters,
         this.columnMappers,
       );
+    const key = keyFor(keyRow);
     const sourceTimestamp = eventTimestamp(timestamp);
     const serial = eventSerialNo ?? (snapshot === undefined ? this.nextEventSerial(position) : 1);
     const source = this.sourceStruct(table, position, sourceTimestamp, snapshot, eventSerialNo);
+    const processedTimestamp = Date.now();
     const envelope = operation === 'r'
-      ? schemas.envelope.read(after, source, sourceTimestamp)
+      ? schemas.envelope.read(after, source, processedTimestamp)
       : operation === 'c'
-        ? schemas.envelope.create(after, source, sourceTimestamp)
+        ? schemas.envelope.create(after, source, processedTimestamp)
         : operation === 'u'
-          ? schemas.envelope.update(before, after, source, sourceTimestamp)
-          : schemas.envelope.delete(before, source, sourceTimestamp);
+          ? schemas.envelope.update(before, after, source, processedTimestamp)
+          : schemas.envelope.delete(before, source, processedTimestamp);
     const collection = dataCollectionId({
       identifier: `${table.database}.${table.schema}.${table.name}`,
       catalog: table.database,
@@ -86,6 +96,9 @@ export class SqlServerRecordBuilder {
       valueSchema: schemas.envelope.schema,
       value: envelope,
       timestamp: sourceTimestamp,
+      ...(keyChange === undefined
+        ? {}
+        : { headers: [{ key: keyChange.header, schema: schemas.key, value: keyFor(keyChange.row) }] }),
     }), this.options.topicNamingStrategy, collection);
   }
 
@@ -93,7 +106,9 @@ export class SqlServerRecordBuilder {
     table: SqlServerCapturedTable,
     position: TxLogPosition,
     timestamp: Date | string | null,
-    snapshot: 'true' | 'last' = 'true',
+    snapshot: 'true' | 'last' | undefined = 'true',
+    type: 'CREATE' | 'ALTER' = 'CREATE',
+    sourceOffset: SourceOffset = offsetFor(position, 0, snapshot),
   ): SourceRecord {
     const sourceTimestamp = eventTimestamp(timestamp);
     const columns: SchemaChangeColumn[] = table.columns.map((column, index) => ({
@@ -123,13 +138,13 @@ export class SqlServerRecordBuilder {
     return this.schemaChangeBuilder.create({
       topicPrefix: this.options.topicNamingStrategy.schemaChangeTopic(),
       sourcePartition: this.partition,
-      sourceOffset: offsetFor(position, 0, snapshot),
+      sourceOffset,
       source: this.sourceStruct(table, position, sourceTimestamp, snapshot),
       databaseName: table.database,
       schemaName: table.schema,
       ddl: null,
       tableChanges: [{
-        type: 'CREATE',
+        type,
         id: `${table.database}.${table.schema}.${table.name}`,
         database: table.database,
         name: table.name,
@@ -228,7 +243,7 @@ export class SqlServerRecordBuilder {
   }
 
   private schemasFor(table: SqlServerCapturedTable): TableSchemas {
-    const cached = this.tableSchemas.get(table.sourceObjectId);
+    const cached = this.tableSchemas.get(table);
     if (cached !== undefined) return cached;
     const topic = this.options.topicNamingStrategy.dataChangeTopic(dataCollectionId({
       identifier: `${table.database}.${table.schema}.${table.name}`,
@@ -267,7 +282,7 @@ export class SqlServerRecordBuilder {
       .withName(`${topic}.Envelope`)
       .build();
     const schemas = Object.freeze({ topic, row, key, source, envelope });
-    this.tableSchemas.set(table.sourceObjectId, schemas);
+    this.tableSchemas.set(table, schemas);
     return schemas;
   }
 
@@ -279,7 +294,7 @@ export class SqlServerRecordBuilder {
     eventSerialNo?: number,
   ): Struct {
     const source = new Struct(SQLSERVER_SOURCE_SCHEMA)
-      .put('version', '0.1.0')
+      .put('version', DEBEZIUM_VERSION)
       .put('connector', 'sqlserver')
       .put('name', this.options.topicPrefix)
       .put('ts_ms', BigInt(sourceTimestamp))
@@ -466,31 +481,41 @@ function columnSchema(column: SqlServerCapturedColumn): Schema {
     case 'money':
     case 'smallmoney': {
       const scale = column.typeName === 'money' || column.typeName === 'smallmoney' ? 4 : column.scale;
-      return Schema.primitive('bytes', {
-        name: 'org.apache.kafka.connect.data.Decimal',
-        optional,
-        parameters: {
-          scale: String(scale),
-          'connect.decimal.precision': String(column.precision),
-        },
-      });
+      return decimalSchema(scale, { optional, precision: column.precision });
     }
     case 'date':
-      return Schema.primitive('int32', { name: 'io.debezium.time.Date', optional });
+      return Schema.primitive('int32', { name: 'io.debezium.time.Date', version: 1, optional });
     case 'time':
-      return Schema.primitive('int64', { name: 'io.debezium.time.MicroTime', optional });
+      if (column.scale <= 3) return Schema.primitive('int32', { name: 'io.debezium.time.Time', version: 1, optional });
+      return Schema.primitive('int64', {
+        name: column.scale <= 6 ? 'io.debezium.time.MicroTime' : 'io.debezium.time.NanoTime',
+        version: 1,
+        optional,
+      });
     case 'datetime':
-    case 'datetime2':
     case 'smalldatetime':
-      return Schema.primitive('int64', { name: 'io.debezium.time.MicroTimestamp', optional });
+      return Schema.primitive('int64', { name: 'io.debezium.time.Timestamp', version: 1, optional });
+    case 'datetime2':
+      return Schema.primitive('int64', {
+        name: column.scale <= 3
+          ? 'io.debezium.time.Timestamp'
+          : column.scale <= 6 ? 'io.debezium.time.MicroTimestamp' : 'io.debezium.time.NanoTimestamp',
+        version: 1,
+        optional,
+      });
     case 'datetimeoffset':
-      return Schema.primitive('string', { name: 'io.debezium.time.ZonedTimestamp', optional });
+      return Schema.primitive('string', { name: 'io.debezium.time.ZonedTimestamp', version: 1, optional });
     case 'binary':
     case 'varbinary':
     case 'image':
     case 'timestamp':
     case 'rowversion':
+    case 'hierarchyid':
+    case 'geometry':
+    case 'geography':
       return Schema.primitive('bytes', { optional });
+    case 'xml':
+      return Schema.primitive('string', { name: 'io.debezium.data.Xml', version: 1, optional });
     default:
       return Schema.primitive('string', { optional });
   }
@@ -529,10 +554,18 @@ function convertValue(value: unknown, column: SqlServerCapturedColumn, schema: S
   switch (schema.name) {
     case 'io.debezium.time.Date':
       return epochDays(String(value));
+    case 'io.debezium.time.Time':
+      return Number(timeNanos(String(value)) / 1_000_000n);
     case 'io.debezium.time.MicroTime':
-      return timeMicros(String(value));
+      return timeNanos(String(value)) / 1_000n;
+    case 'io.debezium.time.NanoTime':
+      return timeNanos(String(value));
+    case 'io.debezium.time.Timestamp':
+      return scaledTimestamp(String(value), 3);
     case 'io.debezium.time.MicroTimestamp':
-      return timestampMicros(String(value));
+      return scaledTimestamp(String(value), 6);
+    case 'io.debezium.time.NanoTimestamp':
+      return clampToInt64(scaledTimestamp(String(value), 9));
     case 'io.debezium.time.ZonedTimestamp':
       return String(value).replace(' ', 'T');
     case 'org.apache.kafka.connect.data.Decimal':
@@ -568,21 +601,27 @@ function epochDays(value: string): number {
   return Math.floor(milliseconds / 86_400_000);
 }
 
-function timeMicros(value: string): bigint {
+function timeNanos(value: string): bigint {
   const match = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?$/.exec(value);
   if (match === null) throw new ConnectDataError(`Invalid SQL Server time value ${value}`);
   const [hours, minutes, seconds] = match.slice(1, 4).map(Number);
-  const fractionMicros = BigInt((match[4] ?? '').slice(0, 6).padEnd(6, '0'));
-  return BigInt(hours! * 3_600 + minutes! * 60 + seconds!) * 1_000_000n + fractionMicros;
+  return BigInt(hours! * 3_600 + minutes! * 60 + seconds!) * 1_000_000_000n + BigInt((match[4] ?? '').padEnd(9, '0'));
 }
 
-function timestampMicros(value: string): bigint {
+function scaledTimestamp(value: string, digits: number): bigint {
   const match = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d{1,7}))?$/.exec(value);
   if (match === null) throw new ConnectDataError(`Invalid SQL Server timestamp value ${value}`);
   const milliseconds = Date.parse(`${match[1]}T${match[2]}.000Z`);
   if (!Number.isFinite(milliseconds)) throw new ConnectDataError(`Invalid SQL Server timestamp value ${value}`);
-  const fractionMicros = BigInt((match[3] ?? '').slice(0, 6).padEnd(6, '0'));
-  return BigInt(milliseconds) * 1_000n + fractionMicros;
+  const fraction = BigInt((match[3] ?? '').slice(0, digits).padEnd(digits, '0'));
+  return BigInt(milliseconds / 1_000) * 10n ** BigInt(digits) + fraction;
+}
+
+/** datetime2(7) reaches from year 1 to 9999, but int64 nanoseconds only from 1677 to 2262. */
+function clampToInt64(value: bigint): bigint {
+  const maximum = 2n ** 63n - 1n;
+  const minimum = -(2n ** 63n);
+  return value > maximum ? maximum : value < minimum ? minimum : value;
 }
 
 function decimalBytes(value: string, scale: number): Buffer {

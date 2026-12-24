@@ -96,6 +96,7 @@ export class RedisServerSink implements DebeziumServerSink<RedisServerRecord> {
   private readonly memoryThreshold: RedisMemoryThreshold;
   private started = false;
   private closed = false;
+  private stopping = false;
 
   static fromConfig(config: ConnectorConfig): RedisServerSink {
     const prefix = 'debezium.sink.redis.';
@@ -229,6 +230,10 @@ export class RedisServerSink implements DebeziumServerSink<RedisServerRecord> {
     return true;
   }
 
+  stopRequested(): void {
+    this.stopping = true;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -246,6 +251,9 @@ export class RedisServerSink implements DebeziumServerSink<RedisServerRecord> {
       if (this.closed) throw new ConnectDataError('Redis server sink was closed while writing a batch');
       const first = pending[0]!;
       if (!await this.memoryThreshold.canWrite(first.size, pending.length, this.bufferFillRate)) {
+        if (this.stopping) {
+          throw new ConnectDataError(`Redis is over its memory limit; ${pending.length} record(s) will be sent after a restart`);
+        }
         await delay(this.waitRetryDelayMs);
         continue;
       }

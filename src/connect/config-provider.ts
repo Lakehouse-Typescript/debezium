@@ -350,6 +350,7 @@ function parseJavaProperties(contents: string): Map<string, string> {
   const logicalLines: string[] = [];
   let current = '';
   for (const line of contents.replace(/\r\n?/g, '\n').split('\n')) {
+    if (current.length === 0 && /^\s*[#!]/.test(line)) continue;
     if (current.length === 0) current = line;
     else current += line.replace(/^\s+/, '');
     let trailingSlashes = 0;

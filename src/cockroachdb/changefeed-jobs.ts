@@ -12,9 +12,8 @@ export function findReusableCockroachChangefeed(
   tables: readonly CockroachTableId[],
   topicPrefix: string,
 ): CockroachChangefeedJob | null {
-  const sinkMarker = `topic_prefix=${topicPrefix}`;
   const matching = jobs.filter((job) => job.description !== null &&
-    job.description.includes(sinkMarker) &&
+    descriptionTopicPrefix(job.description) === topicPrefix &&
     tables.some((table) => descriptionCapturesTable(job.description!, table)));
   return matching.find((job) => job.status !== 'running') ?? matching[0] ?? null;
 }
@@ -45,6 +44,17 @@ export function assertReusableCockroachChangefeed(
       'recreate it with diff enabled or disable cockroachdb.changefeed.include.diff',
     );
   }
+}
+
+/** Returns the cursor that a changefeed job was created with. */
+export function descriptionCursor(description: string | null): string | null {
+  return /[(,\s]cursor\s*=\s*'([^']+)'/.exec(description ?? '')?.[1] ?? null;
+}
+
+function descriptionTopicPrefix(description: string): string | null {
+  const encoded = /[?&]topic_prefix=([^&'"\s]*)/.exec(description)?.[1];
+  if (encoded === undefined) return null;
+  try { return decodeURIComponent(encoded); } catch { return encoded; }
 }
 
 export function descriptionCapturesTable(description: string, table: CockroachTableId): boolean {

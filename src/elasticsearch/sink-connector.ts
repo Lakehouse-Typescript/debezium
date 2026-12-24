@@ -21,6 +21,7 @@ import {
   type ElasticsearchBulkClient,
   type ElasticsearchClientFactory,
 } from './client.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
 
 const optionalElasticElasticsearch = optionalDependency<typeof import('@elastic/elasticsearch')>('@elastic/elasticsearch');
 
@@ -38,7 +39,7 @@ export class ElasticsearchSinkConnector implements SinkConnector {
   }
 
   version(): string {
-    return '0.1.0';
+    return DEBEZIUM_VERSION;
   }
 
   configDefinition() {

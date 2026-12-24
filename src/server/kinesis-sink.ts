@@ -24,7 +24,13 @@ export interface KinesisServerSinkOptions {
   readonly client?: KinesisClient;
 }
 
+interface KinesisPendingRecord {
+  readonly record: KinesisServerRecord;
+  readonly entry: { readonly PartitionKey: string; readonly Data: Uint8Array };
+}
+
 const MAX_BATCH_SIZE = 500;
+const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
 const DEFAULT_BATCH_SIZE = 500;
 const DEFAULT_RETRIES = 5;
 const DEFAULT_RETRY_INTERVAL_MS = 1_000;
@@ -101,10 +107,24 @@ export class KinesisServerSink implements DebeziumServerSink<KinesisServerRecord
     for (const [destination, group] of grouped) {
       const streamName = this.streamNameMapper(destination);
       if (streamName.length === 0) throw new ConnectDataError('Kinesis stream name mapper returned an empty stream name');
-      for (let offset = 0; offset < group.length; offset += this.batchSize) {
-        const batch = group.slice(offset, offset + this.batchSize);
+      const pending = group.map((record) => ({
+        record,
+        entry: { PartitionKey: partitionKey(record, this.nullKey), Data: recordData(record) },
+      }));
+      let offset = 0;
+      while (offset < pending.length) {
+        let end = offset;
+        let requestBytes = 0;
+        while (end < pending.length && end - offset < this.batchSize) {
+          const { entry } = pending[end]!;
+          requestBytes += entry.Data.byteLength + Buffer.byteLength(entry.PartitionKey, 'utf8');
+          if (end > offset && requestBytes > MAX_REQUEST_BYTES) break;
+          end++;
+        }
+        const batch = pending.slice(offset, end);
         await this.sendBatch(streamName, batch);
-        for (const record of batch) acknowledgeRecord?.(record);
+        for (const { record } of batch) acknowledgeRecord?.(record);
+        offset = end;
       }
     }
   }
@@ -119,14 +139,8 @@ export class KinesisServerSink implements DebeziumServerSink<KinesisServerRecord
     this.client.destroy();
   }
 
-  private async sendBatch(streamName: string, records: readonly KinesisServerRecord[]): Promise<void> {
-    let pending = records.map((record) => ({
-      record,
-      entry: {
-        PartitionKey: partitionKey(record, this.nullKey),
-        Data: recordData(record),
-      },
-    }));
+  private async sendBatch(streamName: string, batch: readonly KinesisPendingRecord[]): Promise<void> {
+    let pending = [...batch];
     let attempts = 0;
     while (pending.length > 0) {
       if (attempts >= this.maxRetries) {

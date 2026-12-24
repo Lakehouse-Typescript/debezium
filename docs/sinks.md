@@ -10,11 +10,13 @@ Configure mongodb.connection.string and sink.database for the target. Set primar
 
 The collection.name.format setting defaults to a topic placeholder with periods replaced by underscores, and supports source fields from Debezium envelopes. Configure primary.key.fields to select key fields, field.include.list or field.exclude.list to filter document fields, and batch.size to control bulk write groups. buffer.mode accepts deduplication and passthrough.
 
+With `primary.key.mode=kafka`, documents are identified by `__connect_topic`, `__connect_partition`, and `__connect_offset`, as in Debezium.
+
 Applications can provide collectionNamingStrategy and columnNamingStrategy callbacks to MongoDbSinkConnector when they use application-specific naming rules.
 
 ## JDBC sink connector
 
-`JdbcSinkConnector` writes decoded Kafka Connect records to relational tables through PostgreSQL, MySQL/MariaDB, SQL Server, or Oracle Node drivers. The connector resolves Debezium envelopes, flattened records, keys, and tombstones, buffers up to `batch.size` records, and commits database writes before the worker advances Kafka offsets.
+`JdbcSinkConnector` writes decoded Kafka Connect records to relational tables through PostgreSQL, MySQL/MariaDB, SQL Server, or Oracle Node drivers. The connector resolves Debezium envelopes, flattened records, keys, and tombstones, buffers up to `batch.size` records, and commits database writes before the worker advances Kafka offsets. Deadlocks, lock timeouts, and lost connections are retried `flush.max.retries` times (default 5) with a pause of `flush.retry.delay.ms` (default 1000).
 
 ```ts
 import { JdbcSinkConnector } from 'debezium';
@@ -35,6 +37,12 @@ if (errors.length > 0) throw new Error(errors.map((error) => error.message).join
 ```
 
 `insert.mode` accepts `insert`, `upsert`, and `update`. `primary.key.mode` accepts `none`, `kafka`, `record_key`, `record_value`, and `record_header`; `primary.key.fields` selects specific key fields. `field.include.list` and `field.exclude.list` filter payload fields by name or `topic:field` selector. `delete.enabled` applies deletes and key-based tombstones, and `truncate.enabled` applies truncate events. Set `collection.table.format` to choose target names using `${topic}`, `${schema}`, and `${table}`. Additional target databases can register a `JdbcSinkClientProvider` with their dialect and client implementation.
+
+On PostgreSQL and MySQL targets, the sink reads the column types of each table and converts dates, times, timestamps, decimals, bits, JSON, geometry, and arrays to match them. Set `schema.evolution=basic` to create missing tables and add missing columns on these targets; the default is `none`. A timestamp with a time zone that goes into a column without one is written as local time in `use.time.zone`, which defaults to `UTC`.
+
+MySQL connections use TLS when the server offers it. Add `?sslMode=required` to the connection URL to require TLS with a trusted certificate, `?sslMode=verify_identity` to check the host name too, or `?sslMode=disabled` to connect without TLS. Set `NODE_EXTRA_CA_CERTS` to trust a private certificate authority.
+
+`primary.key.mode=kafka` uses the topic, partition, and offset of each record, so it needs a Kafka source. Debezium Server records have no offset, and its JDBC and Elasticsearch sinks reject the setting.
 
 ## Elasticsearch sink connector
 
@@ -57,7 +65,7 @@ const errors = connector.validate(sinkConfig);
 if (errors.length > 0) throw new Error(errors.map((error) => error.message).join('; '));
 ```
 
-Configure `connection.cloud.id` instead of `connection.url` for Elastic Cloud. Basic authentication, API keys, bearer tokens, and CA certificate verification are available under `connection.*`. `primary.key.mode` accepts `none`, `kafka`, `record_key`, `record_value`, and `record_header`; use `primary.key.fields` for composite IDs derived from values or headers. Value and header IDs require `document.id.non.key.ordering=last_write_wins` to make the cross-partition ordering choice explicit. `event.format` accepts `auto`, `debezium`, or `plain`; `tombstone.mode` accepts `auto`, `ignore`, `delete`, or `fail`. `write.method` accepts `upsert`, `index`, `create`, or `update`, with optional per-operation overrides. Truncate handling is configured with `truncate.mode` and an explicit `truncate.allowed.resources` list for destructive modes. `DebeziumServer` can select the same sink with `debezium.sink.type=elasticsearch` and connector settings under `debezium.sink.elasticsearch.*`.
+Configure `connection.cloud.id` instead of `connection.url` for Elastic Cloud. Basic authentication, API keys, bearer tokens, and CA certificate verification are available under `connection.*`. `primary.key.mode` accepts `none`, `kafka`, `record_key`, `record_value`, and `record_header`; use `primary.key.fields` for composite IDs derived from values or headers. Value and header IDs require `document.id.non.key.ordering=last_write_wins` to make the cross-partition ordering choice explicit. `event.format` accepts `auto`, `debezium`, or `plain`; `tombstone.mode` accepts `auto`, `ignore`, `delete`, or `fail`. `write.method` accepts `upsert`, `index`, `create`, or `update`, with optional per-operation overrides. Dates, times, and timestamps are written as ISO 8601 text, decimals and integers keep all their digits, and requests that fail with a transient error are repeated up to `max.retries` times. A placeholder in `collection.name.format` without a value fails the record. Truncate handling is configured with `truncate.mode` and an explicit `truncate.allowed.resources` list for destructive modes. `DebeziumServer` can select the same sink with `debezium.sink.type=elasticsearch` and connector settings under `debezium.sink.elasticsearch.*`.
 
 ## Debezium Server sinks
 
@@ -68,6 +76,8 @@ Configure `connection.cloud.id` instead of `connection.url` for Elastic Cloud. B
 The KafkaJS Server sink and source writer accept producer interceptors through `KafkaProducerInterceptorRegistry`. Configure `debezium.sink.kafka.producer.interceptor.classes=io.debezium.tracing.DebeziumTracingProducerInterceptor` to read trace context from Kafka headers and publish traced records.
 
 The sink splits large batches using an estimated 900 KiB send limit. Set `debezium.sink.kafka.batch.max.bytes` or the `maxBatchBytes` option to tune it for your broker. The estimate includes keys, values, headers, and framing. An individual record larger than the limit is sent on its own. Source records are acknowledged after all sends succeed, so a partial failure can replay records already delivered.
+
+Like the Java producer, the sink waits for all replicas (`acks=all`) and sends idempotently. Setting `acks` to `0` or `1`, or `retries` to `0`, turns idempotence off.
 
 ### Redis Streams
 
@@ -99,11 +109,11 @@ The Azure Event Hubs sink sends serialized values with source headers as applica
 
 ### Amazon SQS
 
-The SQS sink sends serialized event values to one queue in source order and represents null values with an empty message body. Configure it with `debezium.sink.type: 'sqs'`, `debezium.sink.sqs.region`, and `debezium.sink.sqs.queue.url`. It also accepts `debezium.sink.sqs.endpoint` for local AWS-compatible services, `debezium.sink.sqs.credentials.profile` for a named AWS profile, and `debezium.sink.sqs.fifo.message.group.id` for FIFO queues (default `cdc-group`). The AWS SDK uses its Node.js credential provider chain when a profile is not set.
+The SQS sink sends serialized event values to one queue in source order. SQS does not accept empty messages, so tombstones are acknowledged without being sent. Configure it with `debezium.sink.type: 'sqs'`, `debezium.sink.sqs.region`, and `debezium.sink.sqs.queue.url`. It also accepts `debezium.sink.sqs.endpoint` for local AWS-compatible services, `debezium.sink.sqs.credentials.profile` for a named AWS profile, and `debezium.sink.sqs.fifo.message.group.id` for FIFO queues (default `cdc-group`). The AWS SDK uses its Node.js credential provider chain when a profile is not set.
 
 ### Amazon SNS
 
-The SNS sink resolves a destination as a topic ARN, or composes it from `debezium.sink.sns.topic.arn.prefix` and the destination, with `debezium.sink.sns.topic.arn` as the default topic. It publishes batches of up to ten, forwards source headers as string message attributes, and retries failed batch entries. FIFO topics read the message group from the configured header, then the record key, then `default`; an optional deduplication ID header is supported. Configure `debezium.sink.sns.region` and choose a topic mapping setting to enable SNS delivery.
+The SNS sink resolves a destination as a topic ARN, or composes it from `debezium.sink.sns.topic.arn.prefix` and the destination, with `debezium.sink.sns.topic.arn` as the default topic. It publishes batches of up to ten, forwards source headers as string message attributes, and retries failed batch entries. SNS does not accept empty messages, so tombstones are acknowledged without being sent. FIFO topics read the message group from the configured header, then the record key, then `default`; an optional deduplication ID header is supported. Configure `debezium.sink.sns.region` and choose a topic mapping setting to enable SNS delivery.
 
 ### Google Cloud Pub/Sub
 

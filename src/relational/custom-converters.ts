@@ -115,10 +115,11 @@ export class CustomConverterFactoryRegistry {
     const converterAliases = splitList(config.converters);
     const converters: CustomConverter[] = [];
     for (const alias of converterAliases) {
-      const prefix = `custom.converter.${alias}.`;
-      const typeValue = config[prefix + 'type'];
-      if (typeof typeValue !== 'string' || typeValue.trim().length === 0) {
-        throw new ConnectDataError(`Configuration ${prefix}type is required for converter ${alias}`);
+      // Debezium reads `<alias>.type`; earlier releases of this package only read the longer form.
+      const prefix = [`custom.converter.${alias}.`, `${alias}.`].find((candidate) => Object.hasOwn(config, `${candidate}type`));
+      const typeValue = prefix === undefined ? undefined : config[`${prefix}type`];
+      if (prefix === undefined || typeof typeValue !== 'string' || typeValue.trim().length === 0) {
+        throw new ConnectDataError(`Configuration ${alias}.type is required for converter ${alias}`);
       }
       const properties: Record<string, string> = {};
       for (const [key, value] of Object.entries(config)) {

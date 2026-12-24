@@ -6,7 +6,7 @@ import { JavaSimpleDateFormat } from './java-simple-date-format.js';
 /** Kafka Connect TimestampRouter, using the Kafka record timestamp and UTC format. */
 export class TimestampRouter<R extends ConnectRecord<R>> implements Transformation<R> {
   private topicFormat = '${topic}-${timestamp}';
-  private timestampFormat = new JavaSimpleDateFormat('yyyyMMddHHmmss', 'UTC');
+  private timestampFormat = new JavaSimpleDateFormat('yyyyMMdd', 'UTC');
 
   constructor(config: Readonly<Record<string, unknown>> = {}) {
     this.configure(config);
@@ -15,7 +15,7 @@ export class TimestampRouter<R extends ConnectRecord<R>> implements Transformati
   configure(config: Readonly<Record<string, unknown>>): void {
     const topicFormat = config['topic.format'] ?? '${topic}-${timestamp}';
     if (typeof topicFormat !== 'string') throw new ConnectDataError('topic.format must be a string');
-    const timestampFormat = config['timestamp.format'] ?? 'yyyyMMddHHmmss';
+    const timestampFormat = config['timestamp.format'] ?? 'yyyyMMdd';
     if (typeof timestampFormat !== 'string') throw new ConnectDataError('timestamp.format must be a string');
     this.topicFormat = topicFormat;
     this.timestampFormat = new JavaSimpleDateFormat(timestampFormat, 'UTC');

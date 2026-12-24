@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition, type SchemaOptions } from './data.js';
 import type { RecordHeader } from './record.js';
 
@@ -90,8 +89,10 @@ export interface JsonConverterOptions {
 
 export class JsonConverter implements Converter, HeaderConverter {
   private schemasEnable = true;
-  private replaceNullWithDefault = false;
+  private replaceNullWithDefault = true;
   private decimalFormat: DecimalFormat = 'BASE64';
+  // Schemas are immutable and shared by the records of a table. Their text is usually longer than that of the record.
+  private schemaTexts = new WeakMap<Schema, string>();
 
   constructor(options: JsonConverterOptions = {}) {
     this.configure({
@@ -104,10 +105,11 @@ export class JsonConverter implements Converter, HeaderConverter {
   }
 
   configure(config: Readonly<Record<string, unknown>>, _isKey = false): void {
+    this.schemaTexts = new WeakMap();
     this.schemasEnable = readBoolean(config['schemas.enable'], true, 'schemas.enable');
     this.replaceNullWithDefault = readBoolean(
       config['replace.null.with.default'],
-      false,
+      true,
       'replace.null.with.default',
     );
     const decimalFormat = config['decimal.format'];
@@ -124,15 +126,24 @@ export class JsonConverter implements Converter, HeaderConverter {
 
   fromConnectData(_topic: string, schema: Schema | null, value: unknown, _headers?: readonly RecordHeader[]): Uint8Array | null {
     if (schema === null && value === null) return null;
-    const payload = this.toJsonValue(schema, value);
-    const result = this.schemasEnable
-      ? { schema: schema === null ? null : this.asJsonSchema(schema), payload }
-      : payload;
-    return Buffer.from(stringifyJsonExact(result), 'utf8');
+    const payload = writeJson(this.toJsonValue(schema, value), quoteLikeJackson);
+    return Buffer.from(this.schemasEnable ? `{"schema":${this.schemaText(schema)},"payload":${payload}}` : payload, 'utf8');
+  }
+
+  private schemaText(schema: Schema | null): string {
+    if (schema === null) return 'null';
+    let text = this.schemaTexts.get(schema);
+    if (text === undefined) {
+      text = writeJson(this.asJsonSchema(schema), quoteLikeJackson);
+      this.schemaTexts.set(schema, text);
+    }
+    return text;
   }
 
   toConnectData(_topic: string, value: Uint8Array | null): SchemaAndValue {
-    if (value === null) return Object.freeze({ schema: null, value: null });
+    if (value === null || (value.length === 0 && !this.schemasEnable)) {
+      return Object.freeze({ schema: null, value: null });
+    }
     let json: JsonValue;
     try {
       json = new JsonParser(Buffer.from(value).toString('utf8')).parse();
@@ -194,7 +205,7 @@ export class JsonConverter implements Converter, HeaderConverter {
     if (schema.name !== undefined) json['name'] = schema.name;
     if (schema.version !== undefined) json['version'] = schema.version;
     if (schema.doc !== undefined) json['doc'] = schema.doc;
-    json['parameters'] = { ...schema.parameters };
+    if (Object.keys(schema.parameters).length > 0) json['parameters'] = { ...schema.parameters };
     if (schema.hasDefaultValue && schema.defaultValue !== null) {
       json['default'] = this.toJsonValue(schema, schema.defaultValue, true);
     }
@@ -264,27 +275,18 @@ export class JsonConverter implements Converter, HeaderConverter {
       optional: boolean;
       parameters?: Readonly<Record<string, string>>;
     } = { optional: false };
-    if (json['optional'] !== undefined) {
-      if (typeof json['optional'] !== 'boolean') throw new ConnectDataError('Schema optional must be a boolean');
-      options.optional = json['optional'];
+    if (json['optional'] === true) options.optional = true;
+    if (typeof json['name'] === 'string') options.name = json['name'];
+    if (json['version'] instanceof JsonNumber && json['version'].isInteger) {
+      const version = Number(json['version'].value);
+      if (!Number.isSafeInteger(version)) throw new ConnectDataError('Schema version must be a safe integer');
+      options.version = version;
+    } else if (typeof json['version'] === 'number' && Number.isSafeInteger(json['version'])) {
+      options.version = json['version'];
     }
-    if (json['name'] !== undefined) {
-      if (typeof json['name'] !== 'string') throw new ConnectDataError('Schema name must be a string');
-      options.name = json['name'];
-    }
-    if (json['version'] !== undefined) {
-      const version = jsonInteger(json['version'], 'Schema version');
-      const numericVersion = Number(version);
-      if (!Number.isSafeInteger(numericVersion)) throw new ConnectDataError('Schema version must be a safe integer');
-      options.version = numericVersion;
-    }
-    if (json['doc'] !== undefined) {
-      if (typeof json['doc'] !== 'string') throw new ConnectDataError('Schema documentation must be a string');
-      options.doc = json['doc'];
-    }
-    if (json['parameters'] !== undefined) {
-      if (!isRecord(json['parameters']) ||
-        Object.values(json['parameters']).some((value) => typeof value !== 'string')) {
+    if (typeof json['doc'] === 'string') options.doc = json['doc'];
+    if (isRecord(json['parameters'])) {
+      if (Object.values(json['parameters']).some((value) => typeof value !== 'string')) {
         throw new ConnectDataError('Schema parameters must be a string-valued object');
       }
       options.parameters = json['parameters'] as Readonly<Record<string, string>>;
@@ -316,7 +318,7 @@ export class JsonConverter implements Converter, HeaderConverter {
     switch (schema.type) {
       case 'float32':
       case 'float64':
-        return Number.isFinite(value as number) ? value : String(value);
+        return jsonFloat(value as number, schema.type);
       case 'bytes':
         return Buffer.from(value as Uint8Array).toString('base64');
       case 'array':
@@ -325,7 +327,7 @@ export class JsonConverter implements Converter, HeaderConverter {
         return this.mapToJson(schema, value);
       case 'struct': {
         const struct = value as Struct;
-        return Object.fromEntries(schema.fields.map((field) => [
+        return new JsonFields(schema.fields.map((field) => [
           field.name,
           this.toJsonValue(field.schema, struct.get(field.name)),
         ]));
@@ -338,18 +340,18 @@ export class JsonConverter implements Converter, HeaderConverter {
   private toJsonWithoutSchema(value: unknown): unknown {
     if (value === null) return null;
     if (typeof value === 'bigint') return assertInt64(value);
-    if (typeof value === 'number') return Number.isFinite(value) ? value : String(value);
+    if (typeof value === 'number') return Number.isSafeInteger(value) ? value : jsonFloat(value, 'float64');
     if (typeof value === 'boolean' || typeof value === 'string') return value;
     if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
     if (value instanceof Date) return value.toISOString();
     if (Array.isArray(value)) return value.map((member) => this.toJsonWithoutSchema(member));
     if (value instanceof Struct) {
-      return Object.fromEntries(value.entries().map(([key, member]) => [key, this.toJsonWithoutSchema(member)]));
+      return new JsonFields(value.entries().map(([key, member]) => [key, this.toJsonWithoutSchema(member)]));
     }
     if (value instanceof Map) {
       const entries = [...value.entries()];
       if (entries.every(([key]) => typeof key === 'string')) {
-        return Object.fromEntries(entries.map(([key, member]) => [key, this.toJsonWithoutSchema(member)]));
+        return new JsonFields(entries.map(([key, member]) => [key, this.toJsonWithoutSchema(member)]));
       }
       return entries.map(([key, member]) => [this.toJsonWithoutSchema(key), this.toJsonWithoutSchema(member)]);
     }
@@ -366,7 +368,7 @@ export class JsonConverter implements Converter, HeaderConverter {
       ? entries.every(([key]) => typeof key === 'string')
       : schema.keySchema!.type === 'string';
     if (objectMode) {
-      return Object.fromEntries(entries.map(([key, member]) => {
+      return new JsonFields(entries.map(([key, member]) => {
         const jsonKey = this.toJsonValue(schema?.keySchema ?? null, key);
         if (typeof jsonKey !== 'string') throw new ConnectDataError('JSON object map keys must encode as strings');
         return [jsonKey, this.toJsonValue(schema?.valueSchema ?? null, member)];
@@ -388,8 +390,7 @@ export class JsonConverter implements Converter, HeaderConverter {
       throw new ConnectDataError(`Invalid null value for required ${schema.type} schema`);
     }
 
-    if (schema.name === DECIMAL_LOGICAL_NAME && schema.type === 'bytes' &&
-      this.decimalFormat === 'NUMERIC' && json instanceof JsonNumber) {
+    if (schema.name === DECIMAL_LOGICAL_NAME && schema.type === 'bytes' && json instanceof JsonNumber) {
       return decimalToBytes(json.value, decimalScale(schema));
     }
 
@@ -416,7 +417,7 @@ export class JsonConverter implements Converter, HeaderConverter {
         value = json;
         break;
       case 'bytes':
-        if (typeof json !== 'string') throw new ConnectDataError('Bytes data must be Base64 text');
+        if (typeof json !== 'string' || !isBase64(json)) throw new ConnectDataError('Bytes data must be Base64 text');
         value = Buffer.from(json, 'base64');
         break;
       case 'array':
@@ -588,22 +589,96 @@ class JsonParser {
   }
 }
 
-function stringifyJsonExact(value: unknown): string {
-  const rawJson = (JSON as unknown as { rawJSON?: (source: string) => unknown }).rawJSON;
-  const markers = new Map<string, string>();
-  let markerIndex = 0;
-  const markerSuffix = randomUUID().replaceAll('-', '');
-  const encodeNumber = (number: string): unknown => {
-    if (rawJson !== undefined) return rawJson(number);
-    const marker = `__connect_json_number_${markerSuffix}_${markerIndex++}__`;
-    markers.set(marker, number);
-    return marker;
-  };
-  const normalized = normalizeJsonValue(value, encodeNumber);
-  const serialized = JSON.stringify(normalized) ?? 'null';
-  if (markers.size === 0) return serialized;
-  return serialized.replace(/"(__connect_json_number_[0-9a-f]{32}_\d+__)"/g,
-    (encoded, marker: string) => markers.get(marker) ?? encoded);
+/** An object whose members keep their order even when a name looks like an array index. */
+class JsonFields {
+  constructor(readonly entries: readonly (readonly [string, unknown])[]) {}
+}
+
+function writeJson(value: unknown, quote: (text: string) => string): string {
+  if (typeof value === 'string') return quote(value);
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'null';
+  if (typeof value === 'bigint' || typeof value === 'boolean') return value.toString();
+  if (typeof value !== 'object' || value === null) return 'null';
+  if (value instanceof JsonNumber) return value.value;
+  if (value instanceof Uint8Array) return quote(Buffer.from(value).toString('base64'));
+  if (value instanceof Date) return quote(value.toISOString());
+  if (Array.isArray(value)) return `[${value.map((member) => writeJson(member, quote)).join(',')}]`;
+  if (value instanceof Map) {
+    return `[${[...value].map(([key, member]) => `[${writeJson(key, quote)},${writeJson(member, quote)}]`).join(',')}]`;
+  }
+  const entries = value instanceof JsonFields
+    ? value.entries
+    : value instanceof Struct ? value.entries() : Object.entries(value);
+  const members = entries
+    .filter(([, member]) => member !== undefined)
+    .map(([name, member]) => `${quote(name)}:${writeJson(member, quote)}`);
+  return `{${members.join(',')}}`;
+}
+
+// Kafka's JsonSerializer writes control characters with uppercase hex and surrogates as escapes. Message
+// keys are hashed and compacted by their bytes, so the converter has to produce the same text.
+function quoteLikeJackson(text: string): string {
+  const quoted = JSON.stringify(text);
+  if (!/[\u0000-\u001f\ud800-\udfff]/.test(text)) return quoted;
+  return quoted.replace(/\\(?:u([0-9a-f]{4})|.)|[\ud800-\udfff]/g, (match, hex: string | undefined) => {
+    if (hex !== undefined) return `\\u${hex.toUpperCase()}`;
+    return match.length === 1 ? `\\u${match.charCodeAt(0).toString(16).toUpperCase()}` : match;
+  });
+}
+
+function jsonFloat(value: number, type: 'float32' | 'float64'): JsonNumber | string {
+  const number = type === 'float32' ? Math.fround(value) : value;
+  return Number.isFinite(number) ? new JsonNumber(javaFloatText(number, type)) : String(number);
+}
+
+// Matches Float.toString and Double.toString.
+export function javaFloatText(number: number, type: 'float32' | 'float64'): string {
+  if (!Number.isFinite(number)) return String(number);
+  if (number === 0) return Object.is(number, -0) ? '-0.0' : '0.0';
+  const [mantissa, exponentText] = (type === 'float32' ? shortestFloat32(number) : shortestFloat64(number)).split('e');
+  const sign = number < 0 ? '-' : '';
+  const digits = mantissa!.replace('-', '').replace('.', '');
+  const exponent = Number(exponentText);
+  if (exponent < -3 || exponent >= 7) return `${sign}${digits[0]!}.${digits.slice(1) || '0'}E${exponent}`;
+  if (exponent < 0) return `${sign}0.${'0'.repeat(-exponent - 1)}${trimZeros(digits)}`;
+  const whole = digits.slice(0, exponent + 1).padEnd(exponent + 1, '0');
+  return `${sign}${whole}.${digits.slice(exponent + 1) || '0'}`;
+}
+
+function trimZeros(digits: string): string {
+  return digits.replace(/(?<=.)0+$/, '');
+}
+
+function shortestFloat64(value: number): string {
+  const shortest = value.toExponential();
+  return shortest.includes('.') ? shortest : value.toExponential(1);
+}
+
+function shortestFloat32(value: number): string {
+  for (let digits = 1; digits < 9; digits++) {
+    const nearest = nearestDecimal(value, digits);
+    if (Math.fround(Number(nearest)) === value) return nearest;
+  }
+  return value.toExponential(8);
+}
+
+// Like toExponential, except that a value halfway between two decimals goes to the even digit.
+function nearestDecimal(value: number, fractionDigits: number): string {
+  const exact = value.toExponential(100);
+  const end = exact.indexOf('.') + 1 + fractionDigits;
+  const isTie = /^50*e/.test(exact.slice(end));
+  if (!isTie || Number(exact[end - 1]) % 2 !== 0) return value.toExponential(fractionDigits);
+  return exact.slice(0, end) + exact.slice(exact.indexOf('e'));
+}
+
+function isBase64(text: string): boolean {
+  return /^[A-Za-z0-9+/]*={0,2}$/.test(text) && text.replace(/=+$/, '').length % 4 !== 1;
+}
+
+/** Reads a small integer from schemaless Connect JSON, where every integer decodes to a bigint. */
+export function connectJsonInteger(value: unknown): number | null {
+  const number = typeof value === 'bigint' ? Number(value) : value;
+  return typeof number === 'number' && Number.isSafeInteger(number) && number >= 0 ? number : null;
 }
 
 export function parseConnectJson(value: Uint8Array): unknown {
@@ -615,31 +690,7 @@ export function parseConnectJson(value: Uint8Array): unknown {
 }
 
 export function stringifyConnectJson(value: unknown): string {
-  return stringifyJsonExact(value);
-}
-
-function normalizeJsonValue(value: unknown, encodeNumber: (number: string) => unknown): unknown {
-  if (value instanceof JsonNumber) return encodeNumber(value.value);
-  if (typeof value === 'bigint') return encodeNumber(value.toString());
-  if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
-  if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) return value.map((member) => normalizeJsonValue(member, encodeNumber));
-  if (value instanceof Struct) {
-    return Object.fromEntries(value.entries().map(([key, member]) => [key, normalizeJsonValue(member, encodeNumber)]));
-  }
-  if (value instanceof Map) {
-    return [...value.entries()].map(([key, member]) => [
-      normalizeJsonValue(key, encodeNumber), normalizeJsonValue(member, encodeNumber),
-    ]);
-  }
-  if (isRecord(value)) {
-    const normalized: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    for (const [key, member] of Object.entries(value)) {
-      if (member !== undefined) normalized[key] = normalizeJsonValue(member, encodeNumber);
-    }
-    return normalized;
-  }
-  return value;
+  return writeJson(value, JSON.stringify);
 }
 
 function readBoolean(value: unknown, fallback: boolean, name: string): boolean {
@@ -687,7 +738,7 @@ function assertInt64(value: bigint): bigint {
   return value;
 }
 
-function decimalScale(schema: Schema): number {
+export function decimalScale(schema: Schema): number {
   const value = schema.parameters['scale'] ?? '0';
   if (!/^-?\d+$/.test(value)) throw new ConnectDataError('Decimal schema scale must be an integer');
   const scale = Number(value);
@@ -714,17 +765,19 @@ function decimalToBytes(value: string, targetScale: number): Uint8Array {
   return bigIntToBytes(unscaled);
 }
 
-function decimalFromBytes(bytes: Uint8Array, scale: number): string {
-  let unscaled = bytesToBigInt(bytes);
-  const negative = unscaled < 0n;
-  if (negative) unscaled = -unscaled;
-  let digits = unscaled.toString();
-  if (scale < 0) digits += '0'.repeat(-scale);
-  else if (scale > 0) {
-    digits = digits.padStart(scale + 1, '0');
-    digits = `${digits.slice(0, -scale)}.${digits.slice(-scale)}`;
+// Matches BigDecimal.toString, which switches to scientific notation for small and negative-scale values.
+export function decimalFromBytes(bytes: Uint8Array, scale: number): string {
+  const unscaled = bytesToBigInt(bytes);
+  const sign = unscaled < 0n ? '-' : '';
+  const digits = (unscaled < 0n ? -unscaled : unscaled).toString();
+  if (scale === 0) return `${sign}${digits}`;
+  const exponent = digits.length - 1 - scale;
+  if (scale < 0 || exponent < -6) {
+    const fraction = digits.length === 1 ? '' : `.${digits.slice(1)}`;
+    return `${sign}${digits[0]!}${fraction}${exponent === 0 ? '' : `E${exponent > 0 ? '+' : ''}${exponent}`}`;
   }
-  return `${negative && unscaled !== 0n ? '-' : ''}${digits}`;
+  const padded = digits.padStart(scale + 1, '0');
+  return `${sign}${padded.slice(0, -scale)}.${padded.slice(-scale)}`;
 }
 
 function bigIntToBytes(value: bigint): Uint8Array {

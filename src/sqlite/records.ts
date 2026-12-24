@@ -1,9 +1,11 @@
 import { Buffer } from 'node:buffer';
+import { isDeepStrictEqual } from 'node:util';
 import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition } from '../connect/data.js';
 import { Envelope, type OperationCode } from '../connect/envelope.js';
-import { SourceRecord } from '../connect/record.js';
+import { SourceRecord, type RecordHeader } from '../connect/record.js';
 import { SchemaChangeRecordBuilder, type SchemaChangeColumn, type SchemaChangeTable } from '../connect/schema-change.js';
 import type { SourceOffset, SourcePartition } from '../connect/connector.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
 import type { NormalizedSqliteConnectorOptions } from './config.js';
 import { augmentSourceRecordKey, dataCollectionId } from '../relational/topic-naming-strategy.js';
 
@@ -119,38 +121,70 @@ export class SqliteRecordBuilder {
       : convertRow(schemas.keySchema, schemas.keyColumns, keyData, this.options);
     if (schemas.keySchema !== null && key === null) return null;
     const source = sourceStruct(this.options.topicPrefix, table.name, changeId, snapshot, timestamp);
-    const event = operation === 'r'
-      ? schemas.envelope.read(after, source, timestamp)
-      : operation === 'c'
-        ? schemas.envelope.create(after, source, timestamp)
-        : operation === 'u'
-          ? schemas.envelope.update(before, after, source, timestamp)
-          : schemas.envelope.delete(before, source, timestamp);
+    const context: ChangeContext = { schemas, table, timestamp, sourceOffset };
+    switch (operation) {
+      case 'r': return [this.record(context, key, schemas.envelope.read(after, source, timestamp))];
+      case 'c': return [this.record(context, key, schemas.envelope.create(after, source, timestamp))];
+      case 'd': return this.deleted(context, key, schemas.envelope.delete(before, source, timestamp));
+      case 'u': {
+        const oldKey = schemas.keySchema === null || oldRow === null
+          ? null
+          : convertRow(schemas.keySchema, schemas.keyColumns, oldRow, this.options);
+        if (oldKey === null || key === null || sameKey(schemas.keyColumns, oldKey, key)) {
+          return [this.record(context, key, schemas.envelope.update(before, after, source, timestamp))];
+        }
+        // Consumers keep rows by key, so a new key ends the old row and starts another.
+        return [
+          ...this.deleted(context, oldKey, schemas.envelope.delete(before, source, timestamp), [
+            { key: '__debezium.newkey', schema: schemas.keySchema, value: key },
+          ]),
+          this.record(context, key, schemas.envelope.create(after, source, timestamp), [
+            { key: '__debezium.oldkey', schema: schemas.keySchema, value: oldKey },
+          ]),
+        ];
+      }
+    }
+  }
+
+  private deleted(
+    context: ChangeContext,
+    key: Struct | null,
+    event: Struct,
+    headers: readonly RecordHeader[] = [],
+  ): readonly SourceRecord[] {
+    const record = this.record(context, key, event, headers);
+    if (!this.options.tombstonesOnDelete) return [record];
+    return [record, new SourceRecord({
+      sourcePartition: this.partition,
+      sourceOffset: context.sourceOffset,
+      topic: record.topic,
+      keySchema: record.keySchema,
+      key: record.key,
+      valueSchema: null,
+      value: null,
+      timestamp: context.timestamp,
+      headers: record.headers,
+    })];
+  }
+
+  private record(
+    { schemas, table, timestamp, sourceOffset }: ChangeContext,
+    key: Struct | null,
+    value: Struct,
+    headers: readonly RecordHeader[] = [],
+  ): SourceRecord {
     const collection = dataCollectionId({ identifier: table.name, table: table.name });
-    const record = augmentSourceRecordKey(new SourceRecord({
+    return augmentSourceRecordKey(new SourceRecord({
       sourcePartition: this.partition,
       sourceOffset,
       topic: this.options.topicNamingStrategy.dataChangeTopic(collection),
       keySchema: schemas.keySchema,
       key,
       valueSchema: schemas.envelope.schema,
-      value: event,
+      value,
       timestamp,
+      headers,
     }), this.options.topicNamingStrategy, collection);
-    if (operation !== 'd' || !this.options.tombstonesOnDelete) return Object.freeze([record]);
-    return Object.freeze([
-      record,
-      new SourceRecord({
-        sourcePartition: this.partition,
-        sourceOffset,
-        topic: record.topic,
-        keySchema: record.keySchema,
-        key: record.key,
-        valueSchema: null,
-        value: null,
-        timestamp,
-      }),
-    ]);
   }
 
   invalidateTable(name: string): void {
@@ -195,6 +229,17 @@ interface TableRecordSchemas {
   readonly envelope: Envelope;
 }
 
+interface ChangeContext {
+  readonly schemas: TableRecordSchemas;
+  readonly table: SqliteTable;
+  readonly timestamp: number;
+  readonly sourceOffset: SourceOffset;
+}
+
+function sameKey(columns: readonly SqliteColumn[], left: Struct, right: Struct): boolean {
+  return columns.every(({ name }) => isDeepStrictEqual(left.get(name), right.get(name)));
+}
+
 function sourceStruct(
   topicPrefix: string,
   tableName: string | null,
@@ -203,7 +248,7 @@ function sourceStruct(
   timestamp: number,
 ): Struct {
   const source = new Struct(SQLITE_SOURCE_SCHEMA)
-    .put('version', '0.1.0')
+    .put('version', DEBEZIUM_VERSION)
     .put('connector', 'sqlite')
     .put('name', topicPrefix)
     .put('ts_ms', BigInt(timestamp))
@@ -317,8 +362,9 @@ function columnSchema(column: SqliteColumn, required = false): Schema {
       : affinity === 'BLOB'
         ? 'bytes'
         : 'float64';
-  const defaultValue = parseDefaultValue(column.defaultExpression, affinity);
   const optional = required ? false : !column.notNull && column.primaryKeyOrder === 0;
+  // Converters write a schema's default in place of null, which would hide a NULL stored in a nullable column.
+  const defaultValue = optional ? { found: false } : parseDefaultValue(column.defaultExpression, affinity);
   return Schema.primitive(type, {
     optional,
     ...(defaultValue.found ? { defaultValue: defaultValue.value } : {}),

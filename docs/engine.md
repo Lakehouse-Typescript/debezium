@@ -4,7 +4,9 @@ Use the Engine when your application should receive records directly. Use the Se
 
 ## Run the embedded Engine
 
-Build an embedded engine from a registered connector name. The builder uses in-memory offsets by default; pass a `FileSourceOffsetStore`, `RedisSourceOffsetStore`, or another `SourceOffsetStore` with `withOffsetStore` when offsets should persist between runs, then close that store after the engine stops. `RedisSourceOffsetStore.fromConfig(config, connectorName)` reads Java-compatible `offset.storage.redis.*` properties and uses the `metadata:debezium:offsets` hash by default:
+Build an embedded engine from a registered connector name. Set `offset.storage.file.filename` and `name` in its configuration to keep offsets in a file between runs. The file has the format of Debezium for Java. `offset.storage` selects another store with the same properties as in the [Connect worker](connect-worker.md). Without these properties, offsets are kept in memory and every start begins again.
+
+You can also pass a `FileSourceOffsetStore`, `RedisSourceOffsetStore`, or another `SourceOffsetStore` with `withOffsetStore`. It has priority over the configuration, and you close it after the engine stops. `RedisSourceOffsetStore.fromConfig(config, connectorName)` reads Java-compatible `offset.storage.redis.*` properties and uses the `metadata:debezium:offsets` hash by default:
 
 ```ts
 import { RedisSourceOffsetStore } from 'debezium';

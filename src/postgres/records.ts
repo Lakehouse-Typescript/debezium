@@ -2,17 +2,19 @@ import type { Pgoutput } from 'pg-logical-replication';
 import { isDeepStrictEqual } from 'node:util';
 import { SourceError } from '../core/errors.js';
 import { jsonByteLength } from '../core/json-size.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
 import type {
   ChangeEnvelope,
   ChangeRecord,
+  ChangeRecordSchemaMetadata,
   ChangeOperation,
   JsonObject,
   LogicalMessageEnvelope,
   PostgresSourceMetadata,
   TransactionCollectionCount,
 } from '../core/types.js';
-import type { NormalizedPostgresConnectorOptions } from './config.js';
-import { dataCollectionId } from '../relational/topic-naming-strategy.js';
+import type { NormalizedPostgresConnectorOptions, PostgresSkippedOperation } from './config.js';
+import { dataCollectionId, type DataCollectionId } from '../relational/topic-naming-strategy.js';
 import {
   collectionName,
   commitTimeToTimestamp,
@@ -27,11 +29,14 @@ import { createPostgresColumnMatcher, filterPostgresRow, type PostgresColumnMatc
 import {
   attachChangeRecordSchemaMetadata,
   createPostgresRecordSchemaMetadata,
-  postgresLogicalTypeMetadata,
+  describePostgresColumns,
+  type PostgresTableDescription,
 } from './record-schema-metadata.js';
+import { messageKeyColumnsFor } from './message-key.js';
 import { createPostgresTableMatcher, type PostgresTableMatcher } from './table-filter.js';
 import { createLogicalMessagePrefixMatcher } from './message-filter.js';
 import {
+  copyUnchangedToastColumns,
   EMPTY_POSTGRES_TYPE_MAPPINGS,
   isUnchangedToastColumn,
   type PostgresTypeMappings,
@@ -43,10 +48,22 @@ interface PendingTransaction {
   readonly xid: number;
   readonly id: string;
   readonly sourceTimestamp: EventTimestamp;
-  readonly records: ChangeRecord[];
+  records: ChangeRecord[];
   readonly collectionCounts: Map<string, number>;
   bufferedBytes: number;
+  totalBytes: number;
   totalOrder: number;
+}
+
+/** Size at which the finished part of a transaction is handed over, so memory does not grow with the transaction. */
+export const TRANSACTION_CHUNK_BYTES = 16 * 1024 * 1024;
+
+/** Everything about a relation that stays the same from one of its records to the next. */
+interface RelationContext {
+  readonly keyColumns: readonly string[];
+  readonly topic: string;
+  readonly collection: DataCollectionId;
+  readonly schemaMetadata: ChangeRecordSchemaMetadata;
 }
 
 export interface CommittedBatch {
@@ -56,7 +73,18 @@ export interface CommittedBatch {
   readonly bufferedBytes?: number;
 }
 
-export type PgoutputAction = CommittedBatch | null;
+/** The part of an unfinished transaction read so far. Its position must not be checkpointed yet. */
+export interface TransactionChunk {
+  readonly records: readonly ChangeRecord[];
+  readonly txId: number;
+  readonly committed: false;
+}
+
+export type PgoutputAction = CommittedBatch | TransactionChunk | null;
+
+export function isTransactionChunk(action: CommittedBatch | TransactionChunk): action is TransactionChunk {
+  return 'committed' in action;
+}
 
 export class PgoutputRecordBuilder {
   private readonly options: NormalizedPostgresConnectorOptions;
@@ -69,6 +97,9 @@ export class PgoutputRecordBuilder {
   private transaction: PendingTransaction | null = null;
   private origin: string | null = null;
   private originLsn: string | null = null;
+  private readonly isSignalTable: (relation: Pgoutput.MessageRelation) => boolean;
+  private readonly capturedRelations = new WeakMap<Pgoutput.MessageRelation, boolean>();
+  private readonly relationContexts = new WeakMap<Pgoutput.MessageRelation, RelationContext>();
 
   constructor(
     options: NormalizedPostgresConnectorOptions,
@@ -79,11 +110,12 @@ export class PgoutputRecordBuilder {
     this.options = options;
     this.lastCommittedLsn = lastCommittedLsn;
     this.tableKeyColumns = tableKeyColumns;
-    const matchesCapturedTable = createPostgresTableMatcher(options.tableIncludeList, options.tableExcludeList);
+    const matchesCapturedTable = createPostgresTableMatcher(options);
     const signalTables = new Set(options.signalDataCollections.map((collection) =>
       JSON.stringify([collection.schema, collection.table])));
     this.matchesTable = (schema, table) => matchesCapturedTable(schema, table) ||
       signalTables.has(JSON.stringify([schema, table]));
+    this.isSignalTable = (relation) => signalTables.has(JSON.stringify([relation.schema, relation.name]));
     this.columnMatcher = createPostgresColumnMatcher(options.columnIncludeList, options.columnExcludeList);
     this.matchesMessagePrefix = createLogicalMessagePrefixMatcher(
       options.messagePrefixIncludeList,
@@ -92,6 +124,19 @@ export class PgoutputRecordBuilder {
   }
 
   process(frameLsn: string, message: PgoutputMessage): PgoutputAction {
+    return this.processMessage(frameLsn, message) ?? this.takeTransactionChunk();
+  }
+
+  private takeTransactionChunk(): TransactionChunk | null {
+    const transaction = this.transaction;
+    if (transaction === null || transaction.bufferedBytes < TRANSACTION_CHUNK_BYTES) return null;
+    const records = transaction.records;
+    transaction.records = [];
+    transaction.bufferedBytes = 0;
+    return { records, txId: transaction.xid, committed: false };
+  }
+
+  private processMessage(frameLsn: string, message: PgoutputMessage): CommittedBatch | null {
     const lsn = normalizeLsn(frameLsn);
     switch (message.tag) {
       case 'begin':
@@ -104,28 +149,28 @@ export class PgoutputRecordBuilder {
         this.originLsn = message.originLsn;
         return null;
       case 'insert':
-        if (this.matchesTable(message.relation.schema, message.relation.name)) {
-          this.requireTransaction().records.push(...this.insert(lsn, message));
+        if (this.captures(message.relation, 'c')) {
+          this.append(this.insert(lsn, message));
         } else {
           this.requireTransaction();
         }
         return null;
       case 'update':
-        if (this.matchesTable(message.relation.schema, message.relation.name)) {
-          this.requireTransaction().records.push(...this.update(lsn, message));
+        if (this.captures(message.relation, 'u')) {
+          this.append(this.update(lsn, message));
         } else {
           this.requireTransaction();
         }
         return null;
       case 'delete':
-        if (this.matchesTable(message.relation.schema, message.relation.name)) {
-          this.requireTransaction().records.push(...this.delete(lsn, message));
+        if (this.captures(message.relation, 'd')) {
+          this.append(this.delete(lsn, message));
         } else {
           this.requireTransaction();
         }
         return null;
       case 'truncate':
-        this.requireTransaction().records.push(...this.truncate(lsn, message));
+        this.append(this.truncate(lsn, message));
         return null;
       case 'message':
         const messageLsn = message.messageLsn ?? lsn;
@@ -150,8 +195,9 @@ export class PgoutputRecordBuilder {
     }
   }
 
-  acknowledgeCommitted(lsn: string): void {
-    this.lastCommittedLsn = normalizeLsn(lsn);
+  /** Supplies the catalog description of a relation before its first row arrives. */
+  describeRelation(relation: Pgoutput.MessageRelation, description: PostgresTableDescription): void {
+    this.relationContexts.set(relation, this.createRelationContext(relation, description));
   }
 
   private begin(lsn: string, message: Pgoutput.MessageBegin): void {
@@ -166,6 +212,7 @@ export class PgoutputRecordBuilder {
       records: [],
       collectionCounts: new Map(),
       bufferedBytes: 0,
+      totalBytes: 0,
       totalOrder: 0,
     };
     this.transaction = transaction;
@@ -210,27 +257,40 @@ export class PgoutputRecordBuilder {
       this.addBufferedRecord(transaction, record);
       transaction.records.push(record);
     }
-    if (this.options.heartbeatIntervalMs > 0) {
-      const heartbeatTimestamp = processingTimestamp();
-      if (heartbeatTimestamp.ts_ms - this.lastHeartbeatAt >= this.options.heartbeatIntervalMs) {
-        const heartbeat: ChangeRecord = {
-          topic: this.options.topicNamingStrategy.heartbeatTopic(),
-          key: { serverName: this.options.topicPrefix },
-          value: { ts_ms: heartbeatTimestamp.ts_ms },
-        };
-        this.addBufferedRecord(transaction, heartbeat);
-        transaction.records.push(heartbeat);
-        this.lastHeartbeatAt = heartbeatTimestamp.ts_ms;
-      }
+    const heartbeat = this.takeHeartbeat();
+    if (heartbeat !== null) {
+      this.addBufferedRecord(transaction, heartbeat);
+      transaction.records.push(heartbeat);
     }
     this.transaction = null;
     this.origin = null;
     this.originLsn = null;
+    // Events of the next transaction name this commit in `source.sequence`, whether or not it is durable yet.
+    this.lastCommittedLsn = lsn;
     return { records: transaction.records, lsn, txId: transaction.xid, bufferedBytes: transaction.bufferedBytes };
   }
 
+  /** Returns a heartbeat record when one is due. */
+  takeHeartbeat(): ChangeRecord | null {
+    const { ts_ms } = processingTimestamp();
+    if (this.options.heartbeatIntervalMs === 0 || ts_ms - this.lastHeartbeatAt < this.options.heartbeatIntervalMs) {
+      return null;
+    }
+    this.lastHeartbeatAt = ts_ms;
+    return {
+      topic: this.options.topicNamingStrategy.heartbeatTopic(),
+      key: { serverName: this.options.topicPrefix },
+      value: { ts_ms },
+    };
+  }
+
+  /** Whether part of a transaction has been read whose commit has not arrived yet. */
+  get inTransaction(): boolean {
+    return this.transaction !== null;
+  }
+
   private insert(lsn: string, message: Pgoutput.MessageInsert): ChangeRecord[] {
-    const key = rowKeyIfAvailable(message.new, this.keyColumnsFor(message.relation));
+    const key = rowKeyIfAvailable(message.new, this.relationContext(message.relation).keyColumns);
     return [this.changeRecord(
       'c',
       null,
@@ -242,7 +302,7 @@ export class PgoutputRecordBuilder {
   }
 
   private update(lsn: string, message: Pgoutput.MessageUpdate): ChangeRecord[] {
-    const keyColumns = this.keyColumnsFor(message.relation);
+    const keyColumns = this.relationContext(message.relation).keyColumns;
     const newKeyFromAfter = rowKeyIfAvailable(message.new, keyColumns);
     const oldKey = message.old === null
       ? (message.key === null ? null : rowKeyIfAvailable(message.key, keyColumns) ?? newKeyFromAfter)
@@ -276,7 +336,7 @@ export class PgoutputRecordBuilder {
   }
 
   private delete(lsn: string, message: Pgoutput.MessageDelete): ChangeRecord[] {
-    const keyColumns = this.keyColumnsFor(message.relation);
+    const keyColumns = this.relationContext(message.relation).keyColumns;
     const key = message.old === null
       ? (message.key === null ? null : rowKeyIfAvailable(message.key, keyColumns))
       : rowKeyIfAvailable(message.old, keyColumns);
@@ -288,7 +348,7 @@ export class PgoutputRecordBuilder {
   }
 
   private truncate(lsn: string, message: Pgoutput.MessageTruncate): ChangeRecord[] {
-    return message.relations.filter((relation) => this.matchesTable(relation.schema, relation.name)).map((relation) => this.changeRecord(
+    return message.relations.filter((relation) => this.captures(relation, 't')).map((relation) => this.changeRecord(
       't',
       null,
       null,
@@ -350,8 +410,8 @@ export class PgoutputRecordBuilder {
       transaction,
     );
     const value: ChangeEnvelope = {
-      before: filterPostgresRow(before, relation.schema, relation.name, this.columnMatcher),
-      after: filterPostgresRow(after, relation.schema, relation.name, this.columnMatcher),
+      before: this.filterRow(before, relation),
+      after: this.filterRow(after, relation),
       source,
       op,
       ts_ms: processedTimestamp.ts_ms,
@@ -366,36 +426,59 @@ export class PgoutputRecordBuilder {
         }
         : {}),
     };
+    const { topic, collection, schemaMetadata } = this.relationContext(relation);
+    const output = attachChangeRecordSchemaMetadata(
+      headers === undefined ? { topic, key, value } : { topic, key, value, headers },
+      schemaMetadata,
+      collection,
+    );
+    this.countRecord(transaction, collectionName(relation.schema, relation.name), output);
+    return output;
+  }
+
+  private filterRow(row: JsonObject | null, relation: Pgoutput.MessageRelation): JsonObject | null {
+    const filtered = filterPostgresRow(row, relation.schema, relation.name, this.columnMatcher);
+    if (row !== null && filtered !== null && filtered !== row) copyUnchangedToastColumns(row, filtered);
+    return filtered;
+  }
+
+  private relationContext(relation: Pgoutput.MessageRelation): RelationContext {
+    let context = this.relationContexts.get(relation);
+    if (context === undefined) {
+      context = this.createRelationContext(relation, { columns: new Map(), typeMappings: this.typeMappings });
+      this.relationContexts.set(relation, context);
+    }
+    return context;
+  }
+
+  private createRelationContext(
+    relation: Pgoutput.MessageRelation,
+    description: PostgresTableDescription,
+  ): RelationContext {
     const collection = dataCollectionId({
       identifier: collectionName(relation.schema, relation.name),
       catalog: this.options.connection.database,
       schema: relation.schema,
       table: relation.name,
     });
-    const record: ChangeRecord = {
+    const keyColumns = this.keyColumnsFor(relation);
+    return {
+      collection,
+      keyColumns,
       topic: this.options.topicNamingStrategy.dataChangeTopic(collection),
-      key,
-      value,
-    };
-    const output = attachChangeRecordSchemaMetadata(
-      headers === undefined ? record : { ...record, headers },
-      createPostgresRecordSchemaMetadata(
-        relation.columns.map((column) => ({
+      schemaMetadata: createPostgresRecordSchemaMetadata(
+        describePostgresColumns(relation.columns.map((column) => ({
           name: column.name,
-          nativeType: column.typeOid,
-          nativeTypeModifier: column.typeMod,
-          ...postgresLogicalTypeMetadata(column.typeOid, this.typeMappings),
-        })),
-        this.keyColumnsFor(relation),
+          type: column.typeOid,
+          modifier: column.typeMod,
+        })), description),
+        keyColumns,
         relation.schema,
         relation.name,
         this.columnMatcher,
-        this.typeMappings,
+        description.typeMappings,
       ),
-      collection,
-    );
-    this.countRecord(transaction, collectionName(relation.schema, relation.name), output);
-    return output;
+    };
   }
 
   private tombstone(
@@ -404,32 +487,10 @@ export class PgoutputRecordBuilder {
     headers?: Readonly<Record<string, unknown>>,
   ): ChangeRecord {
     const transaction = this.requireTransaction();
-    const collection = dataCollectionId({
-      identifier: collectionName(relation.schema, relation.name),
-      catalog: this.options.connection.database,
-      schema: relation.schema,
-      table: relation.name,
-    });
-    const record: ChangeRecord = {
-      topic: this.options.topicNamingStrategy.dataChangeTopic(collection),
-      key,
-      value: null,
-    };
+    const { topic, collection, schemaMetadata } = this.relationContext(relation);
     const output = attachChangeRecordSchemaMetadata(
-      headers === undefined ? record : { ...record, headers },
-      createPostgresRecordSchemaMetadata(
-        relation.columns.map((column) => ({
-          name: column.name,
-          nativeType: column.typeOid,
-          nativeTypeModifier: column.typeMod,
-          ...postgresLogicalTypeMetadata(column.typeOid, this.typeMappings),
-        })),
-        this.keyColumnsFor(relation),
-        relation.schema,
-        relation.name,
-        this.columnMatcher,
-        this.typeMappings,
-      ),
+      headers === undefined ? { topic, key, value: null } : { topic, key, value: null, headers },
+      schemaMetadata,
       collection,
     );
     this.addBufferedRecord(transaction, output);
@@ -446,7 +507,7 @@ export class PgoutputRecordBuilder {
   ): PostgresSourceMetadata {
     const normalizedLsn = normalizeLsn(lsn);
     return {
-      version: '0.1.0',
+      version: DEBEZIUM_VERSION,
       connector: 'postgresql',
       name: this.options.topicPrefix,
       ts_ms: timestamp.ts_ms,
@@ -486,7 +547,7 @@ export class PgoutputRecordBuilder {
     if (collection.length > 0) {
       transaction.collectionCounts.set(collection, (transaction.collectionCounts.get(collection) ?? 0) + 1);
     }
-    if (transaction.totalOrder > this.options.maxTransactionEvents) {
+    if (this.options.maxTransactionEvents !== null && transaction.totalOrder > this.options.maxTransactionEvents) {
       throw new SourceError(
         `PostgreSQL transaction ${transaction.xid} exceeded maxTransactionEvents (${this.options.maxTransactionEvents})`,
       );
@@ -501,12 +562,28 @@ export class PgoutputRecordBuilder {
       value: record.value,
       ...(record.headers === undefined ? {} : { headers: record.headers }),
     }) + 1;
-    if (bytes > this.options.maxTransactionBytes - transaction.bufferedBytes) {
+    if (this.options.maxTransactionBytes !== null &&
+      bytes > this.options.maxTransactionBytes - transaction.totalBytes) {
       throw new SourceError(
         `PostgreSQL transaction ${transaction.xid} exceeded maxTransactionBytes (${this.options.maxTransactionBytes})`,
       );
     }
     transaction.bufferedBytes += bytes;
+    transaction.totalBytes += bytes;
+  }
+
+  private captures(relation: Pgoutput.MessageRelation, operation: PostgresSkippedOperation): boolean {
+    let captured = this.capturedRelations.get(relation);
+    if (captured === undefined) {
+      captured = this.matchesTable(relation.schema, relation.name);
+      this.capturedRelations.set(relation, captured);
+    }
+    return captured && (!this.options.skippedOperations.has(operation) || this.isSignalTable(relation));
+  }
+
+  private append(records: readonly ChangeRecord[]): void {
+    const transaction = this.requireTransaction();
+    for (const record of records) transaction.records.push(record);
   }
 
   private requireTransaction(): PendingTransaction {
@@ -515,6 +592,15 @@ export class PgoutputRecordBuilder {
   }
 
   private keyColumnsFor(relation: Pgoutput.MessageRelation): readonly string[] {
+    return messageKeyColumnsFor(
+      this.options,
+      relation.schema,
+      relation.name,
+      relation.columns.map((column) => column.name),
+    ) ?? this.primaryKeyColumnsFor(relation);
+  }
+
+  private primaryKeyColumnsFor(relation: Pgoutput.MessageRelation): readonly string[] {
     const identity = JSON.stringify([relation.schema, relation.name]);
     const configured = this.tableKeyColumns.get(identity);
     if (configured !== undefined) return configured;

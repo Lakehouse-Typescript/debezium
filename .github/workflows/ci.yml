@@ -27,3 +27,41 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm pack --dry-run
+
+  databases:
+    name: PostgreSQL ${{ matrix.postgres }}, MySQL ${{ matrix.mysql }} (${{ matrix.metadata }} metadata)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { postgres: '14', mysql: '8.0', metadata: MINIMAL }
+          - { postgres: '18', mysql: '8.4', metadata: FULL }
+    env:
+      DEBEZIUM_TEST_POSTGRES_HOST: 127.0.0.1
+      DEBEZIUM_TEST_POSTGRES_DATABASE: postgres
+      DEBEZIUM_TEST_POSTGRES_USER: postgres
+      DEBEZIUM_TEST_POSTGRES_PASSWORD: test
+      DEBEZIUM_TEST_MYSQL_HOST: 127.0.0.1
+      DEBEZIUM_TEST_MYSQL_USER: root
+      DEBEZIUM_TEST_MYSQL_PASSWORD: test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.x'
+          cache: npm
+      - name: Start the databases
+        run: |
+          docker run --detach --name postgres --publish 5432:5432 --env POSTGRES_PASSWORD=test \
+            postgres:${{ matrix.postgres }} -c wal_level=logical -c max_replication_slots=40 -c max_wal_senders=40
+          docker run --detach --name mysql --publish 3306:3306 --env MYSQL_ROOT_PASSWORD=test \
+            mysql:${{ matrix.mysql }} --server-id=1 --log-bin --binlog-format=ROW \
+            --binlog-row-image=FULL --binlog-row-metadata=${{ matrix.metadata }} --gtid-mode=ON --enforce-gtid-consistency=ON
+          timeout 120 sh -c 'until docker exec postgres pg_isready --host 127.0.0.1; do sleep 1; done'
+          timeout 120 sh -c 'until docker exec mysql mysqladmin ping --host 127.0.0.1 --password=test --silent; do sleep 1; done'
+      - run: npm ci
+      - run: npm test
+      - name: Show the database logs
+        if: failure()
+        run: docker logs postgres; docker logs mysql

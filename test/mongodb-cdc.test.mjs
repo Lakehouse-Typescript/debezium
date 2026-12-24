@@ -3,14 +3,15 @@ import { randomBytes } from 'node:crypto';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MongoClient } from 'mongodb';
-import { MemorySourceOffsetStore, MongoDbSinkConnector, MongoDbSourceConnector, Schema, SinkRecord, SourceWorker, Struct } from '../dist/index.js';
+import { MongoDbSinkConnector, MongoDbSourceConnector, Schema, SinkRecord, SourceWorker, Struct } from '../dist/index.js';
+import { StoredOffsetStore } from '../scripts/fixtures/stored-offsets.mjs';
 
 const uri = process.env.DEBEZIUM_TEST_MONGODB_URI;
 
 test('MongoDB snapshots, streams and writes keyed documents', { skip: !uri }, async () => {
   const database = 'dbz_test_' + randomBytes(6).toString('hex');
   const client = new MongoClient(uri);
-  const offsets = new MemorySourceOffsetStore();
+  const offsets = new StoredOffsetStore();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new Error('Capture timed out')), 30_000);
   const records = [];

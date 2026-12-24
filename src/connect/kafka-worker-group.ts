@@ -5,6 +5,7 @@ import {
   type KafkaConfig,
 } from 'kafkajs';
 import { ConnectDataError } from './data.js';
+import { fetchTopicOffsets } from './kafka-topic.js';
 
 const DEFAULT_ASSIGNMENT_TOPIC = 'debezium-connect-worker-assignments';
 const DEFAULT_PARTITIONS = 256;
@@ -193,7 +194,7 @@ export class KafkaJsConnectWorkerGroup {
         }],
       });
     }
-    const partitions = await this.admin.fetchTopicOffsets(this.topic);
+    const partitions = await fetchTopicOffsets(this.admin, this.topic);
     if (partitions.length < 1 || partitions.some((entry, index) => entry.partition !== index)) {
       throw new ConnectDataError(`Kafka worker assignment topic ${this.topic} must have contiguous partitions starting at 0`);
     }

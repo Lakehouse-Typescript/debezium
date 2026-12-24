@@ -1,6 +1,8 @@
-import { ConnectDataError, Struct } from '../connect/data.js';
+import { ConnectDataError, Struct, type Schema } from '../connect/data.js';
+import { Envelope } from '../connect/envelope.js';
 import type { SinkRecord } from '../connect/sink-record.js';
 import type { NormalizedElasticsearchOptions } from './config.js';
+import { isObject, stringifyIdPart, toJsonValue } from './json-values.js';
 
 export type ElasticsearchSinkOperation =
   | { readonly type: 'write'; readonly index: string; readonly id: string | undefined; readonly document: unknown; readonly method: string; readonly pipeline: string | undefined }
@@ -19,7 +21,7 @@ export function resolveElasticsearchSinkOperation(
 
   const envelopeOperation = stringValue(getField(value, 'op'));
   const isEnvelope = envelopeOperation !== null && ENVELOPE_OPERATIONS.has(envelopeOperation) &&
-    (hasField(value, 'after') || hasField(value, 'source'));
+    isEnvelopeValue(value);
   const flatOp = stringValue(getMarker(record, value, '__op'));
   const flatDeleted = truthy(getMarker(record, value, '__deleted'));
   const isFlattened = flatOp !== null || hasField(value, '__op') || hasField(value, '__deleted') ||
@@ -65,8 +67,7 @@ export function resolveElasticsearchSinkOperation(
           ? (() => { throw new ConnectDataError('Truncate event received while truncate.mode=fail'); })()
           : Object.freeze({ type: 'truncate', index });
     }
-    const document = withoutFlattenedMarkers(value);
-    return createWrite(record, document, sourceFrom(value), options, flatOp ?? undefined);
+    return createWrite(record, value, sourceFrom(value), options, flatOp ?? undefined);
   }
 
   return createWrite(record, value, undefined, options);
@@ -81,9 +82,18 @@ function resolveTombstone(record: SinkRecord, options: NormalizedElasticsearchOp
 
 function createDelete(record: SinkRecord, options: NormalizedElasticsearchOptions, payload?: unknown, source?: unknown): ElasticsearchSinkOperation {
   if (!options.deleteEnabled) return Object.freeze({ type: 'skip', reason: 'delete.enabled=false' });
+  if (record.value === null && options.tombstoneMode === 'auto' && !hasTombstoneId(record, options)) {
+    return Object.freeze({ type: 'skip', reason: 'tombstone without document ID fields' });
+  }
   const id = resolveDocumentId(record, payload, options);
   if (id === undefined) throw new ConnectDataError('Delete event requires a document ID');
   return Object.freeze({ type: 'delete', index: resolveIndex(record, source, options), id });
+}
+
+/** Debezium sends a tombstone after each delete event, and without a value it cannot provide IDs from the value. */
+function hasTombstoneId(record: SinkRecord, options: NormalizedElasticsearchOptions): boolean {
+  if (options.primaryKeyMode !== 'record_header') return options.primaryKeyMode !== 'record_value';
+  return options.primaryKeyFields.every((field) => record.headers.some((header) => header.key === field));
 }
 
 function createWrite(
@@ -98,8 +108,7 @@ function createWrite(
     throw new ConnectDataError('Elasticsearch sink requires a structured document value');
   }
   const withMetadata = addMetadata(document as Record<string, unknown>, record, options, record.value);
-  const idPayload = value;
-  const id = resolveDocumentId(record, idPayload, options);
+  const id = resolveDocumentId(record, value, options);
   const method = operationCode === undefined ? options.writeMethod : resolveWriteMethod(operationCode, options);
   const pipeline = method === 'index' || method === 'create' ? options.ingestPipeline : undefined;
   return Object.freeze({
@@ -118,23 +127,25 @@ function resolveWriteMethod(operationCode: string, options: NormalizedElasticsea
 
 function resolveDocumentId(record: SinkRecord, payload: unknown, options: NormalizedElasticsearchOptions): string | undefined {
   let value: unknown;
+  let schemaOf = (name: string): Schema | null | undefined => value instanceof Struct ? value.schema.field(name)?.schema : undefined;
   switch (options.primaryKeyMode) {
     case 'none': return undefined;
     case 'kafka': value = [record.topic, record.kafkaPartition, record.kafkaOffset.toString()]; break;
     case 'record_key': value = record.key; break;
     case 'record_value': value = payload; break;
-    case 'record_header': value = new Map(record.headers.map((header) => [header.key, header.value])); break;
+    case 'record_header':
+      value = new Map(record.headers.map((header) => [header.key, header.value]));
+      schemaOf = (name) => [...record.headers].reverse().find((header) => header.key === name)?.schema;
+      break;
   }
   if (value === null || value === undefined) {
     throw new ConnectDataError('Document ID source is null for primary.key.mode=' + options.primaryKeyMode);
   }
   let id: string;
   if (options.primaryKeyMode === 'kafka') {
-    id = (value as readonly unknown[]).map(stringifyIdPart).join(options.documentIdSeparator);
-  } else if (options.primaryKeyMode === 'record_key' && isScalar(value)) {
-    id = stringifyIdPart(value);
-  } else if (options.primaryKeyMode === 'record_key' && isBytes(value)) {
-    id = Buffer.from(value).toString('base64');
+    id = (value as readonly unknown[]).map((part) => stringifyIdPart(part)).join(options.documentIdSeparator);
+  } else if (options.primaryKeyMode === 'record_key' && (typeof value !== 'object' || value instanceof Uint8Array)) {
+    id = stringifyIdPart(value, record.keySchema);
   } else {
     const fields = entries(value);
     const names = options.primaryKeyFields.length > 0
@@ -146,7 +157,7 @@ function resolveDocumentId(record: SinkRecord, payload: unknown, options: Normal
     id = names.map((name) => {
       const fieldValue = getField(value, name);
       if (fieldValue === null || fieldValue === undefined) throw new ConnectDataError('Document ID field ' + name + ' is null or missing');
-      return stringifyIdPart(fieldValue);
+      return stringifyIdPart(fieldValue, schemaOf(name));
     }).join(options.documentIdSeparator);
   }
   if (Buffer.byteLength(id, 'utf8') > 512) throw new ConnectDataError('Elasticsearch document IDs cannot exceed 512 UTF-8 bytes');
@@ -162,6 +173,7 @@ function resolveIndex(record: SinkRecord, source: unknown, options: NormalizedEl
     'source.schema': getField(sourceRecord, 'schema'),
     'source.table': getField(sourceRecord, 'table') ?? getField(sourceRecord, 'collection'),
     'source.collection': getField(sourceRecord, 'collection'),
+    'source.connector': getField(sourceRecord, 'connector'),
     database: getField(sourceRecord, 'db'),
     schema: getField(sourceRecord, 'schema'),
     table: getField(sourceRecord, 'table') ?? getField(sourceRecord, 'collection'),
@@ -169,7 +181,10 @@ function resolveIndex(record: SinkRecord, source: unknown, options: NormalizedEl
   let name = override ?? options.collectionNameFormat;
   name = name.replace(/\$\{([^}]+)\}/g, (_match, placeholder: string) => {
     const value = replacements[placeholder];
-    return value === null || value === undefined ? '' : String(value);
+    if (value === null || value === undefined) {
+      throw new ConnectDataError('Resource name placeholder ${' + placeholder + '} has no value for topic ' + record.topic);
+    }
+    return String(value);
   });
   if (name.length === 0) throw new ConnectDataError('Resolved Elasticsearch resource name is empty for topic ' + record.topic);
   if (!isValidResourceName(name)) {
@@ -202,7 +217,7 @@ function addMetadata(document: Record<string, unknown>, record: SinkRecord, opti
   if (options.documentMetadataFields.length > 0) {
     result = { ...document };
     const metadata: Record<string, unknown> = {
-      key: toJsonValue(record.key),
+      key: toJsonValue(record.key, record.keySchema),
       topic: record.topic,
       partition: record.kafkaPartition,
       offset: record.kafkaOffset.toString(),
@@ -245,13 +260,11 @@ function matchesField(pattern: string, name: string): boolean {
   return new RegExp('^' + escaped + '$').test(name);
 }
 
-function withoutFlattenedMarkers(value: unknown): unknown {
-  const plain = toJsonValue(value);
-  if (!isObject(plain)) return plain;
-  const result = { ...plain };
-  delete result.__op;
-  delete result.__deleted;
-  return result;
+/** A table can have columns named op and source, so these names alone do not make an envelope. */
+function isEnvelopeValue(value: unknown): boolean {
+  if (value instanceof Struct && Envelope.isEnvelopeSchema(value.schema)) return true;
+  const parts = ['before', 'after', 'source'];
+  return parts.every((name) => hasField(value, name)) || parts.some((name) => isObject(getField(value, name)));
 }
 
 function getMarker(record: SinkRecord, value: unknown, name: string): unknown {
@@ -288,39 +301,6 @@ function entries(value: unknown): readonly (readonly [string, unknown])[] {
   if (value instanceof Map) return [...value.entries()].map(([name, child]) => [String(name), child] as const);
   if (isObject(value)) return Object.entries(value);
   return [];
-}
-
-function toJsonValue(value: unknown): unknown {
-  if (value instanceof Struct) return Object.fromEntries(value.entries().map(([name, child]) => [name, toJsonValue(child)]));
-  if (value instanceof Map) return Object.fromEntries([...value.entries()].map(([name, child]) => [String(name), toJsonValue(child)]));
-  if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
-  if (typeof value === 'bigint') return value.toString();
-  if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) return value.map(toJsonValue);
-  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([name, child]) => [name, toJsonValue(child)]));
-  return value;
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array) && !(value instanceof Date);
-}
-
-function isScalar(value: unknown): boolean {
-  return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint';
-}
-
-function isBytes(value: unknown): value is Uint8Array {
-  return value instanceof Uint8Array;
-}
-
-function stringifyIdPart(value: unknown): string {
-  if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'bigint') return value.toString();
-  if (isScalar(value)) return String(value);
-  const json = JSON.stringify(toJsonValue(value));
-  if (json === undefined) throw new ConnectDataError('Document ID field cannot be serialized');
-  return json;
 }
 
 function stringValue(value: unknown): string | null {

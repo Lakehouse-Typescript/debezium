@@ -28,9 +28,15 @@ const CONNECT_TIMEOUT_MS = 10_000;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const STREAM_READ_TIMEOUT_MS = 1_000;
 
+const MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
+
+/** @internal */
+export class OracleOlrDisconnectedError extends SourceError {}
+
 export class OracleOlrClient {
   private socket: Socket | null = null;
-  private buffer = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private bufferedBytes = 0;
   private readonly waiters = new Set<() => void>();
   private failure: Error | null = null;
   private ended = false;
@@ -62,7 +68,9 @@ export class OracleOlrClient {
     this.socket = socket;
     socket.setNoDelay(true);
     socket.on('data', (chunk: Buffer) => {
-      this.buffer = this.buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.buffer, chunk]);
+      this.chunks.push(chunk);
+      this.bufferedBytes += chunk.length;
+      if (this.bufferedBytes >= Math.max(MAX_BUFFERED_BYTES, (this.frameLength() ?? 0) + 4)) socket.pause();
       this.wakeWaiters();
     });
     socket.on('error', (error: Error) => {
@@ -79,11 +87,11 @@ export class OracleOlrClient {
     });
 
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => finish(new SourceError(
+      const timer = setTimeout(() => finish(new OracleOlrDisconnectedError(
         `Timed out connecting to Oracle OLR at ${this.host}:${this.port}`,
       )), CONNECT_TIMEOUT_MS);
       const onConnect = (): void => finish();
-      const onError = (error: Error): void => finish(new SourceError(
+      const onError = (error: Error): void => finish(new OracleOlrDisconnectedError(
         `Could not connect to Oracle OLR at ${this.host}:${this.port}`,
         { cause: error },
       ));
@@ -183,7 +191,7 @@ export class OracleOlrClient {
       };
       signal?.addEventListener('abort', onAbort, { once: true });
       socket.write(frame, (error?: Error | null) => {
-        if (error != null) finish(new SourceError('Failed to send Oracle OLR request', { cause: error }));
+        if (error != null) finish(new OracleOlrDisconnectedError('Failed to send Oracle OLR request', { cause: error }));
         else finish();
       });
       if (signal?.aborted) onAbort();
@@ -193,38 +201,59 @@ export class OracleOlrClient {
   private async readFrame(timeoutMs: number, signal: AbortSignal, timeoutReturnsNull = false): Promise<Buffer | null> {
     const deadline = Date.now() + timeoutMs;
     while (true) {
-      if (this.buffer.length >= 4) {
-        const length = this.buffer.readUInt32LE(0);
+      const length = this.frameLength();
+      if (length !== null) {
         if (length > MAX_MESSAGE_LENGTH) {
           throw new SourceError(`Oracle OLR message length ${length} exceeds ${MAX_MESSAGE_LENGTH}`);
         }
-        if (this.buffer.length >= length + 4) {
-          const payload = this.buffer.subarray(4, length + 4);
-          this.buffer = this.buffer.subarray(length + 4);
-          return payload;
-        }
+        if (this.bufferedBytes >= length + 4) return this.takeBytes(length + 4).subarray(4);
       }
-      if (this.failure !== null) throw new SourceError('Oracle OLR connection failed', { cause: this.failure });
+      if (this.failure !== null) throw new OracleOlrDisconnectedError('Oracle OLR connection failed', { cause: this.failure });
       if (this.ended || this.disconnected) {
-        if (this.buffer.length > 0) throw new SourceError('Oracle OLR connection closed during a framed message');
+        if (this.bufferedBytes > 0) {
+          throw new OracleOlrDisconnectedError('Oracle OLR connection closed during a framed message');
+        }
         return null;
       }
       const remaining = deadline - Date.now();
-      if (remaining <= 0) {
+      if (remaining <= 0 || !await this.waitForData(remaining, signal)) {
         if (timeoutReturnsNull) return null;
-        throw new SourceError('Timed out waiting for an Oracle OLR response');
-      }
-      const ready = await this.waitForData(remaining, signal);
-      if (!ready) {
-        if (timeoutReturnsNull) return null;
-        throw new SourceError('Timed out waiting for an Oracle OLR response');
+        throw new OracleOlrDisconnectedError('Timed out waiting for an Oracle OLR response');
       }
     }
   }
 
+  private frameLength(): number | null {
+    if (this.bufferedBytes < 4) return null;
+    if (this.chunks[0]!.length < 4) this.chunks = [Buffer.concat(this.chunks)];
+    return this.chunks[0]!.readUInt32LE(0);
+  }
+
+  private takeBytes(length: number): Buffer {
+    const taken: Buffer[] = [];
+    let remaining = length;
+    let index = 0;
+    while (remaining > 0) {
+      const chunk = this.chunks[index]!;
+      if (chunk.length <= remaining) {
+        taken.push(chunk);
+        remaining -= chunk.length;
+        index++;
+      } else {
+        taken.push(chunk.subarray(0, remaining));
+        this.chunks[index] = chunk.subarray(remaining);
+        remaining = 0;
+      }
+    }
+    this.chunks.splice(0, index);
+    this.bufferedBytes -= length;
+    if (this.bufferedBytes < MAX_BUFFERED_BYTES) this.socket?.resume();
+    return taken.length === 1 ? taken[0]! : Buffer.concat(taken, length);
+  }
+
   private async waitForData(timeoutMs: number, signal: AbortSignal): Promise<boolean> {
     signal.throwIfAborted();
-    if (this.buffer.length > 0 || this.failure !== null || this.ended || this.disconnected) return true;
+    this.socket?.resume();
     return new Promise<boolean>((resolve, reject) => {
       let settled = false;
       const finish = (ready: boolean, error?: unknown): void => {
@@ -276,7 +305,7 @@ function encodeVarint(value: bigint): Buffer {
 }
 
 function decodeResponse(payload: Buffer | null): { readonly code: number } {
-  if (payload === null) throw new SourceError('Oracle OLR closed before completing the handshake');
+  if (payload === null) throw new OracleOlrDisconnectedError('Oracle OLR closed before completing the handshake');
   let position = 0;
   let code = 0;
   while (position < payload.length) {

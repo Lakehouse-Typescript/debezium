@@ -1,8 +1,8 @@
 import { hostname } from 'node:os';
-import type { SourceOffsetEntry, SourceOffsetStore } from './offset-store.js';
+import { canonicalSourcePartition, type SourceOffsetEntry, type SourceOffsetStore } from './offset-store.js';
 import { ConnectorRegistry, type ConnectorPluginInstance } from './connector-registry.js';
 import { ConnectConflictError, ConnectDataError, ConnectNotFoundError } from './data.js';
-import type { ConnectorConfig, SourceConnector } from './connector.js';
+import type { ConnectorConfig, SourceConnector, SourceOffset, SourcePartition } from './connector.js';
 import type { SinkConnector } from './sink-connector.js';
 import { ConfigProviderRegistry, type ConfigProviderTransformer } from './config-provider.js';
 import { SourceWorker, type SourceErrorReporter, type SourceRecordWriter } from './source-worker.js';
@@ -17,6 +17,7 @@ import { isSensitiveConfigName } from '../config/configuration.js';
 import {
   type ConnectTargetState,
   type KafkaJsConnectConfigBackingStore,
+  type StoredConnectorConfig,
 } from './kafka-config-backing-store.js';
 import type { KafkaJsConnectWorkerGroup } from './kafka-worker-group.js';
 import {
@@ -89,6 +90,12 @@ export interface RestartConnectorOptions {
   readonly onlyFailed?: boolean;
 }
 
+/** A null offset removes the stored offset of its partition. */
+export interface SourceOffsetChange {
+  readonly partition: SourcePartition;
+  readonly offset: SourceOffset | null;
+}
+
 export interface ConnectorPluginInfo {
   readonly class: string;
   readonly type: 'sink' | 'source';
@@ -131,8 +138,11 @@ interface ConnectorEntry {
   connectorClass: string;
   version: string;
   config: ConnectorConfig;
+  /** The config with provider references resolved, kept only to hide its secrets in error messages. */
+  resolvedConfig: ConnectorConfig | undefined;
   type: 'sink' | 'source';
   state: ConnectorRuntimeState;
+  targetState: ConnectTargetState;
   worker: SourceWorker | SinkWorker | undefined;
   offsets: SourceOffsetStore | undefined;
   definition: ConfigDefinition | undefined;
@@ -343,138 +353,139 @@ export class ConnectWorker {
       this.reconciliationError = undefined;
       const storedNames = new Set(this.configBackingStore!.listConnectors());
       for (const entry of [...this.connectors.values()]) {
-        const stored = storedNames.has(entry.name) ? this.configBackingStore!.getConnector(entry.name) : null;
-        if (stored === null || !this.shouldManageStoredConnector(entry.name, stored)) {
-          await this.unloadLocalConnector(entry, stored === null);
-          continue;
-        }
-        if (this.pendingNames.has(entry.name)) continue;
-        const taskConfigCommitSequence = this.taskConfigCommitSequences.get(entry.name) ?? 0;
-        const taskConfigsCommitted = taskConfigCommitSequence > entry.lastTaskConfigCommitSequence;
-        const taskConfigsCommittedAfterConfig = taskConfigCommitSequence >
-          (this.connectorConfigChangeSequences.get(entry.name) ?? 0);
-        if (entry.awaitingTaskConfigs) {
-          if (!taskConfigsCommittedAfterConfig) {
-            entry.lastTaskConfigCommitSequence = taskConfigCommitSequence;
-            if (!configsEqual(entry.config, stored.config)) {
-              await entry.mutex.run(() => this.updateEntryConfig(entry, stored.config, false, 'STOPPED'));
-            }
-            continue;
-          }
-          entry.awaitingTaskConfigs = false;
-        }
-        const connectorOwner = this.ownsConnector(entry.name);
-        const groupGeneration = this.workerGroup?.currentAssignment.generation;
-        const assignmentChanged = entry.connectorOwner !== connectorOwner ||
-          !numberListsEqual(entry.assignedTaskIds, this.ownedTaskIds(entry.name, stored.taskConfigs));
-        if (assignmentChanged) {
-          await entry.mutex.run(async () => {
-            await this.stopEntry(entry, 'STOPPED');
-            entry.connectorOwner = connectorOwner;
-            entry.groupGeneration = groupGeneration;
-            entry.taskConfigs = Object.freeze(stored.taskConfigs.map(freezeConfig));
-            if (!configsEqual(entry.config, stored.config)) {
-              await this.updateEntryConfig(entry, stored.config, false, stored.targetState);
-            } else {
-              await this.applyStoredTargetState(entry, stored.targetState);
-            }
-          });
-          continue;
-        }
-        entry.groupGeneration = groupGeneration;
-        if (!configsEqual(entry.config, stored.config)) {
-          if (connectorOwner) {
-            await entry.mutex.run(() => this.updateEntryConfig(entry, stored.config, false, stored.targetState));
-            entry.lastTaskConfigCommitSequence = taskConfigCommitSequence;
-          } else {
-            await entry.mutex.run(async () => {
-              if (taskConfigsCommittedAfterConfig) {
-                entry.taskConfigs = Object.freeze(stored.taskConfigs.map(freezeConfig));
-                await this.updateEntryConfig(entry, stored.config, false, stored.targetState);
-                entry.awaitingTaskConfigs = false;
-              } else {
-                await this.updateEntryConfig(entry, stored.config, false, 'STOPPED');
-                entry.awaitingTaskConfigs = true;
-              }
-              entry.lastTaskConfigCommitSequence = taskConfigCommitSequence;
-            });
-            if (entry.awaitingTaskConfigs) continue;
-          }
-        } else if (!taskConfigsEqual(entry.taskConfigs, stored.taskConfigs)) {
-          await entry.mutex.run(async () => {
-            if (entry.worker !== undefined) await this.stopEntry(entry, 'STOPPED');
-            entry.taskConfigs = Object.freeze(stored.taskConfigs.map(freezeConfig));
-            if (stored.targetState === 'STARTED') await this.startEntry(entry);
-            else if (stored.targetState === 'PAUSED') await this.startEntry(entry, 'PAUSED');
-          });
-        } else if (!connectorOwner && taskConfigsCommitted) {
-          await entry.mutex.run(async () => {
-            if (entry.worker !== undefined) await this.stopEntry(entry, 'STOPPED');
-            entry.taskConfigs = Object.freeze(stored.taskConfigs.map(freezeConfig));
-            if (stored.targetState === 'STARTED') await this.startEntry(entry);
-            else if (stored.targetState === 'PAUSED') await this.startEntry(entry, 'PAUSED');
-          });
-        }
-        entry.lastTaskConfigCommitSequence = taskConfigCommitSequence;
-        await this.applyStoredTargetState(entry, stored.targetState);
-        this.publishConnectorStatus(entry);
-        for (const taskState of entry.taskStates.values()) this.publishTaskStatus(entry, taskState);
+        await this.reconcileEntry(entry).catch((error: unknown) => {
+          this.reconciliationError = error;
+        });
       }
 
       for (const name of storedNames) {
         const stored = this.configBackingStore!.getConnector(name);
         if (stored === null || !this.shouldManageStoredConnector(name, stored) ||
           this.connectors.has(name) || this.pendingNames.has(name)) continue;
-        await this.addConnectorInternal({
-          name: stored.name,
-          config: stored.config,
-          initialState: initialStateForTarget(stored.targetState),
-        }, false, stored.taskConfigs);
+        try {
+          await this.addConnectorInternal({
+            name: stored.name,
+            config: stored.config,
+            initialState: initialStateForTarget(stored.targetState),
+          }, false, stored.taskConfigs);
+        } catch (error) {
+          this.reconciliationError = error;
+          this.recordFailedConnector(stored, error);
+        }
       }
     });
   }
 
-  private shouldManageStoredConnector(name: string, stored: NonNullable<ReturnType<KafkaJsConnectConfigBackingStore['getConnector']>>): boolean {
+  private async reconcileEntry(entry: ConnectorEntry): Promise<void> {
+    const stored = this.configBackingStore!.getConnector(entry.name);
+    if (stored === null || !this.shouldManageStoredConnector(entry.name, stored)) {
+      await this.unloadLocalConnector(entry, stored === null);
+      return;
+    }
+    if (this.pendingNames.has(entry.name)) return;
+    await entry.mutex.run(() => this.reconcileLockedEntry(entry));
+  }
+
+  /** Compares an entry with the stored state once no other operation on it is running. */
+  private async reconcileLockedEntry(entry: ConnectorEntry): Promise<void> {
+    const stored = this.configBackingStore!.getConnector(entry.name);
+    if (stored === null || this.connectors.get(entry.name) !== entry) return;
+    const taskConfigCommitSequence = this.taskConfigCommitSequences.get(entry.name) ?? 0;
+    const taskConfigsCommitted = taskConfigCommitSequence > entry.lastTaskConfigCommitSequence;
+    const taskConfigsCommittedAfterConfig = taskConfigCommitSequence >
+      (this.connectorConfigChangeSequences.get(entry.name) ?? 0);
+    const configChanged = !configsEqual(entry.config, stored.config);
+    if (entry.awaitingTaskConfigs) {
+      if (!taskConfigsCommittedAfterConfig) {
+        entry.lastTaskConfigCommitSequence = taskConfigCommitSequence;
+        if (configChanged) await this.updateEntryConfig(entry, stored.config, false, 'STOPPED');
+        return;
+      }
+      entry.awaitingTaskConfigs = false;
+    }
+    const connectorOwner = this.ownsConnector(entry.name);
+    // The owner generates the task configs, so its own are newer than the stored ones until they are committed.
+    const taskConfigs = connectorOwner && entry.connectorOwner ? entry.taskConfigs : stored.taskConfigs;
+    const assignmentChanged = entry.connectorOwner !== connectorOwner ||
+      !numberListsEqual(entry.assignedTaskIds, this.ownedTaskIds(entry.name, taskConfigs));
+    entry.groupGeneration = this.workerGroup?.currentAssignment.generation;
+    if (assignmentChanged) {
+      await this.stopEntry(entry, 'STOPPED');
+      entry.connectorOwner = connectorOwner;
+      entry.taskConfigs = Object.freeze(stored.taskConfigs.map(freezeConfig));
+    } else if (!connectorOwner && !configChanged &&
+      (taskConfigsCommitted || !taskConfigsEqual(entry.taskConfigs, stored.taskConfigs))) {
+      await this.stopEntry(entry, 'STOPPED');
+      entry.taskConfigs = Object.freeze(stored.taskConfigs.map(freezeConfig));
+    }
+    entry.lastTaskConfigCommitSequence = taskConfigCommitSequence;
+    if (configChanged) {
+      entry.targetState = stored.targetState;
+      if (!connectorOwner && !taskConfigsCommittedAfterConfig) {
+        await this.updateEntryConfig(entry, stored.config, false, 'STOPPED');
+        entry.awaitingTaskConfigs = true;
+        return;
+      }
+      if (!connectorOwner) entry.taskConfigs = Object.freeze(stored.taskConfigs.map(freezeConfig));
+      await this.updateEntryConfig(entry, stored.config, false, stored.targetState);
+    }
+    await this.applyStoredTargetState(entry, stored.targetState);
+    this.publishConnectorStatus(entry);
+    for (const taskState of entry.taskStates.values()) this.publishTaskStatus(entry, taskState);
+  }
+
+  /** Keeps a stored connector that cannot be loaded visible, so one bad config does not stop the worker. */
+  private recordFailedConnector(stored: StoredConnectorConfig, error: unknown): void {
+    let entry = this.connectors.get(stored.name);
+    if (entry === undefined) {
+      entry = this.createEntry(stored.name, freezeConfig(stored.config), stored.taskConfigs, stored.targetState);
+      this.connectors.set(stored.name, entry);
+    }
+    entry.state = 'FAILED';
+    entry.error = error;
+    this.publishConnectorStatus(entry, 'FAILED', error);
+  }
+
+  private shouldManageStoredConnector(name: string, stored: StoredConnectorConfig): boolean {
     if (this.ownsConnector(name)) return true;
     if (stored.targetState === 'STOPPED') return false;
     return stored.taskConfigs.some((_config, taskId) => this.ownsTask(name, taskId));
   }
 
   private async applyStoredTargetState(entry: ConnectorEntry, target: ConnectTargetState): Promise<void> {
-    await entry.mutex.run(async () => {
-      if (target === 'STOPPED') {
-        if (entry.state !== 'STOPPED' || entry.worker !== undefined) await this.stopEntry(entry, 'STOPPED');
-        return;
-      }
-      if (target === 'PAUSED') {
-        if (entry.state === 'PAUSED') return;
-        if (entry.worker !== undefined) {
-          entry.worker.pause();
-          entry.state = 'PAUSED';
-          for (const [taskId] of entry.taskStates) {
-            const change = { taskId, state: 'PAUSED' as const };
-            entry.taskStates.set(taskId, change);
-            this.publishTaskStatus(entry, change);
-          }
-          this.publishConnectorStatus(entry);
-        } else if (entry.state !== 'FAILED') {
-          await this.startEntry(entry, 'PAUSED');
-        }
-        return;
-      }
-      if (entry.state === 'PAUSED' && entry.worker !== undefined) {
-        entry.worker.resume();
-        entry.state = 'RUNNING';
+    entry.targetState = target;
+    if (target === 'STOPPED') {
+      if (entry.state !== 'STOPPED' || entry.worker !== undefined) await this.stopEntry(entry, 'STOPPED');
+      return;
+    }
+    if (target === 'PAUSED') {
+      if (entry.state === 'PAUSED') return;
+      if (entry.worker !== undefined) {
+        entry.worker.pause();
+        entry.state = 'PAUSED';
         for (const [taskId] of entry.taskStates) {
-          const change = { taskId, state: 'RUNNING' as const };
+          const change = { taskId, state: 'PAUSED' as const };
           entry.taskStates.set(taskId, change);
           this.publishTaskStatus(entry, change);
         }
         this.publishConnectorStatus(entry);
-      } else if (entry.state === 'STOPPED') {
-        await this.startEntry(entry);
+      } else if (entry.state !== 'FAILED') {
+        await this.startEntry(entry, 'PAUSED');
       }
-    });
+      return;
+    }
+    if (entry.state === 'PAUSED' && entry.worker !== undefined) {
+      entry.worker.resume();
+      entry.state = 'RUNNING';
+      for (const [taskId] of entry.taskStates) {
+        const change = { taskId, state: 'RUNNING' as const };
+        entry.taskStates.set(taskId, change);
+        this.publishTaskStatus(entry, change);
+      }
+      this.publishConnectorStatus(entry);
+    } else if (entry.state === 'STOPPED') {
+      await this.startEntry(entry);
+    }
   }
 
   private async unloadLocalConnector(entry: ConnectorEntry, deleted = false): Promise<void> {
@@ -526,33 +537,7 @@ export class ConnectWorker {
       if (persistConfig) {
         await this.configBackingStore?.putConnectorConfig(name, config, targetStateForInitial(initialState));
       }
-      const entry: ConnectorEntry = {
-        name,
-        mutex: new AsyncMutex(),
-        connectorClass,
-        version: plugin.descriptor.version ?? plugin.connector.version(),
-        config,
-        type: plugin.descriptor.kind,
-        state: 'STOPPED',
-        worker: undefined,
-        offsets: undefined,
-        definition: getConfigDefinition(plugin),
-        preparedPlugin: plugin,
-        taskConfigs: Object.freeze(taskConfigs.map(freezeConfig)),
-        taskStates: new Map(),
-        topics: new Set(),
-        assignedTaskIds: this.ownedTaskIds(name, taskConfigs),
-        connectorOwner: this.ownsConnector(name),
-        groupGeneration: this.workerGroup?.currentAssignment.generation,
-        awaitingTaskConfigs: false,
-        lastTaskConfigCommitSequence: this.taskConfigCommitSequences.get(name) ?? 0,
-        reconfigurationRequestGeneration: undefined,
-        reconfigurationScheduledGeneration: undefined,
-        pauseOnStart: false,
-        configReloadTimers: new Map(),
-        generation: 0,
-        error: undefined,
-      };
+      const entry = this.createEntry(name, config, taskConfigs, targetStateForInitial(initialState), plugin);
       this.connectors.set(name, entry);
       if (initialState === 'PAUSED') {
         await entry.mutex.run(() => this.startEntry(entry, 'PAUSED'));
@@ -565,6 +550,44 @@ export class ConnectWorker {
       this.pendingNames.delete(name);
       this.queueReconciliation();
     }
+  }
+
+  private createEntry(
+    name: string,
+    config: ConnectorConfig,
+    taskConfigs: readonly ConnectorConfig[],
+    targetState: ConnectTargetState,
+    plugin?: ConnectorPluginInstance,
+  ): ConnectorEntry {
+    return {
+      name,
+      mutex: new AsyncMutex(),
+      connectorClass: config[CONNECTOR_CLASS_CONFIG] ?? '',
+      version: plugin === undefined ? '' : plugin.descriptor.version ?? plugin.connector.version(),
+      config,
+      resolvedConfig: undefined,
+      type: plugin?.descriptor.kind ?? 'source',
+      state: 'STOPPED',
+      targetState,
+      worker: undefined,
+      offsets: undefined,
+      definition: plugin === undefined ? undefined : getConfigDefinition(plugin),
+      preparedPlugin: plugin,
+      taskConfigs: Object.freeze(taskConfigs.map(freezeConfig)),
+      taskStates: new Map(),
+      topics: new Set(),
+      assignedTaskIds: this.ownedTaskIds(name, taskConfigs),
+      connectorOwner: this.ownsConnector(name),
+      groupGeneration: this.workerGroup?.currentAssignment.generation,
+      awaitingTaskConfigs: false,
+      lastTaskConfigCommitSequence: this.taskConfigCommitSequences.get(name) ?? 0,
+      reconfigurationRequestGeneration: undefined,
+      reconfigurationScheduledGeneration: undefined,
+      pauseOnStart: false,
+      configReloadTimers: new Map(),
+      generation: 0,
+      error: undefined,
+    };
   }
 
   listConnectors(): readonly string[] {
@@ -760,10 +783,10 @@ export class ConnectWorker {
     });
   }
 
-  async alterConnectorOffsets(name: string, offsets: readonly SourceOffsetEntry[]): Promise<void> {
+  async alterConnectorOffsets(name: string, offsets: readonly SourceOffsetChange[]): Promise<void> {
     if (this.workerGroup !== undefined) {
       this.requireStoppedStoredConnector(name);
-      await this.withStoredSourceOffsetStore(name, (store) => store.commitBatch(offsets));
+      await this.withStoredSourceOffsetStore(name, (store) => applyOffsetChanges(store, offsets));
       return;
     }
     const entry = this.requireEntry(name);
@@ -771,7 +794,7 @@ export class ConnectWorker {
       if (entry.type !== 'source') throw new ConnectDataError(`Connector ${name} is not a source connector`);
       if (entry.state !== 'STOPPED') throw new ConnectConflictError(`Connector ${name} must be stopped before offsets can be altered`);
       const store = await this.ensureOffsetStore(entry);
-      await store.commitBatch(offsets);
+      await applyOffsetChanges(store, offsets);
     });
   }
 
@@ -812,6 +835,7 @@ export class ConnectWorker {
     if (entry === undefined) throw new ConnectNotFoundError(`Connector ${name} does not exist`);
     await entry.mutex.run(async () => {
       await this.configBackingStore?.updateTargetState(name, 'STARTED');
+      entry.targetState = 'STARTED';
       await this.startEntry(entry);
       this.publishConnectorStatus(entry);
     });
@@ -828,6 +852,7 @@ export class ConnectWorker {
     if (entry === undefined) throw new ConnectNotFoundError(`Connector ${name} does not exist`);
     await entry.mutex.run(async () => {
       await this.configBackingStore?.updateTargetState(name, 'STOPPED');
+      entry.targetState = 'STOPPED';
       await this.stopEntry(entry, 'STOPPED');
       this.publishConnectorStatus(entry);
     });
@@ -843,8 +868,9 @@ export class ConnectWorker {
     }
     if (entry === undefined) throw new ConnectNotFoundError(`Connector ${name} does not exist`);
     await entry.mutex.run(async () => {
-      if (entry.state === 'PAUSED') return;
+      if (entry.state === 'PAUSED' && entry.targetState === 'PAUSED') return;
       await this.configBackingStore?.updateTargetState(name, 'PAUSED');
+      entry.targetState = 'PAUSED';
       if (entry.worker === undefined) {
         entry.state = 'PAUSED';
         this.publishConnectorStatus(entry);
@@ -872,6 +898,7 @@ export class ConnectWorker {
     if (entry === undefined) throw new ConnectNotFoundError(`Connector ${name} does not exist`);
     await entry.mutex.run(async () => {
       await this.configBackingStore?.updateTargetState(name, 'STARTED');
+      entry.targetState = 'STARTED';
       if (entry.state === 'PAUSED' && entry.worker !== undefined) {
         entry.worker.resume();
         entry.state = 'RUNNING';
@@ -916,9 +943,12 @@ export class ConnectWorker {
       if (stored.targetState === 'STOPPED') {
         throw new ConnectConflictError(`Connector ${name} must be started or paused before it can be restarted`);
       }
-      await this.configBackingStore!.updateTargetState(name, 'STOPPED');
-      await this.waitForConnectorStatus(name, 'STOPPED');
-      await this.configBackingStore!.updateTargetState(name, stored.targetState);
+      try {
+        await this.configBackingStore!.updateTargetState(name, 'STOPPED');
+        await this.waitForConnectorStatus(name, 'STOPPED');
+      } finally {
+        await this.configBackingStore!.updateTargetState(name, stored.targetState);
+      }
       return this.getConnector(name);
     }
     const entry = this.requireEntry(name);
@@ -928,15 +958,44 @@ export class ConnectWorker {
     }
     await entry.mutex.run(async () => {
       if (options.onlyFailed === true && entry.state !== 'FAILED') return;
-      await this.stopEntry(entry, 'STOPPED');
-      await this.startEntry(entry);
+      await this.restartEntry(entry);
     });
     return this.getConnector(name);
+  }
+
+  /** Restarts one task. A worker runs all of its tasks for a connector together, so they restart with it. */
+  async restartTask(name: string, taskId: number): Promise<void> {
+    const taskConfigs = this.workerGroup === undefined
+      ? this.requireEntry(name).taskConfigs
+      : this.requireStoredConnector(name).taskConfigs;
+    if (taskConfigs[taskId] === undefined) {
+      throw new ConnectNotFoundError(`Task ${taskId} for connector ${name} does not exist`);
+    }
+    const entry = this.connectors.get(name);
+    if (entry === undefined || !this.ownsTask(name, taskId)) {
+      const owner = this.statusBackingStore?.getTaskStatus(name, taskId)?.workerId;
+      throw new ConnectConflictError(
+        `Restart of task ${taskId} for ${name} must be sent to its owner worker${owner === undefined ? '' : ` ${owner}`}`,
+      );
+    }
+    await entry.mutex.run(() => this.restartEntry(entry));
+  }
+
+  private async restartEntry(entry: ConnectorEntry): Promise<void> {
+    if (entry.targetState === 'STOPPED') {
+      throw new ConnectConflictError(`Connector ${entry.name} must be started or paused before it can be restarted`);
+    }
+    await this.stopEntry(entry, 'STOPPED');
+    await this.startEntry(entry, entry.targetState === 'PAUSED' ? 'PAUSED' : 'RUNNING');
   }
 
   private async restartConnectorInstance(entry: ConnectorEntry, onlyFailed: boolean): Promise<void> {
     await entry.mutex.run(async () => {
       if (onlyFailed && entry.state !== 'FAILED') return;
+      if (entry.state === 'FAILED' && entry.worker === undefined) {
+        await this.restartEntry(entry);
+        return;
+      }
       if (entry.state === 'STOPPED' || entry.state === 'STOPPING' || entry.state === 'STARTING') {
         throw new ConnectConflictError(`Connector ${entry.name} must be started or paused before it can be restarted`);
       }
@@ -1025,13 +1084,13 @@ export class ConnectWorker {
     });
   }
 
-  private requireStoredConnector(name: string): NonNullable<ReturnType<KafkaJsConnectConfigBackingStore['getConnector']>> {
+  private requireStoredConnector(name: string): StoredConnectorConfig {
     const stored = this.configBackingStore?.getConnector(name);
     if (stored === null || stored === undefined) throw new ConnectNotFoundError(`Connector ${name} does not exist`);
     return stored;
   }
 
-  private requireStoppedStoredConnector(name: string): NonNullable<ReturnType<KafkaJsConnectConfigBackingStore['getConnector']>> {
+  private requireStoppedStoredConnector(name: string): StoredConnectorConfig {
     const stored = this.requireStoredConnector(name);
     const status = this.statusBackingStore?.getConnectorStatus(name);
     if (stored.targetState !== 'STOPPED' || status?.state !== 'STOPPED') {
@@ -1111,9 +1170,7 @@ export class ConnectWorker {
     this.removeGroupAssignmentListener?.();
     this.removeGroupAssignmentListener = undefined;
     const errors: unknown[] = [];
-    for (const name of this.listConnectors()) {
-      const entry = this.connectors.get(name);
-      if (entry === undefined) continue;
+    for (const entry of [...this.connectors.values()]) {
       try {
         await entry.mutex.run(async () => {
           await this.stopEntry(entry, 'STOPPED').catch((error: unknown) => errors.push(error));
@@ -1160,6 +1217,7 @@ export class ConnectWorker {
       entry.preparedPlugin = undefined;
       const resolvedConfig = await this.configProviderTransformer.transformWithMetadata(entry.config);
       const runtimeConfig = resolvedConfig.config;
+      entry.resolvedConfig = runtimeConfig;
       const reloadAction = configReloadAction(runtimeConfig);
       if (!connectorOwner || reloadAction === 'none') this.clearConfigReloadTimers(entry);
       else this.scheduleConfigReloads(entry, generation, resolvedConfig.ttls);
@@ -1292,7 +1350,7 @@ export class ConnectWorker {
     entry: ConnectorEntry,
     config: ConnectorConfig,
     persist = true,
-    desiredState = targetStateForRuntime(entry.state),
+    desiredState = entry.targetState,
   ): Promise<void> {
     const nextConfig = freezeConfig(config);
     const nextClass = getConnectorClass(nextConfig);
@@ -1350,7 +1408,7 @@ export class ConnectWorker {
 
   private async onTasksStarted(entry: ConnectorEntry, generation: number, configs: readonly ConnectorConfig[]): Promise<void> {
     if (!this.isCurrent(entry, generation)) return;
-    entry.taskConfigs = Object.freeze(configs.map(freezeConfig));
+    entry.taskConfigs = Object.freeze(configs.map((config) => restoreConfigReferences(config, entry.config)));
     entry.assignedTaskIds = this.ownedTaskIds(entry.name, entry.taskConfigs);
     entry.taskStates.clear();
     const taskState: WorkerTaskState = entry.state === 'PAUSED' || entry.pauseOnStart ? 'PAUSED' : 'RUNNING';
@@ -1547,8 +1605,9 @@ export class ConnectWorker {
     let safeMessage = message;
     for (const field of entry.definition?.all() ?? []) {
       if (!field.sensitive && field.type !== 'password' && !isSensitiveConfigName(field.name)) continue;
-      const secret = entry.config[field.name];
-      if (secret !== undefined && secret.length > 0) safeMessage = safeMessage.replaceAll(secret, '[hidden]');
+      for (const secret of [entry.config[field.name], entry.resolvedConfig?.[field.name]]) {
+        if (secret !== undefined && secret.length > 0) safeMessage = safeMessage.replaceAll(secret, '[hidden]');
+      }
     }
     return safeMessage;
   }
@@ -1602,11 +1661,6 @@ function targetStateForInitial(state: InitialConnectorState): ConnectTargetState
   return state === 'RUNNING' ? 'STARTED' : state;
 }
 
-function targetStateForRuntime(state: ConnectorRuntimeState): ConnectTargetState {
-  if (state === 'PAUSED' || state === 'STOPPED') return state;
-  return 'STARTED';
-}
-
 function initialRuntimeStateForTarget(state: ConnectTargetState): ConnectorRuntimeState {
   if (state === 'STOPPED') return 'STOPPED';
   if (state === 'PAUSED') return 'PAUSED';
@@ -1636,6 +1690,26 @@ function taskStatusForWorkerState(state: WorkerTaskState): ConnectStatusState {
 
 function isPausedEntry(entry: ConnectorEntry): boolean {
   return entry.state === 'PAUSED';
+}
+
+async function applyOffsetChanges(store: SourceOffsetStore, changes: readonly SourceOffsetChange[]): Promise<void> {
+  const committed = changes.filter((change): change is SourceOffsetEntry => change.offset !== null);
+  if (committed.length === changes.length) {
+    await store.commitBatch(committed);
+    return;
+  }
+  const changed = new Set(changes.map(({ partition }) => canonicalSourcePartition(partition)));
+  const kept = (await store.getOffsets()).filter(({ partition }) => !changed.has(canonicalSourcePartition(partition)));
+  await store.replaceOffsets([...kept, ...committed]);
+}
+
+/** Puts provider references back into generated task configs, so resolved secrets are neither stored nor shown. */
+function restoreConfigReferences(config: ConnectorConfig, connectorConfig: ConnectorConfig): ConnectorConfig {
+  const restored: Record<string, string> = { ...config };
+  for (const [name, value] of Object.entries(connectorConfig)) {
+    if (restored[name] !== undefined && /\$\{[^{}]*\}/.test(value)) restored[name] = value;
+  }
+  return freezeConfig(restored);
 }
 
 function freezeConfig(config: ConnectorConfig): ConnectorConfig {

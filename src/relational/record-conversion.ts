@@ -28,12 +28,28 @@ export function convertRelationalValue(
   columnMappers: ColumnMappers,
   convertByDefault: (value: unknown, schema: Schema) => unknown,
 ): unknown {
-  const input = rawValue === undefined ? null : rawValue;
+  return resolveRelationalConversion(metadata, customConverters, columnMappers)(rawValue, outputSchema, convertByDefault);
+}
+
+export type RelationalConversion = (
+  rawValue: unknown,
+  outputSchema: Schema,
+  convertByDefault: (value: unknown, schema: Schema) => unknown,
+) => unknown;
+
+/** Looks up a column's custom converter and mapping once, for callers that convert many rows. */
+export function resolveRelationalConversion(
+  metadata: RelationalColumnMetadata,
+  customConverters: CustomConverterRegistry,
+  columnMappers: ColumnMappers,
+): RelationalConversion {
   const converter = customConverters.getValueConverter(metadata);
-  let value = converter === undefined
-    ? input === null ? null : convertByDefault(input, outputSchema)
-    : converter(input);
   const mapping = columnMappers.mappingConverterFor(relationalColumn(metadata));
-  if (mapping !== null) value = mapping(value);
-  return value;
+  return (rawValue, outputSchema, convertByDefault) => {
+    const input = rawValue === undefined ? null : rawValue;
+    const value = converter === undefined
+      ? input === null ? null : convertByDefault(input, outputSchema)
+      : converter(input);
+    return mapping === null ? value : mapping(value);
+  };
 }

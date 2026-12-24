@@ -10,10 +10,10 @@ import type {
   SourceTask,
   SourceTaskContext,
 } from '../connect/connector.js';
-import { SourceRecord } from '../connect/record.js';
+import { SourceRecord, type RecordHeader } from '../connect/record.js';
 import { IncrementalSnapshotContext } from '../connect/incremental-snapshot.js';
 import { decodeJavaSerializedKeyArray } from '../connect/java-object-serialization.js';
-import { parseStandardSignalCommand, type DebeziumSignal, type StandardSignalCommand } from '../connect/signals.js';
+import { parseStandardSignalCommand, rejectUnreadableSignal, warnIgnoredSignal, warnSkippedSnapshot, type DebeziumSignal, type StandardSignalCommand } from '../connect/signals.js';
 import type { SchemaChangeTableType } from '../connect/schema-change.js';
 import {
   parseSchemaHistoryTableIdParts,
@@ -24,19 +24,36 @@ import {
 import type { TransactionContext } from '../connect/transaction.js';
 import type { NormalizedOracleConnectorOptions, OracleConnectorOptions } from './config.js';
 import { normalizeOracleOptions } from './config.js';
-import { OracleConnection, type OracleCapturedTable, type OracleLogMinerChange } from './connection.js';
-import { OracleOlrClient, type OracleOlrEvent, type OracleOlrPayload } from './olr-client.js';
+import { OracleConnection, type OracleCapturedTable, type OracleLogMinerChange, type OracleSnapshotState } from './connection.js';
+import {
+  OracleOlrClient,
+  OracleOlrDisconnectedError,
+  type OracleOlrEvent,
+  type OracleOlrPayload,
+} from './olr-client.js';
 import {
   OracleRecordBuilder,
   oracleOffsetFor,
-  oraclePendingTransactionsFromOffset,
   oraclePositionFromOffset,
+  oracleStreamPositionFromOffset,
+  plainDecimal,
   type OracleRecordPositionData,
+  type OracleStreamPosition,
 } from './records.js';
+import { UNSUPPORTED_REDO_VALUE, parseOracleRedoSql, type OracleRedoValue } from './redo-sql.js';
 import { Scn } from './scn.js';
+import {
+  formatOracleDateTime,
+  isOracleTemporalType,
+  oracleBaseTypeName,
+  oracleDateTimeFromEpochNanos,
+  oracleEpochNanos,
+  parseOracleDateTime,
+} from './temporal.js';
 import { ColumnMappers } from '../relational/column-mappers.js';
 import { CustomConverterFactoryRegistry, CustomConverterRegistry } from '../relational/custom-converters.js';
 import { dataCollectionId } from '../relational/topic-naming-strategy.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
 
 export class OracleSourceConnector implements SourceConnector {
   readonly options: NormalizedOracleConnectorOptions;
@@ -56,7 +73,7 @@ export class OracleSourceConnector implements SourceConnector {
   }
 
   version(): string {
-    return '0.1.0';
+    return DEBEZIUM_VERSION;
   }
 
   taskFactory(): { create(): SourceTask } {
@@ -108,7 +125,12 @@ class OracleSourceTask implements SourceTask {
   private databaseName = '';
   private position: Scn | null = null;
   private snapshotScn: Scn | null = null;
-  private readonly pendingTransactions = new Map<string, Scn>();
+  private stream: OracleStreamPosition | null = null;
+  private nextWatermark: { readonly throughScn: Scn; readonly resumeScn: Scn } | null = null;
+  private lastIdleOffsetAt = 0;
+  private lastIdleStream: OracleStreamPosition | null = null;
+  private readonly unresolvedTables = new Set<string>();
+  private olrConnected = false;
   private incrementalContext = createOracleIncrementalSnapshotContext('');
   private readonly incrementalWindow = new Map<string, Readonly<Record<string, unknown>>>();
   private readonly incrementalChangedKeys = new Set<string>();
@@ -116,7 +138,7 @@ class OracleSourceTask implements SourceTask {
   private incrementalWindowTable: OracleCapturedTable | null = null;
   private incrementalWindowKeyColumns: readonly string[] = Object.freeze([]);
   private incrementalWindowSignalMetadata: Readonly<Record<string, string>> | null = null;
-  private readonly watermarkWaiters = new Map<string, () => void>();
+  private readonly watermarkWaiters = new Map<string, (error?: Error) => void>();
   private signalOperations: Promise<void> = Promise.resolve();
   private lastCommittedOffset: SourceOffset | null = null;
   private finished = false;
@@ -166,16 +188,20 @@ class OracleSourceTask implements SourceTask {
       );
       this.incrementalContext = createOracleIncrementalSnapshotContext(databaseName, savedOffset ?? undefined);
       this.position = oraclePositionFromOffset(savedOffset);
+      this.stream = oracleStreamPositionFromOffset(savedOffset);
       this.snapshotScn = validOffsetScn(savedOffset?.snapshot_scn);
-      for (const [transactionId, startScn] of oraclePendingTransactionsFromOffset(savedOffset)) {
-        this.pendingTransactions.set(transactionId, startScn);
-      }
       if (this.options.signalDataCollection !== null && !this.tables.some((table) => this.isSignalTable(table))) {
         throw new ConnectDataError(
           `Oracle signal data collection '${this.options.signalDataCollection.identifier}' was not found`,
         );
       }
 
+      if (this.options.snapshotter.shouldStream() && this.options.connectionAdapter !== 'OLR' &&
+        await this.connection.readRedoThreadCount(signal) > 1) {
+        process.emitWarning('Oracle Real Application Clusters are not supported: changes made on another instance can be missed', {
+          code: 'DEBEZIUM_ORACLE_RAC',
+        });
+      }
       if (!this.options.snapshotter.shouldStream() && savedOffset?.snapshot_completed === true) {
         this.finished = true;
         this.queue.finish();
@@ -184,18 +210,16 @@ class OracleSourceTask implements SourceTask {
         return;
       }
       const savedPositionAvailable = this.options.snapshotMode === 'when_needed' && savedOffset !== null
-        ? this.position !== null && await this.isSavedPositionAvailable(this.position, signal)
+        ? this.stream !== null && await this.isSavedPositionAvailable(this.stream, signal)
         : null;
       const snapshotData = this.shouldSnapshot(savedOffset, savedPositionAvailable);
       const snapshotSchema = this.options.snapshotter.shouldSnapshotSchema(
         savedOffset !== null,
-        savedOffset?.snapshot !== undefined && savedOffset.snapshot_completed !== true,
+        isSnapshotInProgress(savedOffset),
       );
       if (snapshotData || snapshotSchema) {
         const snapshotState = await this.connection.readSnapshotState(signal);
-        this.position = snapshotState.scn;
-        this.snapshotScn = snapshotState.scn;
-        this.replacePendingTransactions(snapshotState.pendingTransactions);
+        this.startAt(snapshotState);
         this.runOperation = this.runPipeline(snapshotState.scn, signal, snapshotData, snapshotSchema);
       } else if (!this.options.snapshotter.shouldStream()) {
         this.finished = true;
@@ -204,17 +228,11 @@ class OracleSourceTask implements SourceTask {
         await this.options.schemaHistoryStore.close?.();
         return;
       } else if (this.options.snapshotMode === 'recovery') {
-        const startState = await this.connection.readSnapshotState(signal);
-        this.position = startState.scn;
-        this.snapshotScn = startState.scn;
-        this.replacePendingTransactions(startState.pendingTransactions);
+        this.startAt(await this.connection.readSnapshotState(signal));
         this.runOperation = this.runPipeline(null, signal);
       } else {
         if (this.position === null) {
-          const startState = await this.connection.readSnapshotState(signal);
-          this.position = startState.scn;
-          this.snapshotScn = startState.scn;
-          this.replacePendingTransactions(startState.pendingTransactions);
+          this.startAt(await this.connection.readSnapshotState(signal));
         }
         this.runOperation = this.runPipeline(null, signal);
       }
@@ -254,8 +272,6 @@ class OracleSourceTask implements SourceTask {
   commitRecord(record: SourceRecord): void {
     this.queue.markProcessed(record);
     this.lastCommittedOffset = record.sourceOffset;
-    const position = oraclePositionFromOffset(record.sourceOffset);
-    if (position !== null) this.position = position;
   }
 
   async commit(): Promise<void> {
@@ -286,6 +302,18 @@ class OracleSourceTask implements SourceTask {
     return this.serializeSignalOperation(() => this.processSignal(signal, command));
   }
 
+  private startAt(state: OracleSnapshotState): void {
+    this.position = state.scn;
+    this.snapshotScn = state.scn;
+    this.stream = Object.freeze({
+      commitScn: state.scn,
+      resumeScn: state.resumeScn,
+      completedTransactions: null,
+      transactionId: null,
+      transactionSequence: 0,
+    });
+  }
+
   private async runPipeline(
     snapshotScn: Scn | null,
     signal: AbortSignal,
@@ -307,7 +335,7 @@ class OracleSourceTask implements SourceTask {
   ): Promise<void> {
     let pending: { readonly table: OracleCapturedTable; readonly row: Readonly<Record<string, unknown>> } | null = null;
     let batch: SourceRecord[] = [];
-    const position = snapshotPosition(snapshotScn, this.pendingTransactions);
+    const position = snapshotPosition(snapshotScn, this.stream!.resumeScn);
     if (snapshotSchema || snapshotData) {
       for (let index = 0; index < this.historyTables.length; index++) {
         const table = this.historyTables[index];
@@ -431,35 +459,50 @@ class OracleSourceTask implements SourceTask {
   }
 
   private async runStreaming(signal: AbortSignal): Promise<void> {
-    if (this.options.connectionAdapter === 'OLR') {
-      await this.runOlrStreaming(signal);
-      return;
+    let failures = 0;
+    const onProgress = (): void => { failures = 0; };
+    while (!signal.aborted) {
+      try {
+        if (failures > 0) await this.connection!.reconnect();
+        if (this.options.connectionAdapter === 'OLR') await this.runOlrStreaming(signal, onProgress);
+        else await this.runLogMinerStreaming(signal, onProgress);
+        return;
+      } catch (error) {
+        if (signal.aborted || !this.canRetryStreaming(error, failures)) throw error;
+        await wait(Math.min(RECONNECT_INITIAL_DELAY_MS * 2 ** Math.min(failures, 10), RECONNECT_MAXIMUM_DELAY_MS), signal);
+        failures++;
+      }
     }
+  }
+
+  private canRetryStreaming(error: unknown, failures: number): boolean {
+    if (error instanceof OracleOlrDisconnectedError) return this.olrConnected;
+    const code = oracleErrorCode(error);
+    if (code === null) return false;
+    return CONNECTION_ERROR_CODES.has(code) || (LOG_SWITCH_ERROR_CODES.has(code) && failures < MAXIMUM_LOG_SWITCH_RETRIES);
+  }
+
+  private async runLogMinerStreaming(signal: AbortSignal, onProgress: () => void): Promise<void> {
     const connection = this.connection!;
     while (!signal.aborted) {
-      if (this.tables.length === 0) {
-        await wait(this.options.logMiningPollIntervalMs, signal);
-        continue;
+      let resumeScn = await connection.readCurrentScn(signal);
+      for (const transaction of await connection.readActiveTransactions(signal)) {
+        if (transaction.startScn.compareTo(resumeScn) < 0) resumeScn = transaction.startScn;
       }
       const currentScn = await connection.readCurrentScn(signal);
-      const fromScn = this.position ?? Scn.NULL;
-      if (currentScn.compareTo(fromScn) <= 0) {
+      if (currentScn.compareTo(this.stream!.commitScn) <= 0) {
         await wait(this.options.logMiningPollIntervalMs, signal);
         continue;
       }
-      const activeTransactions = await connection.readActiveTransactions(signal);
-      const activeTransactionIds = new Set(activeTransactions.map((transaction) => transaction.transactionId));
-      for (const transaction of activeTransactions) {
-        if (this.snapshotScn !== null && transaction.startScn.compareTo(this.snapshotScn) <= 0 &&
-          !this.pendingTransactions.has(transaction.transactionId)) continue;
-        this.pendingTransactions.set(transaction.transactionId, transaction.startScn);
+      // Whatever commits after currentScn started at resumeScn or later. That lets the mining window move
+      // forward, but only once a commit beyond currentScn proves that LogMiner has shown everything before it.
+      if (this.nextWatermark !== null && this.nextWatermark.throughScn.compareTo(this.stream!.commitScn) < 0) {
+        this.stream = Object.freeze({ ...this.stream!, resumeScn: this.nextWatermark.resumeScn });
+        this.nextWatermark = null;
       }
-      let miningStartScn = fromScn;
-      for (const startScn of this.pendingTransactions.values()) {
-        if (startScn.compareTo(currentScn) > 0) continue;
-        const transactionStart = startScn.subtract(Scn.ONE);
-        if (transactionStart.compareTo(miningStartScn) < 0) miningStartScn = transactionStart;
-      }
+      this.nextWatermark ??= Object.freeze({ throughScn: currentScn, resumeScn });
+
+      const miningStartScn = this.miningStartScn(this.stream!);
       const oldestAvailableScn = await connection.readFirstAvailableScn(signal);
       if (oldestAvailableScn.isAvailable() && miningStartScn.isAvailable() &&
         oldestAvailableScn.compareTo(miningStartScn.add(Scn.ONE)) > 0) {
@@ -467,23 +510,84 @@ class OracleSourceTask implements SourceTask {
           `Oracle redo retention starts at SCN ${oldestAvailableScn}, after the required mining SCN ${miningStartScn}`,
         );
       }
-      const changes = await connection.readLogMinerChanges(miningStartScn, fromScn, currentScn, signal);
-      const groups = groupTransactions(changes);
-      for (const group of groups) {
+      const changes = await connection.readLogMinerChanges(
+        miningStartScn, this.stream!.commitScn, currentScn, signal,
+      );
+      onProgress();
+      let processed = false;
+      for (const group of groupTransactions(changes)) {
         if (signal.aborted) return;
-        this.pendingTransactions.delete(group.transactionId);
-        await this.recordsForTransaction(group, signal);
+        const deliveredChanges = this.deliveredChanges(group);
+        if (deliveredChanges === null) continue;
+        if (await this.recordsForTransaction(group, signal, deliveredChanges)) processed = true;
+        this.advanceStream(group, null);
       }
-      for (const [transactionId, startScn] of this.pendingTransactions) {
-        if (startScn.compareTo(currentScn) <= 0 && !activeTransactionIds.has(transactionId)) {
-          this.pendingTransactions.delete(transactionId);
-        }
-      }
-      if (groups.length === 0) await wait(this.options.logMiningPollIntervalMs, signal);
+      await this.commitIdleOffset();
+      if (!processed) await wait(this.options.logMiningPollIntervalMs, signal);
     }
   }
 
-  private async runOlrStreaming(signal: AbortSignal): Promise<void> {
+  private miningStartScn(stream: OracleStreamPosition): Scn {
+    return (stream.resumeScn.compareTo(stream.commitScn) < 0 ? stream.resumeScn : stream.commitScn).subtract(Scn.ONE);
+  }
+
+  /** Returns how many changes of a transaction were already delivered, or null when it needs no more work. */
+  private deliveredChanges(group: OracleTransactionChanges): number | null {
+    const stream = this.stream!;
+    const comparison = group.commitScn.compareTo(stream.commitScn);
+    if (comparison > 0) return 0;
+    if (comparison < 0 || stream.completedTransactions === null ||
+      stream.completedTransactions.includes(group.transactionId)) return null;
+    return group.transactionId === stream.transactionId ? stream.transactionSequence : 0;
+  }
+
+  private completedTransactionsAt(commitScn: Scn): readonly string[] {
+    const stream = this.stream!;
+    return stream.commitScn.compareTo(commitScn) === 0 ? stream.completedTransactions ?? [] : [];
+  }
+
+  private advanceStream(group: OracleTransactionChanges, transactionSequence: number | null): void {
+    const completed = this.completedTransactionsAt(group.commitScn);
+    this.stream = Object.freeze({
+      commitScn: group.commitScn,
+      resumeScn: this.stream!.resumeScn,
+      completedTransactions: Object.freeze(transactionSequence === null ? [...completed, group.transactionId] : completed),
+      transactionId: transactionSequence === null ? null : group.transactionId,
+      transactionSequence: transactionSequence ?? 0,
+    });
+  }
+
+  /** Saves progress made without captured changes, so that a restart does not need redo logs that are gone by then. */
+  private async commitIdleOffset(): Promise<void> {
+    const store = this.taskContext?.sourceOffsets;
+    const stream = this.stream!;
+    if (store === undefined || stream === this.lastIdleStream ||
+      Date.now() - this.lastIdleOffsetAt < IDLE_OFFSET_INTERVAL_MS) return;
+    const offset = oracleOffsetFor({
+      eventScn: stream.commitScn,
+      startScn: Scn.NULL,
+      commitScn: stream.commitScn,
+      snapshotScn: this.snapshotScn,
+      transactionId: null,
+      sequence: null,
+      rowId: null,
+      redoSql: null,
+      username: null,
+      resumeScn: stream.resumeScn,
+      ...(stream.completedTransactions === null
+        ? {}
+        : { transactionSequence: 0, completedTransactions: stream.completedTransactions }),
+    });
+    const saved = this.incrementalContext.snapshotRunning
+      ? this.incrementalContext.store(offset) as SourceOffset
+      : offset;
+    await store.commitBatch([{ partition: { server: this.options.topicPrefix }, offset: saved }]);
+    this.lastCommittedOffset = saved;
+    this.lastIdleOffsetAt = Date.now();
+    this.lastIdleStream = stream;
+  }
+
+  private async runOlrStreaming(signal: AbortSignal, onProgress: () => void): Promise<void> {
     const settings = this.options.openLogReplicator;
     if (settings === null) throw new ConnectDataError('Oracle OLR settings were not configured');
     const client = new OracleOlrClient(settings.host, settings.port, settings.source);
@@ -493,7 +597,6 @@ class OracleSourceTask implements SourceTask {
     const replayIndex = offsetIndex(savedOffset?.scn_idx);
     const replayTransactionId = typeof savedOffset?.txId === 'string' ? savedOffset.txId : null;
     let replayScn = replayIndex === null ? null : startScn;
-    let pendingScn = startScn;
     const transactions = new Map<string, {
       readonly startScn: Scn;
       readonly startTimestamp: Date | null;
@@ -501,9 +604,11 @@ class OracleSourceTask implements SourceTask {
     }>();
     try {
       await client.connect(startScn, replayIndex === null ? null : 0n, signal);
+      this.olrConnected = true;
       while (!signal.aborted && client.isConnected()) {
         const event = await client.readEvent(signal);
         if (event === null) continue;
+        onProgress();
         if (replayScn !== null && replayIndex !== null) {
           const comparison = event.checkpointScn.compareTo(replayScn);
           if (comparison < 0 || (comparison === 0 && event.transactionId === replayTransactionId &&
@@ -512,7 +617,6 @@ class OracleSourceTask implements SourceTask {
             replayScn = null;
           }
         }
-        pendingScn = event.checkpointScn;
         for (const payload of event.payload) {
           if (payload.operation === 'begin') {
             if (event.transactionId !== null) {
@@ -550,11 +654,6 @@ class OracleSourceTask implements SourceTask {
             }), signal);
             continue;
           }
-          if (transaction.changes.length >= this.options.maxTransactionEvents) {
-            throw new ConnectDataError(
-              `Oracle transaction ${transactionId} exceeds maxTransactionEvents=${this.options.maxTransactionEvents}`,
-            );
-          }
           transaction.changes.push(olrChange(
             event,
             payload,
@@ -563,201 +662,198 @@ class OracleSourceTask implements SourceTask {
             transaction.changes.length,
           ));
         }
-        this.position = pendingScn;
       }
-      if (!signal.aborted) throw new SourceError('Oracle OLR streaming connection closed');
+      if (!signal.aborted) throw new OracleOlrDisconnectedError('Oracle OLR streaming connection closed');
     } finally {
       await client.disconnect();
       if (this.olrClient === client) this.olrClient = null;
     }
   }
 
-  private async recordsForTransaction(group: OracleTransactionChanges, signal: AbortSignal): Promise<void> {
-    if (group.changes.length > this.options.maxTransactionEvents) {
-      throw new ConnectDataError(
-        `Oracle transaction ${group.transactionId} exceeds maxTransactionEvents=${this.options.maxTransactionEvents}`,
-      );
+  private async reloadTables(signal: AbortSignal): Promise<void> {
+    this.historyTables = await this.connection!.readTables(
+      signal,
+      !this.options.schemaHistoryStoreOnlyCapturedTablesDdl,
+    );
+    this.tables = Object.freeze(this.historyTables.filter((table) =>
+      this.connection!.isIncludedTable(table.schema, table.name)));
+    this.recordBuilder!.invalidateTableSchemas();
+  }
+
+  private findTable(tables: readonly OracleCapturedTable[], schema: string, name: string): OracleCapturedTable | undefined {
+    return tables.find((table) => table.schema === schema && table.name === name);
+  }
+
+  /** Finds a captured table, looking in the database once for a table that no DDL event announced. */
+  private async capturedTable(schema: string, name: string, signal: AbortSignal): Promise<OracleCapturedTable | null> {
+    const known = this.findTable(this.tables, schema, name);
+    if (known !== undefined) return known;
+    const identifier = `${schema}.${name}`;
+    if (this.unresolvedTables.has(identifier) || !this.connection!.isIncludedTable(schema, name)) return null;
+    await this.reloadTables(signal);
+    const found = this.findTable(this.tables, schema, name);
+    if (found === undefined) this.unresolvedTables.add(identifier);
+    return found ?? null;
+  }
+
+  private changePosition(change: OracleLogMinerChange, sequence: number, rowId: string | null): OracleRecordPositionData {
+    return Object.freeze({
+      eventScn: change.scn,
+      startScn: change.startScn,
+      commitScn: change.commitScn,
+      ...(this.options.connectionAdapter === 'OLR' ? {
+        adapter: 'OLR' as const,
+        offsetScn: change.commitScn,
+        ...(change.scnIndex === undefined ? {} : { scnIndex: change.scnIndex }),
+      } : {
+        resumeScn: this.stream!.resumeScn,
+        transactionSequence: sequence,
+        completedTransactions: this.completedTransactionsAt(change.commitScn),
+      }),
+      snapshotScn: this.snapshotScn,
+      transactionId: change.transactionId,
+      sequence: change.sequence,
+      rowId,
+      redoSql: change.redoSql,
+      username: change.username,
+      startTimestamp: change.startTimestamp,
+      commitTimestamp: change.commitTimestamp,
+    });
+  }
+
+  private async schemaEvent(
+    change: OracleLogMinerChange,
+    sequence: number,
+    delivered: boolean,
+    signal: AbortSignal,
+  ): Promise<SourceRecord | null> {
+    const ddlTable = parseOracleTableDdl(change.redoSql, change.schema);
+    if (ddlTable === null) return null;
+    const schema = ddlTable.schema ?? change.schema;
+    const tableName = ddlTable.name ?? change.table;
+    if (schema === null || tableName === null) return null;
+    const changeType = ddlTable.type;
+    this.unresolvedTables.clear();
+    if (changeType === 'CREATE' || changeType === 'ALTER') await this.reloadTables(signal);
+    const currentSchema = ddlTable.renamedName === null ? schema : ddlTable.renamedSchema ?? schema;
+    const currentName = ddlTable.renamedName ?? tableName;
+    const table = this.findTable(this.tables, currentSchema, currentName);
+    const historyTable = this.findTable(this.historyTables, currentSchema, currentName);
+    const position = this.changePosition(change, sequence, null);
+    const historyScopeIncludesChange = !this.options.schemaHistoryStoreOnlyCapturedTablesDdl ||
+      this.connection!.isIncludedTable(schema, tableName) || this.connection!.isIncludedTable(currentSchema, currentName);
+    if (!delivered && historyScopeIncludesChange && changeType !== 'TRUNCATE') {
+      const historyChanges = ddlTable.renamedName !== null
+        ? [
+          this.schemaHistoryTableChange('DROP', null, schema, tableName),
+          ...(historyTable === undefined
+            ? []
+            : [this.schemaHistoryTableChange('CREATE', historyTable, currentSchema, currentName)]),
+        ]
+        : [this.schemaHistoryTableChange(
+          changeType,
+          changeType === 'DROP' ? null : historyTable ?? null,
+          schema,
+          tableName,
+        )];
+      await this.appendSchemaHistory(position, historyChanges, change.redoSql, undefined, schema);
     }
-    const tableByName = new Map(this.tables.map((table) => [`${table.schema}.${table.name}`, table]));
-    const historyTableByName = new Map(this.historyTables.map((table) => [`${table.schema}.${table.name}`, table]));
-    const schemaRecords: SourceRecord[] = [];
-    const events: OracleLogicalChangeEvent[] = [];
-    for (const change of group.changes) {
+    const record = this.options.includeSchemaChanges && (table !== undefined || ddlTable.renamedName !== null)
+      ? this.recordBuilder!.schemaChange(
+        table ?? null,
+        position,
+        change.timestamp,
+        undefined,
+        change.redoSql,
+        changeType,
+        ddlTable.renamedName === null ? table?.name ?? null : `${tableName},${ddlTable.renamedName}`,
+        table?.schema ?? schema,
+      )
+      : null;
+    if (changeType === 'DROP') {
+      const remains = (candidate: OracleCapturedTable): boolean => candidate.schema !== schema || candidate.name !== tableName;
+      this.tables = Object.freeze(this.tables.filter(remains));
+      this.historyTables = Object.freeze(this.historyTables.filter(remains));
+      this.recordBuilder!.invalidateTableSchema(schema, tableName);
+    }
+    return record;
+  }
+
+  /** Emits the remaining records of a transaction and tells whether there were any. */
+  private async recordsForTransaction(
+    group: OracleTransactionChanges,
+    signal: AbortSignal,
+    deliveredChanges = 0,
+  ): Promise<boolean> {
+    const events: (OracleLogicalChangeEvent | OracleSchemaEvent)[] = [];
+    const transactionRows = new Map<string, Readonly<Record<string, unknown>>>();
+    let eventCount = 0;
+    for (const { change, sequence } of withoutRolledBackChanges(group.changes)) {
+      const delivered = sequence <= deliveredChanges;
       if (change.operation === 5) {
-        const ddlTable = parseOracleTableDdl(change.redoSql, change.schema);
-        if (ddlTable === null) continue;
-        const schema = ddlTable.schema ?? change.schema;
-        const tableName = ddlTable.name ?? change.table;
-        if (schema === null || tableName === null) continue;
-        const changeType = ddlTable.type;
-        const tableId = `${schema}.${tableName}`;
-        let table = tableByName.get(tableId);
-        let historyTable = historyTableByName.get(tableId);
-        if (changeType === 'CREATE' || changeType === 'ALTER') {
-          this.historyTables = await this.connection!.readTables(
-            signal,
-            !this.options.schemaHistoryStoreOnlyCapturedTablesDdl,
-          );
-          this.tables = Object.freeze(this.historyTables.filter((capturedTable) =>
-            this.connection!.isIncludedTable(capturedTable.schema, capturedTable.name)));
-          historyTableByName.clear();
-          for (const capturedTable of this.historyTables) {
-            historyTableByName.set(`${capturedTable.schema}.${capturedTable.name}`, capturedTable);
-          }
-          tableByName.clear();
-          for (const capturedTable of this.tables) tableByName.set(`${capturedTable.schema}.${capturedTable.name}`, capturedTable);
-          if (ddlTable.renamedName !== null) {
-            const renamedSchema = ddlTable.renamedSchema ?? schema;
-            table = tableByName.get(`${renamedSchema}.${ddlTable.renamedName}`);
-            historyTable = historyTableByName.get(`${renamedSchema}.${ddlTable.renamedName}`);
-            this.recordBuilder!.invalidateTableSchema(renamedSchema, ddlTable.renamedName);
-          } else {
-            table = tableByName.get(tableId);
-            historyTable = historyTableByName.get(tableId);
-          }
-          this.recordBuilder!.invalidateTableSchema(schema, tableName);
-        }
-        const position: OracleRecordPositionData = Object.freeze({
-          eventScn: change.scn,
-          startScn: change.startScn,
-          commitScn: change.commitScn,
-          ...(this.options.connectionAdapter === 'OLR' ? {
-            adapter: 'OLR' as const,
-            offsetScn: change.commitScn,
-            ...(change.scnIndex === undefined ? {} : { scnIndex: change.scnIndex }),
-          } : {}),
-          snapshotScn: this.snapshotScn,
-          transactionId: change.transactionId,
-          sequence: change.sequence,
-          rowId: null,
-          redoSql: change.redoSql,
-          username: change.username,
-          startTimestamp: change.startTimestamp,
-          commitTimestamp: change.commitTimestamp,
-          pendingTransactions: this.pendingTransactions,
-        });
-        const historyScopeIncludesChange = !this.options.schemaHistoryStoreOnlyCapturedTablesDdl ||
-          this.connection!.isIncludedTable(schema, tableName) ||
-          (ddlTable.renamedName !== null && this.connection!.isIncludedTable(
-            ddlTable.renamedSchema ?? schema,
-            ddlTable.renamedName,
-          ));
-        if (historyScopeIncludesChange && changeType !== 'TRUNCATE') {
-          let historyChanges: readonly SchemaHistoryTableChange[];
-          if (ddlTable.renamedName !== null) {
-            const renamedSchema = ddlTable.renamedSchema ?? schema;
-            historyChanges = Object.freeze([
-              this.schemaHistoryTableChange('DROP', null, schema, tableName),
-              ...(historyTable === undefined
-                ? []
-                : [this.schemaHistoryTableChange('CREATE', historyTable, renamedSchema, ddlTable.renamedName)]),
-            ]);
-          } else {
-            historyChanges = Object.freeze([this.schemaHistoryTableChange(
-              changeType,
-              changeType === 'DROP' ? null : historyTable ?? null,
-              schema,
-              tableName,
-            )]);
-          }
-          await this.appendSchemaHistory(position, historyChanges, change.redoSql, undefined, schema);
-        }
-        if (table !== undefined || ddlTable.renamedName !== null) {
-          if (this.options.includeSchemaChanges) {
-            schemaRecords.push(this.recordBuilder!.schemaChange(
-              table ?? null,
-              position,
-              change.timestamp,
-              undefined,
-              change.redoSql,
-              changeType,
-              ddlTable.renamedName === null ? table?.name ?? null : `${tableName},${ddlTable.renamedName}`,
-              table?.schema ?? schema,
-            ));
-          }
-        }
-        if (changeType === 'DROP') {
-          tableByName.delete(tableId);
-          historyTableByName.delete(tableId);
-          this.tables = Object.freeze(this.tables.filter((capturedTable) =>
-            `${capturedTable.schema}.${capturedTable.name}` !== tableId));
-          this.historyTables = Object.freeze(this.historyTables.filter((capturedTable) =>
-            `${capturedTable.schema}.${capturedTable.name}` !== tableId));
-          this.recordBuilder!.invalidateTableSchema(schema, tableName);
-        }
+        const record = await this.schemaEvent(change, sequence, delivered, signal);
+        if (record !== null) events.push({ schemaRecord: record, sequence, position: this.changePosition(change, sequence, null) });
         continue;
       }
       if (change.schema === null || change.table === null || change.rowId === null) continue;
-      const table = tableByName.get(`${change.schema}.${change.table}`);
-      if (table === undefined) continue;
-      const beforeScn = change.commitScn.subtract(Scn.ONE);
-      let beforeRow = change.beforeRow !== undefined
-        ? change.beforeRow === null ? null : normalizeOlrRow(table, change.beforeRow)
-        : change.operation === 1 || beforeScn.isNull()
-          ? null
-          : await this.connection!.readRow(table, change.rowId, beforeScn, signal);
-      let afterRow = change.afterRow !== undefined
-        ? change.afterRow === null ? null : normalizeOlrRow(table, change.afterRow)
-        : change.operation === 2
-          ? null
-          : await this.connection!.readRow(table, change.rowId, change.commitScn, signal);
-      if (this.options.connectionAdapter === 'OLR') {
-        if (beforeRow !== null && !beforeScn.isNull()) {
-          beforeRow = await this.fillMissingOlrKeyValues(table, beforeRow, change.rowId, beforeScn, signal);
-        }
-        if (afterRow !== null && change.operation !== 2) {
-          afterRow = await this.fillMissingOlrKeyValues(table, afterRow, change.rowId, change.commitScn, signal);
-        }
+      const captured = await this.capturedTable(change.schema, change.table, signal);
+      if (captured === null) continue;
+      if (++eventCount > this.options.maxTransactionEvents) {
+        throw new ConnectDataError(
+          `Oracle transaction ${group.transactionId} exceeds maxTransactionEvents=${this.options.maxTransactionEvents}`,
+        );
       }
-      if (change.operation !== 2 && afterRow === null) continue;
-      if (change.operation !== 1 && beforeRow === null) continue;
-      const position: OracleRecordPositionData = Object.freeze({
-        eventScn: change.scn,
-        startScn: change.startScn,
-        commitScn: change.commitScn,
-        ...(this.options.connectionAdapter === 'OLR' ? {
-          adapter: 'OLR' as const,
-          offsetScn: change.commitScn,
-          ...(change.scnIndex === undefined ? {} : { scnIndex: change.scnIndex }),
-        } : {}),
-        snapshotScn: this.snapshotScn,
-        transactionId: change.transactionId,
-        sequence: change.sequence,
-        rowId: change.rowId,
-        redoSql: change.redoSql,
-        username: change.username,
-        startTimestamp: change.startTimestamp,
-        commitTimestamp: change.commitTimestamp,
-        pendingTransactions: this.pendingTransactions,
-      });
+      const { table, beforeRow, afterRow } = await this.rowImages(captured, change, change.rowId, transactionRows, signal);
       const operation = change.operation === 1 ? 'c' : change.operation === 2 ? 'd' : 'u';
+      const changedKey = beforeRow === null || afterRow === null
+        ? null
+        : this.recordBuilder!.changedKey(table, beforeRow, afterRow);
       events.push({
         table,
         operation,
         beforeRow,
         afterRow,
         rowId: change.rowId,
-        position,
+        position: this.changePosition(change, sequence, change.rowId),
+        sequence,
         timestamp: change.timestamp,
         signal: this.isSignalTable(table)
           ? signalFromOracleChange(change.operation, beforeRow, afterRow, this.options.incrementalSnapshotWatermarkingStrategy)
           : null,
+        images: changedKey === null
+          ? [{ operation, beforeRow, afterRow }]
+          : [
+            {
+              operation: 'd',
+              beforeRow,
+              afterRow: null,
+              headers: [{ key: '__debezium.newkey', schema: changedKey.schema, value: changedKey.after }],
+            },
+            {
+              operation: 'c',
+              beforeRow: null,
+              afterRow,
+              headers: [{ key: '__debezium.oldkey', schema: changedKey.schema, value: changedKey.before }],
+            },
+          ],
       });
     }
-    const initialRecords = schemaRecords.map((record) => this.storeIncrementalOffset(record));
-    if (initialRecords.length > 0) await this.pushBatch(initialRecords, signal);
-    if (events.length === 0) return;
+    if (!events.some((event) => event.sequence > deliveredChanges)) return false;
 
     const perCollectionCounts = new Map<string, number>();
+    let totalEventCount = 0;
     for (const event of events) {
+      if ('schemaRecord' in event) continue;
       const topic = this.options.topicNamingStrategy.dataChangeTopic(dataCollectionId({
         identifier: `${event.table.schema}.${event.table.name}`,
         schema: event.table.schema,
         table: event.table.name,
       }));
-      perCollectionCounts.set(topic, (perCollectionCounts.get(topic) ?? 0) + 1);
+      perCollectionCounts.set(topic, (perCollectionCounts.get(topic) ?? 0) + event.images.length);
+      totalEventCount += event.images.length;
     }
     let output: SourceRecord[] = [];
+    let outputSequence = deliveredChanges;
     const collectionOrder = new Map<string, number>();
     let firstRecord: SourceRecord | null = null;
     let lastRecord: SourceRecord | null = null;
@@ -765,82 +861,101 @@ class OracleSourceTask implements SourceTask {
       if (output.length === 0) return;
       await this.pushBatch(output, signal);
       output = [];
+      if (this.options.connectionAdapter !== 'OLR' && outputSequence > 0) this.advanceStream(group, outputSequence);
     };
-    let beginSent = false;
+    let beginSent = events.some((event) => !('schemaRecord' in event) && event.sequence <= deliveredChanges);
+    let order = 0;
     for (const [index, event] of events.entries()) {
+      if ('schemaRecord' in event) {
+        if (event.sequence <= deliveredChanges) continue;
+        output.push(this.storeIncrementalOffset(event.schemaRecord));
+        outputSequence = event.sequence;
+        await flush();
+        continue;
+      }
+      if (event.sequence <= deliveredChanges) {
+        const topic = this.options.topicNamingStrategy.dataChangeTopic(dataCollectionId({
+          identifier: `${event.table.schema}.${event.table.name}`,
+          schema: event.table.schema,
+          table: event.table.name,
+        }));
+        order += event.images.length;
+        collectionOrder.set(topic, (collectionOrder.get(topic) ?? 0) + event.images.length);
+        continue;
+      }
       const baseOffset = oracleOffsetFor(event.position);
       const offsetBeforeSignal = this.incrementalContext.snapshotRunning
         ? this.incrementalContext.store(baseOffset) as SourceOffset
         : baseOffset;
       if (event.signal !== null) {
-        if (this.options.provideTransactionMetadata && firstRecord === null) {
+        if (this.options.provideTransactionMetadata && !beginSent) {
           const firstCandidate = this.recordBuilder!.build(
             event.table, event.operation, event.beforeRow, event.afterRow, event.position,
-            event.timestamp, undefined, offsetBeforeSignal,
+            event.timestamp, undefined, offsetBeforeChange(offsetBeforeSignal, outputSequence),
           );
           output.push(this.recordBuilder!.transactionBoundary(
-            'BEGIN', group.transactionId, events.length, perCollectionCounts,
+            'BEGIN', group.transactionId, totalEventCount, perCollectionCounts,
             firstCandidate.timestamp ?? Date.now(), firstCandidate.sourceOffset,
           ));
           beginSent = true;
-          await flush();
-        } else {
-          await flush();
         }
-        const command = parseStandardSignalCommand(event.signal) ?? undefined;
-        await this.serializeSignalOperation(() => this.processSignal(event.signal!, command, offsetBeforeSignal));
+        await flush();
+        await this.processTableSignal(event.signal, offsetBeforeChange(offsetBeforeSignal, outputSequence));
       }
 
       this.deduplicateIncrementalWindow(event.table, event.beforeRow, event.afterRow, event.rowId);
-      const isWindowClose = event.signal?.type === 'snapshot-window-close';
-      const sourceOffset = isWindowClose
-        ? offsetBeforeSignal
-        : this.incrementalContext.snapshotRunning
-          ? this.incrementalContext.store(baseOffset) as SourceOffset
-          : baseOffset;
-      const record = this.recordBuilder!.build(
-        event.table,
-        event.operation,
-        event.beforeRow,
-        event.afterRow,
-        event.position,
-        event.timestamp,
-        undefined,
-        sourceOffset,
-      );
-      const topic = record.topic ?? '';
-      const order = (collectionOrder.get(topic) ?? 0) + 1;
-      collectionOrder.set(topic, order);
-      const eventContext: TransactionContext = Object.freeze({
-        transactionId: group.transactionId,
-        totalEventCount: index + 1,
-        perDataCollectionEventCount: perCollectionCounts,
-      });
-      if (this.options.provideTransactionMetadata) {
-        this.recordBuilder!.addTransactionBlock(record, eventContext, order);
-        if (firstRecord === null) {
-          firstRecord = record;
+      const sourceOffset = this.incrementalContext.snapshotRunning
+        ? this.incrementalContext.store(baseOffset) as SourceOffset
+        : baseOffset;
+      for (const image of event.images) {
+        const record = this.recordBuilder!.build(
+          event.table,
+          image.operation,
+          image.beforeRow,
+          image.afterRow,
+          event.position,
+          event.timestamp,
+          undefined,
+          sourceOffset,
+          image.headers,
+        );
+        const topic = record.topic ?? '';
+        const collectionPosition = (collectionOrder.get(topic) ?? 0) + 1;
+        collectionOrder.set(topic, collectionPosition);
+        const eventContext: TransactionContext = Object.freeze({
+          transactionId: group.transactionId,
+          totalEventCount: ++order,
+          perDataCollectionEventCount: perCollectionCounts,
+        });
+        if (this.options.provideTransactionMetadata) {
+          this.recordBuilder!.addTransactionBlock(record, eventContext, collectionPosition);
+          firstRecord ??= record;
           if (!beginSent) {
             output.push(this.recordBuilder!.transactionBoundary(
-              'BEGIN', group.transactionId, events.length, perCollectionCounts,
+              'BEGIN', group.transactionId, totalEventCount, perCollectionCounts,
               record.timestamp ?? Date.now(), record.sourceOffset,
             ));
             beginSent = true;
           }
+          lastRecord = record;
         }
-        lastRecord = record;
+        output.push(record);
+        if (image.operation === 'd' && this.options.tombstonesOnDelete) output.push(this.recordBuilder!.tombstone(record));
       }
-      output.push(record);
-      if (event.operation === 'd' && this.options.tombstonesOnDelete) output.push(this.recordBuilder!.tombstone(record));
-      if (output.length >= this.options.incrementalSnapshotChunkSize) await flush();
+      outputSequence = event.sequence;
+      const next = events[index + 1];
+      // OLR resumes after a whole message, so records of one message have to stay in one batch.
+      if (output.length >= this.options.incrementalSnapshotChunkSize && (event.position.scnIndex === undefined ||
+        next === undefined || next.position.scnIndex !== event.position.scnIndex)) await flush();
     }
     if (this.options.provideTransactionMetadata && firstRecord !== null && lastRecord !== null) {
       output.push(this.recordBuilder!.transactionBoundary(
-        'END', group.transactionId, events.length, perCollectionCounts,
+        'END', group.transactionId, totalEventCount, perCollectionCounts,
         firstRecord.timestamp ?? Date.now(), lastRecord.sourceOffset,
       ));
     }
     await flush();
+    return true;
   }
 
   private isSignalTable(table: OracleCapturedTable): boolean {
@@ -859,7 +974,7 @@ class OracleSourceTask implements SourceTask {
       this.incrementalWindowCollection !== oracleTableIdentifier(this.databaseName, table).toLowerCase()) return;
     if (this.incrementalWindowKeyColumns.some((column) => column.toUpperCase() === 'ROWID')) {
       if (rowId !== null) {
-        const serialized = serializeOracleKey([rowId]);
+        const serialized = serializeOracleKey(table, ['ROWID'], [rowId]);
         this.incrementalChangedKeys.add(serialized);
         this.incrementalWindow.delete(serialized);
       }
@@ -869,7 +984,7 @@ class OracleSourceTask implements SourceTask {
       if (row === null) continue;
       const key = this.incrementalWindowKeyColumns.map((column) => lookupRowValue(row, column));
       if (key.some((value) => value === undefined || value === null)) continue;
-      const serialized = serializeOracleKey(key);
+      const serialized = serializeOracleKey(table, this.incrementalWindowKeyColumns, key);
       this.incrementalChangedKeys.add(serialized);
       this.incrementalWindow.delete(serialized);
     }
@@ -881,13 +996,21 @@ class OracleSourceTask implements SourceTask {
     return current;
   }
 
+  /** Anyone who can write a signal row could stop the capture if mistakes in it were errors. */
+  private async processTableSignal(signal: DebeziumSignal, sourceOffset: SourceOffset | null): Promise<void> {
+    const command = parseStandardSignalCommand(signal) ?? undefined;
+    const processed = this.serializeSignalOperation(() => this.processSignal(signal, command, sourceOffset));
+    if (command?.action === 'snapshot-window-open' || command?.action === 'snapshot-window-close') await processed;
+    else await processed.catch((error: unknown) => warnIgnoredSignal(signal, error));
+  }
+
   private async processSignal(
     signal: DebeziumSignal,
     command?: StandardSignalCommand,
     sourceOffset: SourceOffset | null = this.lastCommittedOffset,
   ): Promise<void> {
     const parsed = command ?? parseStandardSignalCommand(signal) ?? undefined;
-    if (parsed === undefined) return;
+    if (parsed === undefined) return rejectUnreadableSignal(signal);
     if (parsed.action === 'execute-snapshot') {
       if (parsed.type !== 'INCREMENTAL') {
         throw new ConnectDataError('Oracle signal snapshots support type=INCREMENTAL');
@@ -910,7 +1033,11 @@ class OracleSourceTask implements SourceTask {
       return;
     }
     if (parsed.action === 'stop-snapshot') {
-      this.incrementalContext.requestSnapshotStop(parsed.dataCollections);
+      for (const pattern of parsed.dataCollections ?? []) compileSnapshotPattern(pattern);
+      this.incrementalContext.requestSnapshotStop(parsed.dataCollections, (pattern, identifier) => {
+        const compiled = compileSnapshotPattern(pattern);
+        return compiled.test(identifier) || compiled.test(identifier.split('.').slice(-2).join('.'));
+      });
       return;
     }
     if (parsed.action === 'pause-snapshot') {
@@ -930,12 +1057,7 @@ class OracleSourceTask implements SourceTask {
   private expandSnapshotCollections(patterns: readonly string[]): readonly string[] {
     const matched = new Set<string>();
     for (const pattern of patterns) {
-      let compiled: RegExp;
-      try {
-        compiled = new RegExp(`^(?:${pattern})$`, 'i');
-      } catch (error) {
-        throw new ConnectDataError(`Invalid incremental snapshot data-collection pattern '${pattern}'`, { cause: error });
-      }
+      const compiled = compileSnapshotPattern(pattern);
       for (const table of this.tables) {
         if (this.isSignalTable(table)) continue;
         const fullIdentifier = oracleTableIdentifier(this.databaseName, table);
@@ -949,15 +1071,7 @@ class OracleSourceTask implements SourceTask {
   private expandSnapshotConditions(conditions: readonly { readonly dataCollectionPattern: string; readonly filter: string | null }[]) {
     const expanded: { readonly dataCollectionPattern: string; readonly filter: string | null }[] = [];
     for (const condition of conditions) {
-      let compiled: RegExp;
-      try {
-        compiled = new RegExp(`^(?:${condition.dataCollectionPattern})$`, 'i');
-      } catch (error) {
-        throw new ConnectDataError(
-          `Invalid incremental snapshot data-collection pattern '${condition.dataCollectionPattern}'`,
-          { cause: error },
-        );
-      }
+      const compiled = compileSnapshotPattern(condition.dataCollectionPattern);
       for (const table of this.tables) {
         if (this.isSignalTable(table)) continue;
         const fullIdentifier = oracleTableIdentifier(this.databaseName, table);
@@ -992,96 +1106,148 @@ class OracleSourceTask implements SourceTask {
 
   private async runIncrementalSnapshot(): Promise<void> {
     const signal = this.signal!;
-    const connection = new OracleConnection(this.options);
-    this.incrementalSnapshotConnection = connection;
-    try {
-      await connection.connect();
-      const availableTables = await connection.readTables(signal);
-      const tableById = new Map(availableTables.map((table) => [
-        oracleTableIdentifier(this.databaseName, table).toLowerCase(), table,
-      ]));
-      while (!signal.aborted && !this.finished && this.incrementalContext.snapshotRunning) {
-        this.applySnapshotStopRequests();
-        while (this.incrementalContext.snapshotPaused && !signal.aborted && !this.finished &&
-          this.incrementalContext.snapshotRunning) {
-          await wait(100, signal);
-          this.applySnapshotStopRequests();
-        }
-        if (signal.aborted || this.finished) return;
+    let failures = 0;
+    let definitionReloaded = false;
+    while (!signal.aborted && !this.finished && this.incrementalContext.snapshotRunning) {
+      const connection = new OracleConnection(this.options);
+      this.incrementalSnapshotConnection = connection;
+      let connected = false;
+      try {
+        await connection.connect();
+        connected = true;
+        await this.readIncrementalSnapshotChunks(connection, signal, () => {
+          failures = 0;
+          definitionReloaded = false;
+        });
+      } catch (error) {
+        if (signal.aborted) return;
+        await this.serializeSignalOperation(async () => this.revertIncrementalChunk());
+        const code = oracleErrorCode(error);
         const current = this.incrementalContext.currentDataCollection;
-        if (current === null) break;
-        const table = tableById.get(current.identifier.toLowerCase());
-        if (table === undefined) {
-          throw new ConnectDataError(`Incremental snapshot table '${current.identifier}' is not available in Oracle`);
-        }
-        const keyColumns = resolveOracleIncrementalKeyColumns(table, current.surrogateKey);
-        this.incrementalWindowCollection = current.identifier.toLowerCase();
-        this.incrementalWindowTable = table;
-        this.incrementalWindowKeyColumns = keyColumns;
-        this.incrementalWindow.clear();
-        this.incrementalChangedKeys.clear();
-
-        const chunkId = this.incrementalContext.startNewChunk();
-        await this.emitSnapshotWatermark(`${chunkId}-open`, 'snapshot-window-open', current, connection, signal);
-        if (signal.aborted || this.finished) return;
-
-        let maximumKey = this.incrementalContext.maximumKey;
-        if (maximumKey === null) {
-          maximumKey = await connection.readIncrementalSnapshotMaximumKey(table, keyColumns, current.additionalCondition, signal);
-          if (maximumKey === null) {
-            await this.emitSnapshotWatermark(`${chunkId}-close`, 'snapshot-window-close', current, connection, signal);
-            this.completeCurrentSnapshotCollection();
-            continue;
-          }
-          if (maximumKey.length !== keyColumns.length || maximumKey.some((value) => value === null || value === undefined)) {
-            throw new ConnectDataError(`Oracle incremental snapshot for '${current.identifier}' returned an invalid maximum key`);
-          }
-          this.incrementalContext.setMaximumKey(maximumKey);
-          try {
-            this.incrementalContext.setTotalRows(await connection.readIncrementalSnapshotRowCount(
-              table,
-              keyColumns,
-              current.additionalCondition,
-              maximumKey,
-              signal,
-            ));
-          } catch {
-            this.incrementalContext.setTotalRows(null);
-          }
-        }
-
-        const rows = await connection.readIncrementalSnapshotPage(
-          table,
-          keyColumns,
-          current.additionalCondition,
-          this.incrementalContext.chunkEnd,
-          maximumKey,
-          this.options.incrementalSnapshotChunkSize,
-          signal,
-        );
-        for (const row of rows) {
-          const key = keyColumns.map((column) => lookupRowValue(row, column));
-          if (key.some((value) => value === undefined || value === null)) {
-            throw new ConnectDataError(`Incremental snapshot row from '${current.identifier}' is missing a key value`);
-          }
-          const serialized = serializeOracleKey(key);
-          if (!this.incrementalChangedKeys.has(serialized)) this.incrementalWindow.set(serialized, row);
-        }
-        const lastRow = rows.at(-1);
-        const lastKey = lastRow === undefined ? null : keyColumns.map((column) => lookupRowValue(lastRow, column));
-        if (lastKey !== null) this.incrementalContext.nextChunkPosition(lastKey);
-        else this.incrementalContext.nextChunkPosition(null);
-        await this.emitSnapshotWatermark(`${chunkId}-close`, 'snapshot-window-close', current, connection, signal);
-        if (signal.aborted || this.finished) return;
-        if (rows.length < this.options.incrementalSnapshotChunkSize ||
-          lastKey !== null && serializeOracleKey(lastKey) === serializeOracleKey(maximumKey)) {
+        if (code !== null && CONNECTION_ERROR_CODES.has(code)) {
+          await wait(Math.min(RECONNECT_INITIAL_DELAY_MS * 2 ** Math.min(failures++, 10), RECONNECT_MAXIMUM_DELAY_MS), signal);
+        } else if (connected && current !== null && this.incrementalContext.beforeFirstRow) {
+          warnSkippedSnapshot(current.identifier, error);
           this.completeCurrentSnapshotCollection();
+        } else if ((code === 'ORA-00942' || code === 'ORA-00904') && !definitionReloaded) {
+          // The table or a column was dropped after its definition was read, which the next attempt finds out.
+          definitionReloaded = true;
+        } else {
+          throw error;
+        }
+      } finally {
+        if (this.incrementalSnapshotConnection === connection) this.incrementalSnapshotConnection = null;
+        await connection.close().catch(() => undefined);
+      }
+    }
+    if (!this.incrementalContext.snapshotRunning) this.incrementalContext.unsetCorrelationId();
+  }
+
+  private revertIncrementalChunk(): void {
+    this.incrementalContext.revertChunk();
+    this.incrementalWindow.clear();
+    this.incrementalChangedKeys.clear();
+    this.incrementalWindowCollection = null;
+    this.incrementalWindowTable = null;
+    this.incrementalWindowKeyColumns = Object.freeze([]);
+    this.incrementalWindowSignalMetadata = null;
+  }
+
+  private async readIncrementalSnapshotChunks(
+    connection: OracleConnection,
+    signal: AbortSignal,
+    onProgress: () => void,
+  ): Promise<void> {
+    let captured: readonly OracleCapturedTable[] | null = null;
+    let tableById = new Map<string, OracleCapturedTable>();
+    while (!signal.aborted && !this.finished && this.incrementalContext.snapshotRunning) {
+      this.applySnapshotStopRequests();
+      while (this.incrementalContext.snapshotPaused && !signal.aborted && !this.finished &&
+        this.incrementalContext.snapshotRunning) {
+        await wait(100, signal);
+        this.applySnapshotStopRequests();
+      }
+      if (signal.aborted || this.finished) return;
+      const current = this.incrementalContext.currentDataCollection;
+      if (current === null) break;
+      if (captured !== this.tables) {
+        captured = this.tables;
+        tableById = new Map((await connection.readTables(signal)).map((table) => [
+          oracleTableIdentifier(this.databaseName, table).toLowerCase(), table,
+        ]));
+      }
+      const table = tableById.get(current.identifier.toLowerCase());
+      if (table === undefined) {
+        warnSkippedSnapshot(current.identifier, 'the table no longer exists');
+        this.completeCurrentSnapshotCollection();
+        continue;
+      }
+      const keyColumns = resolveOracleIncrementalKeyColumns(table, current.surrogateKey);
+      this.incrementalWindowCollection = current.identifier.toLowerCase();
+      this.incrementalWindowTable = table;
+      this.incrementalWindowKeyColumns = keyColumns;
+      this.incrementalWindow.clear();
+      this.incrementalChangedKeys.clear();
+
+      const chunkId = this.incrementalContext.startNewChunk();
+      await this.emitSnapshotWatermark(`${chunkId}-open`, 'snapshot-window-open', current, connection, signal);
+      if (signal.aborted || this.finished) return;
+      if (captured !== this.tables) continue;
+
+      let maximumKey = this.incrementalContext.maximumKey;
+      if (maximumKey === null) {
+        maximumKey = await connection.readIncrementalSnapshotMaximumKey(table, keyColumns, current.additionalCondition, signal);
+        if (maximumKey === null) {
+          await this.emitSnapshotWatermark(`${chunkId}-close`, 'snapshot-window-close', current, connection, signal);
+          this.completeCurrentSnapshotCollection();
+          continue;
+        }
+        if (maximumKey.length !== keyColumns.length || maximumKey.some((value) => value === null || value === undefined)) {
+          throw new ConnectDataError(`Oracle incremental snapshot for '${current.identifier}' returned an invalid maximum key`);
+        }
+        this.incrementalContext.setMaximumKey(maximumKey);
+        try {
+          this.incrementalContext.setTotalRows(await connection.readIncrementalSnapshotRowCount(
+            table,
+            keyColumns,
+            current.additionalCondition,
+            maximumKey,
+            signal,
+          ));
+        } catch {
+          this.incrementalContext.setTotalRows(null);
         }
       }
-      if (!this.incrementalContext.snapshotRunning) this.incrementalContext.unsetCorrelationId();
-    } finally {
-      if (this.incrementalSnapshotConnection === connection) this.incrementalSnapshotConnection = null;
-      await connection.close().catch(() => undefined);
+
+      const rows = await connection.readIncrementalSnapshotPage(
+        table,
+        keyColumns,
+        current.additionalCondition,
+        this.incrementalContext.chunkEnd,
+        maximumKey,
+        this.options.incrementalSnapshotChunkSize,
+        signal,
+      );
+      for (const row of rows) {
+        const key = keyColumns.map((column) => lookupRowValue(row, column));
+        if (key.some((value) => value === undefined || value === null)) {
+          throw new ConnectDataError(`Incremental snapshot row from '${current.identifier}' is missing a key value`);
+        }
+        const serialized = serializeOracleKey(table, keyColumns, key);
+        if (!this.incrementalChangedKeys.has(serialized)) this.incrementalWindow.set(serialized, row);
+      }
+      const lastRow = rows.at(-1);
+      const lastKey = lastRow === undefined ? null : keyColumns.map((column) => lookupRowValue(lastRow, column));
+      if (lastKey !== null) this.incrementalContext.nextChunkPosition(lastKey);
+      else this.incrementalContext.nextChunkPosition(null);
+      await this.emitSnapshotWatermark(`${chunkId}-close`, 'snapshot-window-close', current, connection, signal);
+      if (signal.aborted || this.finished) return;
+      if (rows.length < this.options.incrementalSnapshotChunkSize ||
+        lastKey !== null &&
+        serializeOracleKey(table, keyColumns, lastKey) === serializeOracleKey(table, keyColumns, maximumKey)) {
+        this.completeCurrentSnapshotCollection();
+      }
+      onProgress();
     }
   }
 
@@ -1126,19 +1292,21 @@ class OracleSourceTask implements SourceTask {
   }
 
   private waitForWatermark(id: string, signal: AbortSignal): Promise<void> {
-    return new Promise<void>((resolve) => {
-      let settled = false;
-      const complete = (): void => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', complete);
+    const reached = new Promise<void>((resolve, reject) => {
+      const abort = (): void => complete();
+      const complete = (error?: Error): void => {
+        signal.removeEventListener('abort', abort);
         this.watermarkWaiters.delete(id);
-        resolve();
+        if (error === undefined) resolve();
+        else reject(error);
       };
       this.watermarkWaiters.set(id, complete);
-      signal.addEventListener('abort', complete, { once: true });
+      signal.addEventListener('abort', abort, { once: true });
       if (signal.aborted) complete();
     });
+    // The stream can fail the chunk before the query that wrote the watermark returns.
+    reached.catch(() => undefined);
+    return reached;
   }
 
   private async processSnapshotWindowSignal(
@@ -1158,23 +1326,19 @@ class OracleSourceTask implements SourceTask {
       this.watermarkWaiters.get(id)?.();
       return;
     }
+    let delivered = this.incrementalContext.lastEventKey;
     try {
       const table = this.incrementalWindowTable;
-      const position = oraclePositionForOffset(sourceOffset, this.snapshotScn, this.pendingTransactions);
+      const position = oraclePositionForOffset(sourceOffset, this.snapshotScn);
       if (table !== null && position !== null) {
         let batch: SourceRecord[] = [];
         const baseOffset = sourceOffset ?? oracleOffsetFor(position);
         for (const snapshotRow of this.incrementalWindow.values()) {
           const key = this.incrementalWindowKeyColumns.map((column) => lookupRowValue(snapshotRow, column));
           this.incrementalContext.sendEvent(key);
-          const markedOffset: SourceOffset = Object.freeze({
-            ...baseOffset,
-            snapshot: 'incremental',
-            snapshot_completed: false,
-          });
           const snapshotOffset = this.incrementalContext.snapshotRunning
-            ? this.incrementalContext.store(markedOffset) as SourceOffset
-            : markedOffset;
+            ? this.incrementalContext.store(baseOffset) as SourceOffset
+            : baseOffset;
           batch.push(this.recordBuilder!.build(
             table,
             'r',
@@ -1188,10 +1352,13 @@ class OracleSourceTask implements SourceTask {
           if (batch.length >= this.options.incrementalSnapshotChunkSize) {
             await this.pushBatch(batch, this.signal!);
             batch = [];
+            delivered = key;
           }
         }
         if (batch.length > 0) await this.pushBatch(batch, this.signal!);
       }
+    } catch (error) {
+      this.failSnapshotWindow(id, error, delivered);
     } finally {
       this.incrementalWindow.clear();
       this.incrementalChangedKeys.clear();
@@ -1203,26 +1370,21 @@ class OracleSourceTask implements SourceTask {
     }
   }
 
+  /** Hands a row that cannot be delivered to the snapshot, which skips the table or stops the connector. */
+  private failSnapshotWindow(id: string, error: unknown, delivered: readonly unknown[] | null): void {
+    this.incrementalContext.sendEvent(delivered);
+    const fail = this.watermarkWaiters.get(id);
+    if (fail === undefined) throw error;
+    fail(asError(error));
+  }
+
   private completeCurrentSnapshotCollection(): void {
     this.incrementalContext.nextDataCollection();
     if (!this.incrementalContext.snapshotRunning) this.incrementalContext.unsetCorrelationId();
   }
 
   private applySnapshotStopRequests(): void {
-    for (const pattern of this.incrementalContext.getDataCollectionsToStop()) {
-      let compiled: RegExp;
-      try {
-        compiled = new RegExp(`^(?:${pattern})$`, 'i');
-      } catch (error) {
-        throw new ConnectDataError(`Invalid incremental snapshot stop pattern '${pattern}'`, { cause: error });
-      }
-      for (const collection of this.incrementalContext.getDataCollections()) {
-        const shortIdentifier = collection.identifier.split('.').slice(-2).join('.');
-        if (compiled.test(collection.identifier) || compiled.test(shortIdentifier)) {
-          this.incrementalContext.removeDataCollectionFromSnapshot(collection.identifier);
-        }
-      }
-    }
+    this.incrementalContext.applySnapshotStops();
   }
 
   private storeIncrementalOffset(record: SourceRecord): SourceRecord {
@@ -1234,24 +1396,18 @@ class OracleSourceTask implements SourceTask {
     if (this.options.snapshotMode === 'when_needed') {
       return this.options.snapshotter.shouldSnapshotData(
         offset !== null,
-        offset?.snapshot !== undefined && offset.snapshot_completed !== true,
+        isSnapshotInProgress(offset),
       ) ||
         savedPositionAvailable === false;
     }
     return this.options.snapshotter.shouldSnapshotData(
       offset !== null,
-      offset?.snapshot !== undefined && offset.snapshot_completed !== true,
+      isSnapshotInProgress(offset),
     );
   }
 
-  private async isSavedPositionAvailable(position: Scn, signal: AbortSignal): Promise<boolean> {
-    const currentScn = await this.connection!.readCurrentScn(signal);
-    let requiredScn = position;
-    for (const startScn of this.pendingTransactions.values()) {
-      if (startScn.compareTo(currentScn) > 0) continue;
-      const transactionStart = startScn.subtract(Scn.ONE);
-      if (transactionStart.compareTo(requiredScn) < 0) requiredScn = transactionStart;
-    }
+  private async isSavedPositionAvailable(stream: OracleStreamPosition, signal: AbortSignal): Promise<boolean> {
+    const requiredScn = this.miningStartScn(stream);
     const oldestAvailableScn = await this.connection!.readFirstAvailableScn(signal);
     return !oldestAvailableScn.isAvailable() || !requiredScn.isAvailable() ||
       oldestAvailableScn.compareTo(requiredScn.add(Scn.ONE)) <= 0;
@@ -1262,30 +1418,211 @@ class OracleSourceTask implements SourceTask {
     if (!pushed && !signal.aborted) throw new ConnectDataError('Oracle source record queue closed before delivery');
   }
 
-  private replacePendingTransactions(transactions: ReadonlyMap<string, Scn>): void {
-    this.pendingTransactions.clear();
-    for (const [transactionId, startScn] of transactions) this.pendingTransactions.set(transactionId, startScn);
+  /**
+   * Builds the complete row before and after a change. The redo record supplies the values it contains. The rest
+   * comes from an earlier change of the same transaction or, failing that, from a flashback query.
+   */
+  private async rowImages(
+    capturedTable: OracleCapturedTable,
+    change: OracleLogMinerChange,
+    rowId: string,
+    transactionRows: Map<string, Row>,
+    signal: AbortSignal,
+  ): Promise<{ readonly table: OracleCapturedTable; readonly beforeRow: Row | null; readonly afterRow: Row | null }> {
+    let table = capturedTable;
+    let changed = changedValues(table, change);
+    if (changed === null) {
+      await this.reloadTables(signal);
+      table = this.findTable(this.tables, table.schema, table.name) ?? table;
+      changed = changedValues(table, change);
+    }
+    const rowKey = `${table.schema}.${table.name}:${rowId}`;
+    let beforeRow: Row | null = null;
+    if (change.operation !== 1) {
+      beforeRow = await this.completeRow(
+        table, change, rowId, { ...transactionRows.get(rowKey), ...changed?.matched },
+        change.commitScn.subtract(Scn.ONE), signal,
+      );
+    }
+    let afterRow: Row | null = null;
+    if (change.operation !== 2) {
+      const values: Record<string, unknown> = {};
+      for (const column of changed === null ? [] : table.columns) {
+        if (Object.hasOwn(changed!.assigned, column.name)) values[column.name] = changed!.assigned[column.name];
+        else if (beforeRow !== null && !isStoredOutOfLine(column) && column.virtual !== true) {
+          values[column.name] = beforeRow[column.name];
+        }
+      }
+      afterRow = await this.completeRow(table, change, rowId, values, change.commitScn, signal);
+      transactionRows.set(rowKey, afterRow);
+    } else {
+      transactionRows.delete(rowKey);
+    }
+    return { table, beforeRow, afterRow };
   }
 
-  private async fillMissingOlrKeyValues(
+  private async completeRow(
     table: OracleCapturedTable,
-    row: Readonly<Record<string, unknown>>,
+    change: OracleLogMinerChange,
     rowId: string,
-    scn: Scn,
+    values: Row,
+    flashbackScn: Scn,
     signal: AbortSignal,
-  ): Promise<Readonly<Record<string, unknown>>> {
-    const missingKeys = table.primaryKey.filter((column) => lookupRowValue(row, column) === null ||
-      lookupRowValue(row, column) === undefined);
-    if (missingKeys.length === 0) return row;
-    const fallback = await this.connection!.readRow(table, rowId, scn, signal);
-    if (fallback === null) return row;
-    const resolved: Record<string, unknown> = { ...row };
-    for (const column of missingKeys) {
-      const value = lookupRowValue(fallback, column);
-      if (value !== undefined) resolved[column] = value;
+  ): Promise<Row> {
+    const missing = table.columns.filter((column) => values[column.name] === undefined ||
+      values[column.name] === UNSUPPORTED_REDO_VALUE);
+    if (missing.length === 0) return Object.freeze({ ...values });
+    let stored: Row | null = null;
+    let failure: unknown;
+    try {
+      stored = await this.connection!.readRow({ ...table, columns: missing }, rowId, flashbackScn, signal);
+    } catch (error) {
+      const code = oracleErrorCode(error);
+      if (signal.aborted || code === null || !FLASHBACK_UNAVAILABLE_ERROR_CODES.has(code)) throw error;
+      failure = error;
     }
-    return Object.freeze(resolved);
+    const row: Record<string, unknown> = { ...values };
+    for (const column of missing) {
+      if (stored !== null) row[column.name] = stored[column.name] ?? null;
+      else if (isStoredOutOfLine(column)) row[column.name] = unavailableValue(column);
+      else if (this.options.connectionAdapter === 'OLR' || column.virtual === true || change.operation === 1 && failure === undefined) {
+        row[column.name] = null;
+      } else {
+        throw new ConnectDataError(
+          `Oracle redo at SCN ${change.scn} has no value for ${table.schema}.${table.name}.${column.name}, and the row can ` +
+            'no longer be read with a flashback query. Capture needs supplemental logging of all columns: ' +
+            `ALTER TABLE "${table.schema}"."${table.name}" ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS`,
+          failure === undefined ? undefined : { cause: failure },
+        );
+      }
+    }
+    return Object.freeze(row);
   }
+}
+
+type Row = Readonly<Record<string, unknown>>;
+
+const IDLE_OFFSET_INTERVAL_MS = 10_000;
+const RECONNECT_INITIAL_DELAY_MS = 1_000;
+const RECONNECT_MAXIMUM_DELAY_MS = 30_000;
+const MAXIMUM_LOG_SWITCH_RETRIES = 5;
+const UNAVAILABLE_VALUE = '__debezium_unavailable_value';
+
+function compileSnapshotPattern(pattern: string): RegExp {
+  try {
+    return new RegExp(`^(?:${pattern})$`, 'i');
+  } catch (error) {
+    throw new ConnectDataError(`Invalid incremental snapshot data-collection pattern '${pattern}'`, { cause: error });
+  }
+}
+
+const CONNECTION_ERROR_CODES = new Set([
+  'NJS-500', 'NJS-501', 'NJS-503', 'NJS-510', 'NJS-511', 'NJS-513', 'NJS-518', 'NJS-519', 'NJS-521', 'NJS-530',
+  'DPI-1010', 'DPI-1080',
+  'ORA-00028', 'ORA-00031', 'ORA-01012', 'ORA-01033', 'ORA-01034', 'ORA-01041', 'ORA-01089', 'ORA-01090', 'ORA-01092',
+  'ORA-02396', 'ORA-03113', 'ORA-03114', 'ORA-03135', 'ORA-12153', 'ORA-12170', 'ORA-12514', 'ORA-12528', 'ORA-12537',
+  'ORA-12541', 'ORA-12543', 'ORA-12545', 'ORA-12547', 'ORA-12570', 'ORA-12571', 'ORA-12583',
+]);
+
+// An online log can be archived or overwritten between listing the redo logs and reading them.
+const LOG_SWITCH_ERROR_CODES = new Set(['ORA-00310', 'ORA-00334', 'ORA-01284', 'ORA-01291']);
+
+const FLASHBACK_UNAVAILABLE_ERROR_CODES = new Set([
+  'ORA-00904', 'ORA-00942', 'ORA-01410', 'ORA-01466', 'ORA-01555', 'ORA-08180', 'ORA-08181', 'ORA-08187', 'ORA-22922',
+  'ORA-22924', 'ORA-30052',
+]);
+
+function oracleErrorCode(error: unknown): string | null {
+  if (!(error instanceof Error)) return null;
+  const code = (error as Error & { readonly code?: unknown }).code;
+  if (typeof code === 'string' && /^(?:ORA|NJS|DPI)-\d+$/.test(code)) return code;
+  return /^(?:Error: )?((?:ORA|NJS|DPI)-\d+)/.exec(error.message)?.[1] ?? null;
+}
+
+/** Tells whether Oracle may store a column outside the row, where redo does not carry its complete value. */
+function isStoredOutOfLine(column: OracleCapturedTable['columns'][number]): boolean {
+  const typeName = oracleBaseTypeName(column.typeName);
+  if (['VARCHAR2', 'NVARCHAR2', 'RAW'].includes(typeName)) return (column.dataLength ?? 0) > 4_000;
+  return !isOracleTemporalType(typeName) && ![
+    'NUMBER', 'FLOAT', 'DECIMAL', 'DEC', 'BINARY_FLOAT', 'BINARY_DOUBLE', 'CHAR', 'NCHAR', 'BOOLEAN', 'ROWID', 'UROWID',
+    'INTERVAL YEAR TO MONTH', 'INTERVAL DAY TO SECOND',
+  ].includes(typeName);
+}
+
+function unavailableValue(column: OracleCapturedTable['columns'][number]): string | Uint8Array {
+  return ['BLOB', 'RAW', 'LONG RAW'].includes(oracleBaseTypeName(column.typeName))
+    ? Buffer.from(UNAVAILABLE_VALUE)
+    : UNAVAILABLE_VALUE;
+}
+
+/**
+ * Returns the column values a change carries, or null when its statement does not fit the known table definition.
+ * A column without a value here has to be read from elsewhere.
+ */
+function changedValues(
+  table: OracleCapturedTable,
+  change: OracleLogMinerChange,
+): { readonly matched: Row; readonly assigned: Row } | null {
+  if (change.beforeRow !== undefined || change.afterRow !== undefined) {
+    const emptyIsNull = change.operation !== 3;
+    return {
+      matched: change.beforeRow == null ? {} : normalizeOlrRow(table, change.beforeRow, emptyIsNull),
+      assigned: change.afterRow == null ? {} : normalizeOlrRow(table, change.afterRow, emptyIsNull),
+    };
+  }
+  if (change.redoSql === null) return null;
+  try {
+    const statement = parseOracleRedoSql(change.redoSql);
+    const matched = redoRow(table, statement.matched);
+    const assigned = redoRow(table, statement.assigned);
+    if (matched === null || assigned === null) return null;
+    return { matched: Object.fromEntries(Object.entries(matched).filter(([, value]) => value !== UNSUPPORTED_REDO_VALUE)), assigned };
+  } catch (error) {
+    if (error instanceof SourceError) return null;
+    throw error;
+  }
+}
+
+function redoRow(table: OracleCapturedTable, values: ReadonlyMap<string, OracleRedoValue>): Row | null {
+  const row: Record<string, unknown> = {};
+  for (const [name, value] of values) {
+    const column = table.columns.find((candidate) => candidate.name === name);
+    if (column === undefined) {
+      if (name === 'ROWID') continue;
+      return null;
+    }
+    row[name] = isStoredOutOfLine(column) ? UNSUPPORTED_REDO_VALUE : value;
+  }
+  return row;
+}
+
+/** Drops the changes that a rollback to a savepoint or a failed statement undid within the transaction. */
+function withoutRolledBackChanges(
+  changes: readonly OracleLogMinerChange[],
+): readonly { readonly change: OracleLogMinerChange; readonly sequence: number }[] {
+  const kept: { readonly change: OracleLogMinerChange; readonly sequence: number }[] = [];
+  for (const [index, change] of changes.entries()) {
+    if (change.rollback !== true || change.operation === 5) {
+      kept.push({ change, sequence: index + 1 });
+      continue;
+    }
+    const undone = change.operation === 1 ? 2 : change.operation === 2 ? 1 : 3;
+    const anyRow = change.rowId === null || /^A+$/.test(change.rowId);
+    for (let position = kept.length - 1; position >= 0; position--) {
+      const candidate = kept[position]!.change;
+      if (candidate.operation !== undone || candidate.schema !== change.schema || candidate.table !== change.table ||
+        (!anyRow && candidate.rowId !== change.rowId)) continue;
+      kept.splice(position, 1);
+      break;
+    }
+  }
+  return kept;
+}
+
+function offsetBeforeChange(offset: SourceOffset, deliveredChanges: number): SourceOffset {
+  return offset.transaction_seq === undefined
+    ? offset
+    : Object.freeze({ ...offset, transaction_seq: deliveredChanges });
 }
 
 interface OracleTransactionChanges {
@@ -1302,12 +1639,28 @@ interface OracleLogicalChangeEvent {
   readonly afterRow: Readonly<Record<string, unknown>> | null;
   readonly rowId: string;
   readonly position: OracleRecordPositionData;
+  readonly sequence: number;
   readonly timestamp: Date | string | null;
   readonly signal: DebeziumSignal | null;
+  /** The records to emit: two when an update moved the row to another primary key, otherwise one. */
+  readonly images: readonly {
+    readonly operation: 'c' | 'u' | 'd';
+    readonly beforeRow: Row | null;
+    readonly afterRow: Row | null;
+    readonly headers?: readonly RecordHeader[];
+  }[];
+}
+
+interface OracleSchemaEvent {
+  readonly schemaRecord: SourceRecord;
+  readonly sequence: number;
+  readonly position: OracleRecordPositionData;
 }
 
 interface PendingRecordBatch {
   readonly records: readonly SourceRecord[];
+  /** The same records as a set, because every one of them is looked up. */
+  readonly members: ReadonlySet<SourceRecord>;
   readonly processed: Set<SourceRecord>;
   readonly resolve: () => void;
   readonly reject: (error: unknown) => void;
@@ -1337,7 +1690,7 @@ class OracleRecordQueue {
       resolve = resolvePromise;
       reject = rejectPromise;
     });
-    this.pending.push({ records: Object.freeze([...records]), processed: new Set(), resolve, reject, settled: false });
+    this.pending.push({ records: Object.freeze([...records]), members: new Set(records), processed: new Set(), resolve, reject, settled: false });
     this.wakeReaders();
     await written;
     return true;
@@ -1361,7 +1714,7 @@ class OracleRecordQueue {
 
   markProcessed(record: SourceRecord): void {
     const batch = this.active;
-    if (batch === null || !batch.records.includes(record)) {
+    if (batch === null || !batch.members.has(record)) {
       throw new ConnectDataError('Oracle source task received a commit for a record outside the active batch');
     }
     if (batch.processed.has(record)) throw new ConnectDataError('Oracle source task record was committed more than once');
@@ -1473,7 +1826,7 @@ function groupTransactions(changes: readonly OracleLogMinerChange[]): readonly O
   }));
 }
 
-function snapshotPosition(scn: Scn, pendingTransactions: ReadonlyMap<string, Scn>): OracleRecordPositionData {
+function snapshotPosition(scn: Scn, resumeScn: Scn): OracleRecordPositionData {
   return Object.freeze({
     eventScn: scn,
     startScn: Scn.NULL,
@@ -1484,8 +1837,13 @@ function snapshotPosition(scn: Scn, pendingTransactions: ReadonlyMap<string, Scn
     rowId: null,
     redoSql: null,
     username: null,
-    pendingTransactions,
+    resumeScn,
   });
+}
+
+// An interrupted incremental snapshot continues from its own context and does not require a new initial snapshot.
+function isSnapshotInProgress(offset: SourceOffset | null): boolean {
+  return offset?.snapshot !== undefined && offset.snapshot !== 'incremental' && offset.snapshot_completed !== true;
 }
 
 function validOffsetScn(value: unknown): Scn | null {
@@ -1618,44 +1976,26 @@ function decodeOracleKeyValue(value: unknown): unknown {
   return decoded;
 }
 
-function serializeOracleKey(values: readonly unknown[]): string {
-  return JSON.stringify(values.map(oracleKeyIdentity));
+function serializeOracleKey(
+  table: OracleCapturedTable,
+  keyColumns: readonly string[],
+  values: readonly unknown[],
+): string {
+  return JSON.stringify(values.map((value, index) =>
+    oracleKeyIdentity(value, table.columns.find((column) => column.name === keyColumns[index])?.typeName)));
 }
 
-function oracleKeyIdentity(value: unknown): unknown {
-  if (typeof value === 'bigint') return { $type: 'number', value: normalizeOracleNumber(value.toString()) };
-  if (value instanceof Date) return { $type: 'date', value: value.getTime() };
-  if (value instanceof Uint8Array) return { $type: 'bytes', value: Buffer.from(value).toString('base64') };
-  if (typeof value === 'number') return { $type: 'number', value: normalizeOracleNumber(String(value)) };
-  if (typeof value === 'string' && /^[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$/.test(value.trim())) {
-    return { $type: 'number', value: normalizeOracleNumber(value) };
+function oracleKeyIdentity(value: unknown, typeName = ''): unknown {
+  if (value instanceof Uint8Array) return Buffer.from(value).toString('hex');
+  if (isOracleTemporalType(typeName)) {
+    const parsed = value instanceof Date ? parseOracleDateTime(value.toISOString()) : parseOracleDateTime(String(value));
+    return parsed === null ? value : oracleEpochNanos(parsed).toString();
   }
-  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/.test(value)) {
-    const timestamp = Date.parse(/[zZ]|[+-]\d{2}:?\d{2}$/.test(value) ? value : `${value.replace(' ', 'T')}Z`);
-    if (Number.isSafeInteger(timestamp)) return { $type: 'date', value: timestamp };
+  if (typeof value === 'bigint' || typeof value === 'number' || (typeof value === 'string' &&
+    ['NUMBER', 'FLOAT', 'DECIMAL', 'DEC'].includes(oracleBaseTypeName(typeName)))) {
+    return plainDecimal(String(value)).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
   }
-  if (Array.isArray(value)) return value.map(oracleKeyIdentity);
   return value;
-}
-
-function normalizeOracleNumber(value: string): string {
-  const match = /^([-+]?)(\d+)(?:\.(\d*))?(?:[eE]([-+]?\d+))?$/.exec(value.trim());
-  if (match === null) return value;
-  const sign = match[1] === '-' ? '-' : '';
-  const integer = match[2]!.replace(/^0+(?=\d)/, '');
-  const fraction = (match[3] ?? '').replace(/0+$/, '');
-  const exponent = Number(match[4] ?? '0');
-  if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 10_000) return value;
-  const digits = `${integer}${fraction}`;
-  const decimalPosition = integer.length + exponent;
-  let normalized: string;
-  if (decimalPosition <= 0) normalized = `0.${'0'.repeat(-decimalPosition)}${digits}`;
-  else if (decimalPosition >= digits.length) normalized = `${digits}${'0'.repeat(decimalPosition - digits.length)}`;
-  else normalized = `${digits.slice(0, decimalPosition)}.${digits.slice(decimalPosition)}`;
-  const [whole = '0', decimal = ''] = normalized.split('.');
-  const trimmedWhole = whole.replace(/^0+(?=\d)/, '');
-  const trimmedDecimal = decimal.replace(/0+$/, '');
-  return `${sign}${trimmedWhole}${trimmedDecimal.length === 0 ? '' : `.${trimmedDecimal}`}`;
 }
 
 function signalFromOracleChange(
@@ -1735,24 +2075,27 @@ function olrChange(
 function normalizeOlrRow(
   table: OracleCapturedTable,
   values: Readonly<Record<string, unknown>>,
+  absentIsNull: boolean,
 ): Readonly<Record<string, unknown>> {
   const row: Record<string, unknown> = {};
   for (const column of table.columns) {
     const value = lookupRowValue(values, column.name);
-    row[column.name] = value === undefined ? null : normalizeOlrColumnValue(column, value);
+    if (table.primaryKey.includes(column.name) && (value === undefined || value === null)) continue;
+    if (value !== undefined) row[column.name] = normalizeOlrColumnValue(column, value);
+    else if (absentIsNull) row[column.name] = null;
   }
   return Object.freeze(row);
 }
 
 function normalizeOlrColumnValue(column: OracleCapturedTable['columns'][number], value: unknown): unknown {
-  if (typeof value === 'string' && ['RAW', 'LONG RAW', 'BLOB', 'BFILE'].includes(column.typeName.toUpperCase())) {
+  const typeName = oracleBaseTypeName(column.typeName);
+  if (typeof value === 'string' && ['RAW', 'LONG RAW', 'BLOB', 'BFILE'].includes(typeName)) {
     if (!/^(?:[0-9a-f]{2})*$/i.test(value)) {
       throw new ConnectDataError(`Oracle OLR binary value for ${column.name} is not an even-length hexadecimal string`);
     }
     return Buffer.from(value, 'hex');
   }
-  const typeName = column.typeName.toUpperCase();
-  if (['DATE', 'TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'TIMESTAMP WITH LOCAL TIME ZONE'].includes(typeName)) {
+  if (isOracleTemporalType(typeName)) {
     if (typeName === 'TIMESTAMP WITH TIME ZONE' && typeof value === 'string' && value.includes(',')) {
       const [epochPart, zonePart] = value.split(',', 2);
       if (epochPart !== undefined && zonePart !== undefined && /^[-+]?\d+$/.test(epochPart)) {
@@ -1761,10 +2104,8 @@ function normalizeOlrColumnValue(column: OracleCapturedTable['columns'][number],
     }
     const epoch = exactInteger(value);
     if (epoch !== null) {
-      if (typeName === 'TIMESTAMP WITH TIME ZONE' || typeName === 'TIMESTAMP WITH LOCAL TIME ZONE') {
-        return new Date(Number(epoch / 1_000_000n)).toISOString();
-      }
-      return epoch / 1_000_000n;
+      const zoned = typeName === 'TIMESTAMP WITH TIME ZONE' || typeName === 'TIMESTAMP WITH LOCAL TIME ZONE';
+      return formatOracleDateTime(oracleDateTimeFromEpochNanos(epoch, zoned ? 0 : null));
     }
   }
   if (typeName === 'INTERVAL YEAR TO MONTH' && typeof value === 'string') {
@@ -1802,51 +2143,28 @@ function exactInteger(value: unknown): bigint | null {
 }
 
 function olrTimestampWithZone(epochNanos: bigint, zone: string): string {
-  const milliseconds = epochNanos / 1_000_000n;
-  const date = new Date(Number(milliseconds));
-  if (!Number.isFinite(date.getTime())) throw new ConnectDataError('Oracle OLR timestamp is outside the supported date range');
   const fixedOffset = /^([+-])(\d{2}):(\d{2})$/.exec(zone);
-  if (fixedOffset !== null) {
-    const minutes = (Number(fixedOffset[2]) * 60 + Number(fixedOffset[3])) * (fixedOffset[1] === '-' ? -1 : 1);
-    const local = new Date(date.getTime() + minutes * 60_000).toISOString().slice(0, 23);
-    return `${local}${fixedOffset[1]}${fixedOffset[2]}:${fixedOffset[3]}`;
-  }
+  const offsetMinutes = fixedOffset === null
+    ? zoneOffsetMinutes(epochNanos, zone)
+    : (Number(fixedOffset[2]) * 60 + Number(fixedOffset[3])) * (fixedOffset[1] === '-' ? -1 : 1);
+  return formatOracleDateTime(oracleDateTimeFromEpochNanos(epochNanos, offsetMinutes));
+}
+
+function zoneOffsetMinutes(epochNanos: bigint, zone: string): number {
   try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: zone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      fractionalSecondDigits: 3,
-      hourCycle: 'h23',
-    }).formatToParts(date);
-    const part = (type: Intl.DateTimeFormatPartTypes): string =>
-      parts.find((candidate) => candidate.type === type)?.value ?? '';
-    const year = part('year');
-    const month = part('month');
-    const day = part('day');
-    const hour = part('hour');
-    const minute = part('minute');
-    const second = part('second');
-    const fraction = part('fractionalSecond').padEnd(3, '0');
-    const local = `${year}-${month}-${day}T${hour}:${minute}:${second}.${fraction}`;
-    const localAsUtc = Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second), date.getUTCMilliseconds());
-    const offsetMinutes = Math.round((localAsUtc - date.getTime()) / 60_000);
-    const sign = offsetMinutes < 0 ? '-' : '+';
-    const absoluteOffset = Math.abs(offsetMinutes);
-    return `${local}${sign}${String(Math.floor(absoluteOffset / 60)).padStart(2, '0')}:${String(absoluteOffset % 60).padStart(2, '0')}`;
+    const name = new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'longOffset' })
+      .formatToParts(new Date(Number(epochNanos / 1_000_000n)))
+      .find((part) => part.type === 'timeZoneName')?.value ?? '';
+    const match = /^GMT([+-])(\d{2}):(\d{2})/.exec(name);
+    return match === null ? 0 : (Number(match[2]) * 60 + Number(match[3])) * (match[1] === '-' ? -1 : 1);
   } catch {
-    return date.toISOString();
+    return 0;
   }
 }
 
 function oraclePositionForOffset(
   offset: SourceOffset | null,
   fallbackSnapshotScn: Scn | null,
-  pendingTransactions: ReadonlyMap<string, Scn>,
 ): OracleRecordPositionData | null {
   const position = oraclePositionFromOffset(offset);
   if (position === null) return null;
@@ -1862,7 +2180,6 @@ function oraclePositionForOffset(
     rowId: typeof offset?.row_id === 'string' ? offset.row_id : null,
     redoSql: typeof offset?.redo_sql === 'string' ? offset.redo_sql : null,
     username: typeof offset?.user_name === 'string' ? offset.user_name : null,
-    pendingTransactions,
   });
 }
 
@@ -1876,6 +2193,7 @@ function withSourceOffset(record: SourceRecord, sourceOffset: SourceOffset): Sou
     valueSchema: record.valueSchema,
     value: record.value,
     timestamp: record.timestamp,
+    headers: record.headers,
   });
 }
 
@@ -1913,6 +2231,7 @@ function oracleSchemaHistoryPositionAtOrBefore(recorded: SourceOffset, desired: 
   if (recordedSnapshot === 'true' && desiredSnapshot === 'last') return true;
   if ((recordedSnapshot === 'true' || recordedSnapshot === 'last') && desiredSnapshot === undefined) return true;
   if (recordedSnapshot === undefined && desiredSnapshot !== undefined) return false;
+  if (desired.ssn === undefined) return true;
   const recordedSequence = validOffsetScn(recorded.ssn)?.toBigInt() ?? 0n;
   const desiredSequence = validOffsetScn(desired.ssn)?.toBigInt() ?? 0n;
   return recordedSequence <= desiredSequence;
@@ -1991,6 +2310,16 @@ function parseOracleTableDdl(
       if (end < 0) return null;
       statement = statement.slice(end + 1).trimStart();
     }
+  }
+  const rename = /^RENAME\s+((?:"(?:[^"]|"")*")|[A-Za-z0-9_$#]+)\s+TO\s+((?:"(?:[^"]|"")*")|[A-Za-z0-9_$#]+)/i.exec(statement);
+  if (rename !== null) {
+    return Object.freeze({
+      type: 'ALTER',
+      schema: fallbackSchema,
+      name: oracleIdentifier(rename[1]!),
+      renamedSchema: null,
+      renamedName: oracleIdentifier(rename[2]!),
+    });
   }
   const match = /^(CREATE|ALTER|DROP|TRUNCATE)\s+(?:(?:GLOBAL|PRIVATE)\s+TEMPORARY\s+)?TABLE\s+((?:"(?:[^"]|"")*")|[A-Za-z0-9_$#]+)(?:\s*\.\s*((?:"(?:[^"]|"")*")|[A-Za-z0-9_$#]+))?/i.exec(statement);
   if (match === null) return null;

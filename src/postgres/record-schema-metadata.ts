@@ -1,5 +1,6 @@
 import type {
   ChangeRecordColumnMetadata,
+  ChangeRecordLogicalType,
   ChangeRecordSchemaMetadata,
 } from '../core/types.js';
 import type { ChangeRecord } from '../core/types.js';
@@ -9,6 +10,24 @@ import type { DataCollectionId } from '../relational/topic-naming-strategy.js';
 
 const metadataByRecord = new WeakMap<object, ChangeRecordSchemaMetadata>();
 const collectionByRecord = new WeakMap<object, DataCollectionId>();
+const snapshotMarkerByRecord = new WeakMap<object, PostgresSnapshotMarker>();
+
+/** Position of a row within a snapshot, as Debezium reports it in `source.snapshot`. */
+export type PostgresSnapshotMarker =
+  | 'first'
+  | 'first_in_data_collection'
+  | 'true'
+  | 'last_in_data_collection'
+  | 'last';
+
+/** Catalog facts that neither pgoutput nor a query result carries. */
+export interface PostgresColumnDetails {
+  readonly nativeType: number;
+  readonly nativeTypeModifier: number;
+  readonly optional: boolean;
+  readonly hasDefaultValue: boolean;
+  readonly defaultValue?: unknown;
+}
 
 export interface PostgresColumnDefinition {
   readonly name: string;
@@ -24,29 +43,100 @@ export interface PostgresColumnDefinition {
   readonly defaultValue?: unknown;
   readonly charsetName?: string | null;
   readonly comment?: string | null;
+  readonly logicalType?: ChangeRecordLogicalType;
+  readonly arrayElementType?: number;
+  readonly baseType?: number;
+  readonly baseTypeModifier?: number;
+  readonly enumValues?: readonly string[];
+}
+
+/** Follows a chain of domains to the type that stores the value. */
+export function resolvePostgresDomain(
+  nativeType: number,
+  nativeTypeModifier: number,
+  mappings: PostgresTypeMappings,
+): { readonly type: number; readonly modifier: number } {
+  let type = nativeType;
+  let modifier = nativeTypeModifier;
+  const seen = new Set<number>();
+  while (!seen.has(type)) {
+    seen.add(type);
+    const baseType = mappings.domainBaseTypeOids.get(type);
+    if (baseType === undefined) break;
+    const domainModifier = mappings.domainTypeModifiers.get(type);
+    if (domainModifier !== undefined && domainModifier >= 0) modifier = domainModifier;
+    type = baseType;
+  }
+  return { type, modifier };
 }
 
 export function postgresLogicalTypeMetadata(
   nativeType: number,
+  nativeTypeModifier: number,
   mappings: PostgresTypeMappings,
-): Pick<ChangeRecordColumnMetadata, 'logicalType' | 'arrayElementType'> {
-  const arrayElementType = mappings.arrayElementTypeOids.get(nativeType);
-  let type = arrayElementType ?? nativeType;
-  const seen = new Set<number>();
-  while (!seen.has(type)) {
-    seen.add(type);
-    const logicalType = mappings.postgisTypeOids.get(type);
-    if (logicalType !== undefined) {
-      return {
-        logicalType,
-        ...(arrayElementType === undefined ? {} : { arrayElementType }),
-      };
-    }
-    const baseType = mappings.domainBaseTypeOids.get(type);
-    if (baseType === undefined) break;
-    type = baseType;
-  }
-  return arrayElementType === undefined ? {} : { arrayElementType };
+): Pick<
+  ChangeRecordColumnMetadata,
+  'logicalType' | 'arrayElementType' | 'baseType' | 'baseTypeModifier' | 'enumValues'
+> {
+  const column = resolvePostgresDomain(nativeType, nativeTypeModifier, mappings);
+  const declaredElementType = mappings.arrayElementTypeOids.get(column.type);
+  const element = declaredElementType === undefined
+    ? undefined
+    : resolvePostgresDomain(declaredElementType, column.modifier, mappings);
+  const valueType = element?.type ?? column.type;
+  const modifier = element?.modifier ?? column.modifier;
+  const logicalType = postgresLogicalType(valueType, mappings);
+  const enumValues = mappings.enumLabels?.get(valueType);
+  return {
+    ...(logicalType === undefined ? {} : { logicalType }),
+    ...(element === undefined ? {} : { arrayElementType: element.type }),
+    ...(column.type === nativeType && modifier === nativeTypeModifier
+      ? {}
+      : { baseType: column.type, baseTypeModifier: modifier }),
+    ...(enumValues === undefined ? {} : { enumValues }),
+  };
+}
+
+function postgresLogicalType(type: number, mappings: PostgresTypeMappings): ChangeRecordLogicalType | undefined {
+  if (mappings.enumTypeOids?.has(type) === true) return 'enum';
+  if (mappings.hstoreTypeOids.has(type)) return 'hstore';
+  if (mappings.ltreeTypeOids.has(type)) return 'ltree';
+  return mappings.postgisTypeOids.get(type) ?? mappings.pgVectorTypeOids.get(type);
+}
+
+/** Catalog description of one table, shared by all of its records. */
+export interface PostgresTableDescription {
+  readonly columns: ReadonlyMap<string, PostgresColumnDetails>;
+  readonly typeMappings: PostgresTypeMappings;
+}
+
+/** Builds the metadata shared by every record of a table. Build it once per table version, not per record. */
+export function describePostgresColumns(
+  columns: readonly { readonly name: string; readonly type: number; readonly modifier: number }[],
+  description: PostgresTableDescription,
+): PostgresColumnDefinition[] {
+  return columns.map((column) => {
+    const details = description.columns.get(column.name);
+    return {
+      name: column.name,
+      nativeType: column.type,
+      nativeTypeModifier: column.modifier,
+      ...postgresLogicalTypeMetadata(column.type, column.modifier, description.typeMappings),
+      ...(details === undefined ? {} : {
+        optional: details.optional,
+        hasDefaultValue: details.hasDefaultValue,
+        ...(details.hasDefaultValue ? { defaultValue: details.defaultValue } : {}),
+      }),
+    };
+  });
+}
+
+export function setPostgresSnapshotMarker(record: ChangeRecord, marker: PostgresSnapshotMarker): void {
+  snapshotMarkerByRecord.set(record, marker);
+}
+
+export function getPostgresSnapshotMarker(record: ChangeRecord): PostgresSnapshotMarker | undefined {
+  return snapshotMarkerByRecord.get(record);
 }
 
 export function attachChangeRecordSchemaMetadata<T extends object>(
@@ -95,6 +185,11 @@ export function createPostgresRecordSchemaMetadata(
       defaultValue: column.defaultValue,
       charsetName: column.charsetName ?? null,
       comment: column.comment ?? null,
+      ...(column.logicalType === undefined ? {} : { logicalType: column.logicalType }),
+      ...(column.arrayElementType === undefined ? {} : { arrayElementType: column.arrayElementType }),
+      ...(column.baseType === undefined ? {} : { baseType: column.baseType }),
+      ...(column.baseTypeModifier === undefined ? {} : { baseTypeModifier: column.baseTypeModifier }),
+      ...(column.enumValues === undefined ? {} : { enumValues: column.enumValues }),
     });
     byName.set(column.name, metadata);
     return metadata;

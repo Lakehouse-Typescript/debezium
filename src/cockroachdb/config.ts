@@ -1,4 +1,5 @@
 import { ConnectDataError } from '../connect/data.js';
+import { parseCockroachChangefeedOptions } from './changefeed.js';
 import { createSnapshotterForMode, type Snapshotter } from '../connect/snapshotter.js';
 import type { ConnectionOptions } from 'node:tls';
 
@@ -106,6 +107,7 @@ export function normalizeCockroachDbConnectorOptions(
       throw new ConnectDataError('cockroachdb.changefeed.kafka.sink.config must be valid JSON', { cause: error });
     }
   }
+  parseCockroachChangefeedOptions(options.sinkOptions);
   if (options.resolvedInterval !== undefined && !/^\d+(?:ms|s|m|h)$/.test(options.resolvedInterval)) {
     throw new ConnectDataError('cockroachdb.changefeed.resolved.interval must be a duration such as 10s or 1m');
   }
@@ -131,7 +133,7 @@ export function normalizeCockroachDbConnectorOptions(
     snapshotter,
     sinkType,
     resolvedInterval: options.resolvedInterval ?? '10s',
-    initialCursor,
+    initialCursor: absoluteCursor(initialCursor.trim()),
     includeUpdated: options.includeUpdated ?? false,
     includeDiff: options.includeDiff ?? false,
     tombstonesOnDelete: options.tombstonesOnDelete ?? true,
@@ -148,4 +150,17 @@ export function normalizeCockroachDbConnectorOptions(
     ...(options.columnIncludeList === undefined ? {} : { columnIncludeList: Object.freeze([...options.columnIncludeList]) }),
     ...(options.columnExcludeList === undefined ? {} : { columnExcludeList: Object.freeze([...options.columnExcludeList]) }),
   });
+}
+
+const CURSOR_UNIT_NS: Readonly<Record<string, number>> = { ns: 1, us: 1e3, µs: 1e3, ms: 1e6, s: 1e9, m: 60e9, h: 3_600e9, d: 86_400e9 };
+
+/** Fixes a relative cursor such as -1h30m to the time it means now. A reconnect that evaluated it again would skip changes. */
+function absoluteCursor(cursor: string): string {
+  if (!cursor.startsWith('-')) return cursor;
+  if (!/^-(?:\d+(?:\.\d+)?(?:[nuµm]s|[smhd]))+$/.test(cursor)) {
+    throw new ConnectDataError(`cockroachdb.changefeed.cursor '${cursor}' is not valid. Write a relative time such as -1h30m`);
+  }
+  let ago = 0;
+  for (const [, amount, unit] of cursor.matchAll(/([\d.]+)([nuµm]s|[smhd])/g)) ago += Number(amount) * CURSOR_UNIT_NS[unit!]!;
+  return `${BigInt(Date.now()) * 1_000_000n - BigInt(Math.round(ago))}.0000000000`;
 }

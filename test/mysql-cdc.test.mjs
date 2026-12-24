@@ -3,7 +3,8 @@ import { randomBytes } from 'node:crypto';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import mysql from 'mysql2/promise';
-import { MemorySchemaHistoryStore, MemorySourceOffsetStore, MySqlSourceConnector, SourceWorker } from '../dist/index.js';
+import { MemorySchemaHistoryStore, MySqlSourceConnector, SourceWorker } from '../dist/index.js';
+import { StoredOffsetStore } from '../scripts/fixtures/stored-offsets.mjs';
 
 const host = process.env.DEBEZIUM_TEST_MYSQL_HOST;
 const connection = {
@@ -30,8 +31,8 @@ async function waitFor(check, controller) {
 
 test('MySQL snapshots, streams concurrent changes, and resumes from its checkpoint', { skip: !host }, async () => {
   const database = `dbz_test_${randomBytes(6).toString('hex')}`;
-  const admin = await mysql.createConnection(connection);
-  const offsets = new MemorySourceOffsetStore();
+  const admin = await mysql.createConnection({ ...connection, ssl: { rejectUnauthorized: false } });
+  const offsets = new StoredOffsetStore();
   const schemaHistoryStore = new MemorySchemaHistoryStore();
   const options = {
     connection: { ...connection, database }, serverId: 54001, topicPrefix: 'test',
@@ -109,8 +110,8 @@ test('MySQL snapshots, streams concurrent changes, and resumes from its checkpoi
 
 test('MySQL replays a transaction when delivery stops partway through', { skip: !host }, async () => {
   const database = `dbz_test_${randomBytes(6).toString('hex')}`;
-  const admin = await mysql.createConnection(connection);
-  const offsets = new MemorySourceOffsetStore();
+  const admin = await mysql.createConnection({ ...connection, ssl: { rejectUnauthorized: false } });
+  const offsets = new StoredOffsetStore();
   const schemaHistoryStore = new MemorySchemaHistoryStore();
   const options = {
     connection: { ...connection, database }, serverId: 54001, topicPrefix: 'test',
@@ -170,8 +171,8 @@ test('MySQL replays a transaction when delivery stops partway through', { skip: 
 
 test('MySQL preserves edge values and key changes across a binlog reconnect', { skip: !host }, async () => {
   const database = `dbz_test_${randomBytes(6).toString('hex')}`;
-  const admin = await mysql.createConnection(connection);
-  const offsets = new MemorySourceOffsetStore();
+  const admin = await mysql.createConnection({ ...connection, ssl: { rejectUnauthorized: false } });
+  const offsets = new StoredOffsetStore();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new Error('Capture timed out')), 30_000);
   const received = [];

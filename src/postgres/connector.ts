@@ -2,10 +2,10 @@ import { optionalDependency } from '../core/optional-dependency.js';
 import type { LogicalReplicationService, ProtocolBuffersPlugin, Pgoutput } from 'pg-logical-replication';
 import type { Client, ClientConfig } from 'pg';
 import { CheckpointError, DebeziumError, SourceError } from '../core/errors.js';
-import { IncrementalSnapshotContext } from '../connect/incremental-snapshot.js';
+import { IncrementalSnapshotContext, type IncrementalSnapshotDataCollection } from '../connect/incremental-snapshot.js';
 import { decodeJavaSerializedKeyArray } from '../connect/java-object-serialization.js';
 import type { SourceOffset } from '../connect/connector.js';
-import { parseStandardSignalCommand, type DebeziumSignal, type StandardSignalCommand } from '../connect/signals.js';
+import { parseStandardSignalCommand, rejectUnreadableSignal, warnIgnoredSignal, warnSkippedSnapshot, type DebeziumSignal, type StandardSignalCommand } from '../connect/signals.js';
 import {
   assertResolvedStoragePathsDoNotOverlap,
   assertStoragePathsDoNotOverlap,
@@ -30,9 +30,8 @@ import {
   dropReplicationSlot,
   loadPublicationPostgresTypeMappings,
   loadPublicationRelationMetadata,
-  loadPostgresTypeMappings,
+  loadPostgresTableDescription,
   preparePublication,
-  replicationSlotExists,
   replicationSlotMatchesConnector,
   replicationSlotResumeState,
   snapshotPublication,
@@ -42,8 +41,12 @@ import {
   readIncrementalSnapshotMaximumKey,
   readIncrementalSnapshotPage,
   createPostgresSnapshotTypeOverrides,
+  visibleWalPosition,
+  type PostgresSnapshotTransaction,
   type PublicationTable,
+  type ReplicationSlot,
 } from './snapshot.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
 import { compareLsns, lsnToBigInt, processingTimestamp, quoteIdentifier, quoteReplicationLiteral } from './protocol.js';
 import { createPostgresColumnMatcher } from './column-filter.js';
 import { createPostgresTableMatcher } from './table-filter.js';
@@ -55,7 +58,12 @@ import {
   parsePostgresTextValues,
   type PostgresTypeMappings,
 } from './pgoutput.js';
-import { PgoutputRecordBuilder, type CommittedBatch } from './records.js';
+import {
+  isTransactionChunk,
+  PgoutputRecordBuilder,
+  type CommittedBatch,
+  type TransactionChunk,
+} from './records.js';
 import { decodeDecoderbufsMessage } from './decoderbufs.js';
 
 const optionalPgLogicalReplication = optionalDependency<typeof import('pg-logical-replication')>('pg-logical-replication');
@@ -96,7 +104,7 @@ interface PostgresReadOnlySnapshotWindow {
   readonly low: PostgresSnapshotWatermark;
   readonly high: PostgresSnapshotWatermark;
   readonly lastChunk: boolean;
-  readonly collectionIdentifier: string;
+  readonly collection: IncrementalSnapshotDataCollection<string>;
 }
 
 export interface PostgresConnectorRunOptions {
@@ -148,6 +156,8 @@ export class PostgresConnector {
   private taskSignal: AbortSignal | null = null;
   private streamingReady = false;
   private streamFailure: ((error: unknown) => void) | null = null;
+  /** Runs an operation between the messages of the stream. */
+  private streamCallback: ((callback: () => Promise<void>) => Promise<void>) | null = null;
   private incrementalSnapshotConnection: Client | null = null;
   private incrementalSnapshotRun: Promise<void> | null = null;
   private incrementalContext = createPostgresIncrementalSnapshotContext();
@@ -163,6 +173,7 @@ export class PostgresConnector {
   private incrementalWindowSignalMetadata: Readonly<Record<string, string>> | null = null;
   private readOnlySnapshotWindow: PostgresReadOnlySnapshotWindow | null = null;
   private readOnlySnapshotPrepared = false;
+  private readOnlySnapshotQueued = false;
   private readonly watermarkWaiters = new Map<string, () => void>();
   private signalOperations: Promise<void> = Promise.resolve();
   private streamingBatchFlush: (() => Promise<void>) | null = null;
@@ -349,6 +360,7 @@ export class PostgresConnector {
       }
     }
 
+    let existingSlotLsn: string | null = null;
     if (checkpoint === null) {
       if (this.options.snapshotMode === 'when-needed') {
         const slotState = await replicationSlotResumeState(this.options, null);
@@ -360,10 +372,15 @@ export class PostgresConnector {
           if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
           await dropReplicationSlot(this.options);
         }
-      } else if (await replicationSlotExists(this.options)) {
-        throw new SourceError(
-          `Replication slot ${this.options.slotName} exists without a checkpoint; choose a new slot name or remove the old slot after reviewing its data`,
-        );
+      } else if (await replicationSlotMatchesConnector(this.options)) {
+        // A connector that was killed during its first snapshot leaves its slot behind.
+        const slotState = await replicationSlotResumeState(this.options, null);
+        if (slotState.state === 'available') existingSlotLsn = slotState.slotLsn ?? null;
+        if (existingSlotLsn === null) {
+          throw new SourceError(`PostgreSQL reports no position for replication slot ${this.options.slotName}`);
+        }
+        this.log('warn', `PostgreSQL slot ${this.options.slotName} exists, but no position is saved; ` +
+          (snapshotData ? 'taking a new snapshot and streaming from there' : `streaming from the position of the slot, ${existingSlotLsn}`));
       }
     } else {
       if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
@@ -380,12 +397,12 @@ export class PostgresConnector {
       : 'configured PostgreSQL tables';
     if (snapshotData || snapshotSchema) {
       this.log('info', `Taking an initial snapshot from ${captureTarget}`);
-      checkpoint = await this.createSnapshot(signal, snapshotData, snapshotSchema);
+      checkpoint = await this.createSnapshot(signal, snapshotData, snapshotSchema, existingSlotLsn);
       this.log('info', 'Initial snapshot completed');
     } else {
       this.log('info', `Starting without a snapshot from ${captureTarget}`);
       this.tableKeyColumns = await loadPublicationTableKeys(this.options);
-      checkpoint = await this.createStreamingCheckpoint();
+      checkpoint = await this.createStreamingCheckpoint(existingSlotLsn);
     }
     return checkpoint;
   }
@@ -436,7 +453,13 @@ export class PostgresConnector {
     return null;
   }
 
-  private async createSnapshot(signal: AbortSignal, snapshotData = true, snapshotSchema = true): Promise<Checkpoint> {
+  private async createSnapshot(
+    signal: AbortSignal,
+    snapshotData = true,
+    snapshotSchema = true,
+    existingSlotLsn: string | null = null,
+  ): Promise<Checkpoint> {
+    let transaction: PostgresSnapshotTransaction | undefined;
     try {
       if (this.options.snapshotDelayMs > 0) {
         this.log('info', `Waiting ${this.options.snapshotDelayMs} ms before starting PostgreSQL snapshot`);
@@ -445,13 +468,21 @@ export class PostgresConnector {
       }
       const exportsSnapshot = this.options.snapshotIsolationMode === 'serializable' ||
         this.options.snapshotIsolationMode === 'repeatable-read';
-      const slot = await createReplicationSlot(this.options, exportsSnapshot, this.serverVersion);
+      let slot: ReplicationSlot;
+      if (existingSlotLsn === null) {
+        slot = await createReplicationSlot(this.options, exportsSnapshot, this.serverVersion);
+      } else {
+        // Without a data snapshot, the slot is the only source of the changes since its position.
+        const position = snapshotData ? await visibleWalPosition(this.options, this.serverVersion, signal) : existingSlotLsn;
+        slot = { consistentPoint: position, snapshotName: null };
+        transaction = await beginPostgresSnapshotTransaction(this.options, this.serverVersion, signal);
+      }
       const startingCheckpoint = this.makeCheckpoint(slot.consistentPoint, false);
       try {
         await this.offsetStore.save(startingCheckpoint);
       } catch (error) {
         await closeReplicationSlotConnection(slot);
-        await dropReplicationSlot(this.options).catch(() => undefined);
+        if (existingSlotLsn === null) await dropReplicationSlot(this.options).catch(() => undefined);
         throw error;
       }
 
@@ -463,6 +494,7 @@ export class PostgresConnector {
         this.logger,
         snapshotData,
         snapshotSchema,
+        transaction,
       );
       const completedCheckpoint = { ...startingCheckpoint, snapshotCompleted: true };
       await this.offsetStore.save(completedCheckpoint);
@@ -471,6 +503,8 @@ export class PostgresConnector {
     } catch (error) {
       this.options.snapshotter.snapshotAborted?.();
       throw error;
+    } finally {
+      await transaction?.finish(false).catch(() => undefined);
     }
   }
 
@@ -520,7 +554,12 @@ export class PostgresConnector {
     }
   }
 
-  private async createStreamingCheckpoint(): Promise<Checkpoint> {
+  private async createStreamingCheckpoint(existingSlotLsn: string | null): Promise<Checkpoint> {
+    if (existingSlotLsn !== null) {
+      const checkpoint = this.makeCheckpoint(existingSlotLsn, true);
+      await this.offsetStore.save(checkpoint);
+      return checkpoint;
+    }
     const slot = await createReplicationSlot(this.options, false, this.serverVersion);
     const checkpoint = this.makeCheckpoint(slot.consistentPoint, true);
     try {
@@ -724,6 +763,7 @@ export class PostgresConnector {
       );
       return operation;
     };
+    this.streamCallback = trackCallback;
     let buffered: BufferedStreamingBatch[] = [];
     let bufferedBytes = 0;
     let batchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -734,13 +774,13 @@ export class PostgresConnector {
       const batches = buffered;
       buffered = [];
       bufferedBytes = 0;
-      await this.persistStreamingBatches(batches, builder, service);
+      await this.persistStreamingBatches(batches, service);
     };
     const flushFromSignal = (): Promise<void> => trackCallback(flushBatch);
     if (this.options.streamingBatchSize > 1) this.streamingBatchFlush = flushFromSignal;
     const acceptBatch = async (batch: CommittedBatch): Promise<void> => {
       if (this.options.streamingBatchSize === 1) {
-        await this.persistAndAcknowledge(batch, builder, service);
+        await this.persistAndAcknowledge(batch, service);
         return;
       }
       const bytes = batch.bufferedBytes;
@@ -751,7 +791,7 @@ export class PostgresConnector {
           !batch.records.some((record) => this.signalFromRecord(record) !== null));
       if (!canBatch) {
         await flushBatch();
-        await this.persistAndAcknowledge(batch, builder, service);
+        await this.persistAndAcknowledge(batch, service);
         return;
       }
       const previousLsn = buffered.at(-1)?.batch.lsn ?? this.checkpoint?.lsn;
@@ -781,6 +821,30 @@ export class PostgresConnector {
     };
     service.on('error', (error) => {
       if (!reachedStoppingLsn) fail(error);
+    });
+    let idleLsn: string | null = null;
+    let heartbeatInFlight = false;
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    const sendHeartbeat = async (): Promise<void> => {
+      await this.runHeartbeatAction(getMetadataClient);
+      // A position between transactions is safe to confirm, which lets PostgreSQL drop WAL of other tables.
+      if (builder.inTransaction) return;
+      await flushBatch();
+      const durable = this.checkpoint?.lsn;
+      if (durable === undefined) return;
+      const heartbeat = builder.takeHeartbeat();
+      if (heartbeat === null) return;
+      const lsn = idleLsn !== null && compareLsns(idleLsn, durable) > 0 ? idleLsn : durable;
+      await this.persistAndAcknowledge({ records: [heartbeat], lsn }, service);
+    };
+    service.on('start', () => {
+      if (heartbeatTimer !== null || this.options.heartbeatIntervalMs === 0 || stopAtLsn !== undefined) return;
+      heartbeatTimer = setInterval(() => {
+        if (heartbeatInFlight || signal.aborted || service.isStop()) return;
+        heartbeatInFlight = true;
+        void trackCallback(sendHeartbeat).catch(() => undefined).finally(() => { heartbeatInFlight = false; });
+      }, this.options.heartbeatIntervalMs);
+      heartbeatTimer.unref?.();
     });
     service.on('data', (frameLsn: string, sourceMessage: unknown) => trackCallback(async () => {
       try {
@@ -813,7 +877,15 @@ export class PostgresConnector {
                     tableKeyColumns.set(identity, keys);
                     this.tableKeyColumns = tableKeyColumns;
                   }
-                  return { ...loaded, keyColumns: [...keys] };
+                  const described = { ...loaded, keyColumns: [...keys] };
+                  builder.describeRelation(described, await loadPostgresTableDescription(
+                    client,
+                    this.options,
+                    schema,
+                    table,
+                    loaded.columns.map((column) => column.typeOid),
+                  ));
+                  return described;
                 })();
                 decoderbufsRelations.set(identity, relation);
               }
@@ -827,10 +899,14 @@ export class PostgresConnector {
         if (message.tag === 'relation') {
           const relation = message;
           const client = await getMetadataClient();
-          const relationTypeMappings = await loadPostgresTypeMappings(
+          const description = await loadPostgresTableDescription(
             client,
+            this.options,
+            relation.schema,
+            relation.name,
             relation.columns.map((column) => column.typeOid),
           );
+          const relationTypeMappings = description.typeMappings;
           typeMappingsByRelation.set(JSON.stringify([relation.schema, relation.name]), relationTypeMappings);
           configureRelationTextParsers(
             relation,
@@ -849,6 +925,7 @@ export class PostgresConnector {
           );
           tableKeyColumns.set(JSON.stringify([relation.schema, relation.name]), keys);
           this.tableKeyColumns = tableKeyColumns;
+          builder.describeRelation(relation, description);
         }
         if (message.tag === 'insert' || message.tag === 'update' || message.tag === 'delete') {
           const relationIdentity = JSON.stringify([message.relation.schema, message.relation.name]);
@@ -860,6 +937,11 @@ export class PostgresConnector {
         }
         const action = builder.process(frameLsn, message);
         if (action === null) return;
+        if (isTransactionChunk(action)) {
+          await flushBatch();
+          await this.deliverChunk(action);
+          return;
+        }
         await acceptBatch(action);
         reportProgress(this.checkpoint?.lsn ?? checkpoint.lsn);
         if (stopAtLsn !== undefined && compareLsns(action.lsn, stopAtLsn) >= 0) {
@@ -878,6 +960,7 @@ export class PostgresConnector {
         void service.stop().catch(() => undefined);
         return;
       }
+      if (!builder.inTransaction) idleLsn = lsn;
       const durableLsn = this.checkpoint?.lsn;
       if (durableLsn === undefined) return;
       reportProgress(durableLsn);
@@ -908,6 +991,7 @@ export class PostgresConnector {
       if (batchTimer !== null) clearTimeout(batchTimer);
       if (this.streamingBatchFlush === flushFromSignal) this.streamingBatchFlush = null;
       if (statusUpdateTimer !== null) clearInterval(statusUpdateTimer);
+      if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
       stop.cleanup();
       await service.destroy().catch(() => undefined);
       await subscription?.catch(() => undefined);
@@ -915,6 +999,7 @@ export class PostgresConnector {
       await metadataClient.current?.end().catch(() => undefined);
       this.streamingReady = false;
       if (this.streamFailure === fail) this.streamFailure = null;
+      if (this.streamCallback === trackCallback) this.streamCallback = null;
       if (this.activeService === service) this.activeService = null;
     }
   }
@@ -965,7 +1050,6 @@ export class PostgresConnector {
 
   private async persistStreamingBatches(
     batches: readonly BufferedStreamingBatch[],
-    builder: PgoutputRecordBuilder,
     service: LogicalReplicationService,
   ): Promise<void> {
     const current = this.checkpoint;
@@ -989,7 +1073,6 @@ export class PostgresConnector {
     await this.offsetStore.save(checkpoint);
     this.checkpoint = checkpoint;
     this.lastSourceOffset = last.sourceOffset;
-    builder.acknowledgeCommitted(last.batch.lsn);
     if (this.options.lsnFlushMode !== 'manual') {
       await this.flushReplicationLsn(service, last.batch.lsn);
     }
@@ -997,7 +1080,6 @@ export class PostgresConnector {
 
   private async persistAndAcknowledge(
     batch: CommittedBatch,
-    builder: PgoutputRecordBuilder,
     service: LogicalReplicationService,
   ): Promise<void> {
     const current = this.checkpoint;
@@ -1005,18 +1087,55 @@ export class PostgresConnector {
     if (compareLsns(batch.lsn, current.lsn) < 0) {
       throw new SourceError(`PostgreSQL returned an older LSN ${batch.lsn} after ${current.lsn}`);
     }
-    if (batch.txId !== undefined) this.lastTransactionId = BigInt(batch.txId);
+    const chunksReady = await this.deliver(batch.records, batch.txId, () => this.sourceOffsetFor(batch.lsn, 'false'));
+    const checkpoint = { ...current, lsn: batch.lsn };
+    await this.offsetStore.save(checkpoint);
+    this.checkpoint = checkpoint;
+    this.lastSourceOffset = this.sourceOffsetFor(batch.lsn, 'false');
+    if (this.options.lsnFlushMode !== 'manual') {
+      await this.flushReplicationLsn(service, batch.lsn);
+    }
+    if (chunksReady) this.continueReadOnlySnapshot(BigInt(batch.txId!));
+  }
 
+  private async runHeartbeatAction(getClient: () => Promise<Client>): Promise<void> {
+    const query = this.options.heartbeatActionQuery;
+    if (query === null) return;
+    const client = await getClient();
+    try {
+      await client.query(query);
+    } catch (error) {
+      if (isRetryableReplicationError(error)) throw error;
+      this.log('warn', `PostgreSQL rejected the heartbeat action query (${describeError(error)})`);
+    }
+  }
+
+  /**
+   * Delivers part of a transaction that is still being read. The position stays at the last commit, so a restart
+   * before the transaction ends delivers it again from its first event.
+   */
+  private async deliverChunk(chunk: TransactionChunk): Promise<void> {
+    const current = this.checkpoint;
+    if (current === null) throw new SourceError('PostgreSQL connector has no checkpoint');
+    await this.deliver(chunk.records, chunk.txId, () => this.sourceOffsetFor(current.lsn, 'false'));
+  }
+
+  private async deliver(
+    records: readonly ChangeRecord[],
+    txId: number | undefined,
+    currentOffset: () => SourceOffset,
+  ): Promise<boolean> {
+    let chunksReady = false;
     const pending: ChangeRecord[] = [];
     const snapshotEvents: ChangeRecord[] = [];
     const flush = async (): Promise<void> => {
       if (pending.length === 0) return;
-      const records = pending.splice(0);
-      const sourceOffset = this.sourceOffsetFor(batch.lsn, 'false');
-      await this.sink.writeBatch(records, { sourceOffset });
+      const sourceOffset = currentOffset();
+      await this.sink.writeBatch(pending.splice(0), { sourceOffset });
       this.lastSourceOffset = sourceOffset;
     };
-    for (const record of batch.records) {
+    if (txId !== undefined) this.lastTransactionId = BigInt(txId);
+    for (const record of records) {
       if (!this.options.readOnly) this.deduplicateIncrementalWindow(record);
       const signal = this.signalFromRecord(record);
       if (signal === null) {
@@ -1025,7 +1144,7 @@ export class PostgresConnector {
         continue;
       }
       await flush();
-      await this.processSignal(signal.signal, undefined, this.sourceOffsetFor(batch.lsn, 'false'));
+      await this.processTableSignal(signal.signal, currentOffset());
       if (signal.emitRecord) {
         pending.push(record);
         if (this.options.readOnly) snapshotEvents.push(record);
@@ -1033,23 +1152,12 @@ export class PostgresConnector {
     }
     if (this.options.readOnly) {
       await this.incrementalSnapshotRun;
-      if (batch.txId !== undefined) {
-        await this.processReadOnlySnapshotTransaction(
-          BigInt(batch.txId),
-          snapshotEvents,
-          this.sourceOffsetFor(batch.lsn, 'false'),
-        );
+      if (txId !== undefined) {
+        chunksReady = await this.processReadOnlySnapshotTransaction(BigInt(txId), snapshotEvents, currentOffset());
       }
     }
     await flush();
-    const checkpoint = { ...current, lsn: batch.lsn };
-    await this.offsetStore.save(checkpoint);
-    this.checkpoint = checkpoint;
-    this.lastSourceOffset = this.sourceOffsetFor(batch.lsn, 'false');
-    builder.acknowledgeCommitted(batch.lsn);
-    if (this.options.lsnFlushMode !== 'manual') {
-      await this.flushReplicationLsn(service, batch.lsn);
-    }
+    return chunksReady;
   }
 
   private async flushReplicationLsn(
@@ -1102,7 +1210,7 @@ export class PostgresConnector {
       !this.options.signalDataCollections.some((collection) => collection.schema === schema && collection.table === table)) {
       return null;
     }
-    const emitRecord = createPostgresTableMatcher(this.options.tableIncludeList, this.options.tableExcludeList)(schema, table);
+    const emitRecord = createPostgresTableMatcher(this.options)(schema, table);
     const operation = value.op;
     const row = operation === 'd'
       ? isRecord(value.before) ? value.before : null
@@ -1130,13 +1238,27 @@ export class PostgresConnector {
     };
   }
 
+  /** Anyone who can write a signal row could stop the capture if mistakes in it were errors. */
+  private async processTableSignal(signal: DebeziumSignal, sourceOffset: SourceOffset): Promise<void> {
+    const command = parseStandardSignalCommand(signal) ?? undefined;
+    if (command?.action === 'snapshot-window-open' || command?.action === 'snapshot-window-close') {
+      await this.processSignal(signal, command, sourceOffset);
+      return;
+    }
+    try {
+      await this.processSignal(signal, command, sourceOffset);
+    } catch (error) {
+      warnIgnoredSignal(signal, error);
+    }
+  }
+
   private async processSignal(
     signal: DebeziumSignal,
     command?: StandardSignalCommand,
     sourceOffset: SourceOffset | null = this.lastSourceOffset,
   ): Promise<void> {
     const parsed = command ?? parseStandardSignalCommand(signal) ?? undefined;
-    if (parsed === undefined) return;
+    if (parsed === undefined) return rejectUnreadableSignal(signal);
     if (parsed.action === 'execute-snapshot') {
       if (parsed.type !== 'INCREMENTAL') {
         throw new SourceError('PostgreSQL signal snapshots support type=INCREMENTAL');
@@ -1158,6 +1280,7 @@ export class PostgresConnector {
       return;
     }
     if (parsed.action === 'stop-snapshot') {
+      for (const pattern of parsed.dataCollections ?? []) compileSnapshotPattern(pattern);
       this.incrementalContext.requestSnapshotStop(parsed.dataCollections);
       if (this.incrementalSnapshotRun === null) this.applySnapshotStopRequests();
       return;
@@ -1210,6 +1333,8 @@ export class PostgresConnector {
       ...createPgClientConfig(this.options.connection),
       types: createPostgresSnapshotTypeOverrides(),
     });
+    // A connection lost while the chunk waits for the stream also fails the next query.
+    client.on('error', () => undefined);
     this.incrementalSnapshotConnection = client;
     try {
       await client.connect();
@@ -1218,113 +1343,27 @@ export class PostgresConnector {
         this.lastTransactionId = await readCurrentPostgresTransactionId(client) ?? this.lastTransactionId;
         this.readOnlySnapshotPrepared = true;
       }
+      let definitionReloaded = false;
       while (!signal.aborted && !this.closed && this.incrementalContext.snapshotRunning &&
-        !this.incrementalContext.snapshotPaused) {
+        !this.incrementalContext.snapshotPaused && this.readOnlySnapshotWindow === null) {
         const current = this.incrementalContext.currentDataCollection;
         if (current === null) break;
-        const identifier = parsePostgresTableIdentifier(current.identifier);
-        const table = await loadIncrementalSnapshotTable(client, this.options, identifier.schema, identifier.table);
-        if (table === null) throw new SourceError(`PostgreSQL incremental snapshot table '${current.identifier}' is not in the publication`);
-        const publishedColumns = table.snapshotColumns ?? table.attnames ?? [];
-        const knownKeys = this.tableKeyColumns.get(JSON.stringify([identifier.schema, identifier.table]));
-        const primaryKeyColumns = knownKeys === undefined || knownKeys.length === 0
-          ? await loadTableKeyColumns(client, identifier.schema, identifier.table, publishedColumns)
-          : knownKeys;
-        const keyColumns = resolvePostgresIncrementalKeyColumns(
-          primaryKeyColumns,
-          publishedColumns,
-          current.surrogateKey,
-          current.identifier,
-        );
-        const chunkId = this.incrementalContext.startNewChunk();
-        const readOnlyLow = this.options.readOnly ? await readCurrentPostgresSnapshot(client) : null;
-        let maximumKey = this.incrementalContext.maximumKey;
-        if (maximumKey === null) {
-          maximumKey = await readIncrementalSnapshotMaximumKey(client, table, keyColumns, current.additionalCondition);
-          if (maximumKey === null) {
-            this.completeCurrentSnapshotCollection(current.identifier);
-            continue;
-          }
-          this.incrementalContext.setMaximumKey(maximumKey);
-        }
-        this.incrementalWindowCollection = formatPostgresTableIdentifier(identifier.schema, identifier.table);
-        this.incrementalWindowTable = table;
-        this.incrementalWindowKeyColumns = keyColumns;
-        this.incrementalWindow.clear();
-        this.incrementalChangedKeys.clear();
-
-        if (!this.options.readOnly) {
-          await this.emitSnapshotWatermark(`${chunkId}-open`, 'snapshot-window-open', current, client, signal);
+        try {
+          await this.readIncrementalSnapshotChunk(client, current, signal);
+        } catch (error) {
           if (signal.aborted || this.closed) return;
-        }
-        const timestamp = processingTimestamp();
-        const snapshotSource: PostgresSourceMetadata = {
-          version: '0.1.0',
-          connector: 'postgresql',
-          name: this.options.topicPrefix,
-          ts_ms: timestamp.ts_ms,
-          ts_us: timestamp.ts_us,
-          ts_ns: timestamp.ts_ns,
-          snapshot: 'incremental',
-          db: this.options.connection.database,
-          sequence: null,
-          schema: identifier.schema,
-          table: identifier.table,
-          txId: null,
-          lsn: null,
-          xmin: null,
-          origin: null,
-          origin_lsn: null,
-        };
-        const page = await readIncrementalSnapshotPage(
-          client,
-          this.options,
-          table,
-          keyColumns,
-          current.additionalCondition,
-          this.incrementalContext.chunkEnd,
-          maximumKey,
-          snapshotSource,
-          createPostgresColumnMatcher(this.options.columnIncludeList, this.options.columnExcludeList),
-        );
-        for (let index = 0; index < page.rows.length; index++) {
-          const row = page.rows[index]!;
-          const databaseKey = page.keys[index]!;
-          const key = keyColumns.map((column) => lookupPostgresRowValue(row, column));
-          if (key.some((value) => value === undefined || value === null)) {
-            throw new SourceError(`PostgreSQL incremental snapshot row from '${current.identifier}' is missing a key value`);
-          }
-          const keyId = serializePostgresSnapshotKey(key);
-          if (!this.incrementalChangedKeys.has(keyId)) {
-            this.incrementalWindow.set(keyId, { row, key: databaseKey, record: page.records[index]! });
-          }
-        }
-        const lastKey = page.keys.at(-1) ?? null;
-        this.incrementalContext.nextChunkPosition(lastKey);
-        if (this.options.readOnly) {
-          if (page.rows.length === 0) {
-            this.completeCurrentSnapshotCollection(current.identifier);
+          this.clearIncrementalWindow();
+          const state = postgresSqlState(error);
+          if ((state === '42P01' || state === '42703') && !definitionReloaded) {
+            // The table or a column was dropped after its definition was read, which the next attempt finds out.
+            definitionReloaded = true;
             continue;
           }
-          const high = await readCurrentPostgresSnapshot(client);
-          this.readOnlySnapshotWindow = {
-            chunkId,
-            low: readOnlyLow!,
-            high,
-            collectionIdentifier: current.identifier,
-            lastChunk: page.rows.length < this.options.incrementalSnapshotChunkSize ||
-              lastKey !== null && serializePostgresSnapshotKey(lastKey) === serializePostgresSnapshotKey(maximumKey),
-          };
-          return;
+          if (!this.incrementalContext.beforeFirstRow || isRetryableReplicationError(error)) throw error;
+          warnSkippedSnapshot(current.identifier, error);
+          this.completeSnapshotCollection(current);
         }
-        await this.emitSnapshotWatermark(`${chunkId}-close`, 'snapshot-window-close', current, client, signal);
-        if (signal.aborted || this.closed) return;
-        this.applySnapshotStopRequests();
-        if (this.incrementalContext.currentDataCollection?.identifier !== current.identifier) continue;
-        if (page.rows.length < this.options.incrementalSnapshotChunkSize ||
-          lastKey !== null && serializePostgresSnapshotKey(lastKey) === serializePostgresSnapshotKey(maximumKey)) {
-          this.completeCurrentSnapshotCollection(current.identifier);
-        }
+        definitionReloaded = false;
       }
       if (!this.incrementalContext.snapshotRunning) this.incrementalContext.unsetCorrelationId();
     } finally {
@@ -1333,10 +1372,128 @@ export class PostgresConnector {
     }
   }
 
+  /** Reads one chunk and waits until the stream has passed it. In read-only mode the stream finishes the chunk later. */
+  private async readIncrementalSnapshotChunk(
+    client: Client,
+    current: IncrementalSnapshotDataCollection<string>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const identifier = parsePostgresTableIdentifier(current.identifier);
+    const prepared = await this.prepareIncrementalSnapshotChunk(client, current, identifier);
+    if (prepared === null) {
+      this.completeSnapshotCollection(current);
+      return;
+    }
+    const { table, keyColumns, chunkId, readOnlyLow, maximumKey } = prepared;
+    this.incrementalWindowCollection = formatPostgresTableIdentifier(identifier.schema, identifier.table);
+    this.incrementalWindowTable = table;
+    this.incrementalWindowKeyColumns = keyColumns;
+    this.incrementalWindow.clear();
+    this.incrementalChangedKeys.clear();
+
+    if (!this.options.readOnly) {
+      await this.emitSnapshotWatermark(`${chunkId}-open`, 'snapshot-window-open', current, client, signal);
+      if (signal.aborted || this.closed) return;
+    }
+    const timestamp = processingTimestamp();
+    const snapshotSource: PostgresSourceMetadata = {
+      version: DEBEZIUM_VERSION,
+      connector: 'postgresql',
+      name: this.options.topicPrefix,
+      ts_ms: timestamp.ts_ms,
+      ts_us: timestamp.ts_us,
+      ts_ns: timestamp.ts_ns,
+      snapshot: 'incremental',
+      db: this.options.connection.database,
+      sequence: null,
+      schema: identifier.schema,
+      table: identifier.table,
+      txId: null,
+      lsn: null,
+      xmin: null,
+      origin: null,
+      origin_lsn: null,
+    };
+    const page = await readIncrementalSnapshotPage(
+      client,
+      this.options,
+      table,
+      keyColumns,
+      current.additionalCondition,
+      this.incrementalContext.chunkEnd,
+      maximumKey,
+      snapshotSource,
+      createPostgresColumnMatcher(this.options.columnIncludeList, this.options.columnExcludeList),
+    );
+    for (let index = 0; index < page.rows.length; index++) {
+      const row = page.rows[index]!;
+      const databaseKey = page.keys[index]!;
+      const key = keyColumns.map((column) => lookupPostgresRowValue(row, column));
+      if (key.some((value) => value === undefined || value === null)) {
+        throw new SourceError(`PostgreSQL incremental snapshot row from '${current.identifier}' is missing a key value`);
+      }
+      const keyId = serializePostgresSnapshotKey(key);
+      if (!this.incrementalChangedKeys.has(keyId)) {
+        this.incrementalWindow.set(keyId, { row, key: databaseKey, record: page.records[index]! });
+      }
+    }
+    const lastKey = page.keys.at(-1) ?? null;
+    const lastChunk = page.rows.length < this.options.incrementalSnapshotChunkSize ||
+      lastKey !== null && serializePostgresSnapshotKey(lastKey) === serializePostgresSnapshotKey(maximumKey);
+    // The position moves only after the last query of the chunk, so that a lost connection reads the chunk again.
+    if (this.options.readOnly) {
+      if (page.rows.length === 0) {
+        this.completeSnapshotCollection(current);
+        return;
+      }
+      const high = await readCurrentPostgresSnapshot(client);
+      this.incrementalContext.nextChunkPosition(lastKey);
+      this.readOnlySnapshotWindow = { chunkId, low: readOnlyLow!, high, collection: current, lastChunk };
+      return;
+    }
+    await this.emitSnapshotWatermark(`${chunkId}-close`, 'snapshot-window-close', current, client, signal);
+    if (signal.aborted || this.closed) return;
+    this.applySnapshotStopRequests();
+    if (this.incrementalContext.currentDataCollection !== current) return;
+    this.incrementalContext.nextChunkPosition(lastKey);
+    if (lastChunk) this.completeSnapshotCollection(current);
+  }
+
+  /** Reads what a chunk needs before its first row. Resolves to null when the table has no rows left to read. */
+  private async prepareIncrementalSnapshotChunk(
+    client: Client,
+    current: IncrementalSnapshotDataCollection<string>,
+    identifier: { readonly schema: string; readonly table: string },
+  ) {
+    const table = await loadIncrementalSnapshotTable(client, this.options, identifier.schema, identifier.table);
+    if (table === null) {
+      warnSkippedSnapshot(current.identifier, 'the table is not in the publication');
+      return null;
+    }
+    const publishedColumns = table.snapshotColumns ?? table.attnames ?? [];
+    const knownKeys = this.tableKeyColumns.get(JSON.stringify([identifier.schema, identifier.table]));
+    const primaryKeyColumns = knownKeys === undefined || knownKeys.length === 0
+      ? await loadTableKeyColumns(client, identifier.schema, identifier.table, publishedColumns)
+      : knownKeys;
+    const keyColumns = resolvePostgresIncrementalKeyColumns(
+      primaryKeyColumns,
+      publishedColumns,
+      current.surrogateKey,
+      current.identifier,
+    );
+    const chunkId = this.incrementalContext.startNewChunk();
+    const readOnlyLow = this.options.readOnly ? await readCurrentPostgresSnapshot(client) : null;
+    const maximumKey = this.incrementalContext.maximumKey ??
+      await readIncrementalSnapshotMaximumKey(client, table, keyColumns, current.additionalCondition);
+    if (maximumKey === null) return null;
+    this.incrementalContext.setMaximumKey(maximumKey);
+    return { table, keyColumns, chunkId, readOnlyLow, maximumKey };
+  }
+
   private async emitSnapshotWatermark(
     id: string,
     type: 'snapshot-window-open' | 'snapshot-window-close',
-    current: NonNullable<IncrementalSnapshotContext<string>['currentDataCollection']>,
+    current: IncrementalSnapshotDataCollection<string>,
     client: Client,
     signal: AbortSignal,
   ): Promise<void> {
@@ -1366,7 +1523,7 @@ export class PostgresConnector {
 
   private snapshotWatermarkData(
     type: 'snapshot-window-open' | 'snapshot-window-close',
-    current: NonNullable<IncrementalSnapshotContext<string>['currentDataCollection']>,
+    current: IncrementalSnapshotDataCollection<string>,
   ): string {
     if (type === 'snapshot-window-open') {
       const metadata: Record<string, string> = { openWindowTimestamp: new Date().toISOString() };
@@ -1416,22 +1573,27 @@ export class PostgresConnector {
         this.incrementalWindow.delete(keyId);
       }
     }
+    this.clearIncrementalWindow();
+    this.watermarkWaiters.get(id)?.();
+  }
+
+  private clearIncrementalWindow(): void {
     this.incrementalWindow.clear();
     this.incrementalChangedKeys.clear();
     this.incrementalWindowCollection = null;
     this.incrementalWindowTable = null;
     this.incrementalWindowKeyColumns = Object.freeze([]);
     this.incrementalWindowSignalMetadata = null;
-    this.watermarkWaiters.get(id)?.();
   }
 
+  /** Resolves to true when chunks can be read without waiting for another transaction. */
   private async processReadOnlySnapshotTransaction(
     transactionId: bigint,
     records: readonly ChangeRecord[],
     sourceOffset: SourceOffset | null,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const window = this.readOnlySnapshotWindow;
-    if (window === null || this.incrementalContext.currentChunkId !== window.chunkId) return;
+    if (window === null || this.incrementalContext.currentChunkId !== window.chunkId) return false;
     const isPastLowWatermark = transactionId >= window.low.xmin;
     if (!this.incrementalContext.deduplicationNeeded && isPastLowWatermark) {
       this.incrementalContext.openWindow(window.chunkId);
@@ -1440,23 +1602,16 @@ export class PostgresConnector {
     const closeAt = window.high.xmax > window.low.xmax ? window.high.xmax : window.low.xmax;
     if (transactionId >= closeAt) {
       await this.finishReadOnlySnapshotChunk(window, sourceOffset);
-      return;
+      return false;
     }
 
     if (!this.incrementalContext.deduplicationNeeded && !isPastLowWatermark) {
       await this.finishReadOnlySnapshotChunk(window, sourceOffset);
-      await this.incrementalSnapshotRun;
-      const nextWindow = this.readOnlySnapshotWindow;
-      if (nextWindow !== null && transactionId <= nextWindow.high.xmin) {
-        await this.readReadOnlySnapshotUntilWatermarkChange(transactionId, sourceOffset);
-      }
-      return;
+      return true;
     }
 
     for (const record of records) this.deduplicateIncrementalWindow(record);
-    if (transactionId <= window.high.xmin) {
-      await this.readReadOnlySnapshotUntilWatermarkChange(transactionId, sourceOffset);
-    }
+    return transactionId <= window.high.xmin;
   }
 
   private async finishReadOnlySnapshotChunk(
@@ -1468,36 +1623,43 @@ export class PostgresConnector {
     await this.processSnapshotWindowClose(window.chunkId, baseOffset);
     this.readOnlySnapshotWindow = null;
     this.applySnapshotStopRequests();
-    if (window.lastChunk && this.incrementalContext.currentDataCollection?.identifier === window.collectionIdentifier) {
-      this.completeCurrentSnapshotCollection(window.collectionIdentifier);
-    }
+    if (window.lastChunk) this.completeSnapshotCollection(window.collection);
     this.startPendingIncrementalSnapshot();
   }
 
-  private async readReadOnlySnapshotUntilWatermarkChange(
-    transactionId: bigint,
-    sourceOffset: SourceOffset | null,
-  ): Promise<void> {
-    let previous = this.readOnlySnapshotWindow;
-    while (previous !== null && this.incrementalContext.snapshotRunning &&
-      transactionId <= previous.high.xmin && !this.taskSignal?.aborted && !this.closed) {
-      await this.finishReadOnlySnapshotChunk(previous, sourceOffset);
+  /** Finishes chunks while no transaction is assigned that the stream has yet to deliver. */
+  private continueReadOnlySnapshot(transactionId: bigint): void {
+    if (this.readOnlySnapshotQueued || this.streamCallback === null) return;
+    this.readOnlySnapshotQueued = true;
+    let more = false;
+    // Each chunk is a callback of its own, so changes and signals that arrive meanwhile do not wait for the whole table.
+    void this.streamCallback(async () => {
+      await this.incrementalSnapshotRun;
+      const window = this.readOnlySnapshotWindow;
+      if (window === null || !this.incrementalContext.snapshotRunning || transactionId !== this.lastTransactionId ||
+        transactionId > window.high.xmin || this.taskSignal?.aborted || this.closed) return;
+      await this.finishReadOnlySnapshotChunk(window, null);
+      if (this.checkpoint !== null) await this.offsetStore.save(this.checkpoint);
       await this.incrementalSnapshotRun;
       const next = this.readOnlySnapshotWindow;
-      if (next === null || !samePostgresSnapshot(previous.low, next.low) ||
-        !samePostgresSnapshot(previous.high, next.high)) return;
-      previous = next;
-    }
+      more = next !== null && samePostgresSnapshot(window.low, next.low) && samePostgresSnapshot(window.high, next.high);
+    }).catch(() => undefined).finally(() => {
+      this.readOnlySnapshotQueued = false;
+      if (more) this.continueReadOnlySnapshot(transactionId);
+    });
   }
 
   private async advanceReadOnlySnapshotOnHeartbeat(): Promise<void> {
     if (!this.options.readOnly || !this.incrementalContext.snapshotRunning ||
       this.lastTransactionId === null || this.taskSignal?.aborted || this.closed) return;
     await this.incrementalSnapshotRun;
-    if (this.readOnlySnapshotWindow === null) return;
+    const window = this.readOnlySnapshotWindow;
+    if (window === null) return;
     const offset = this.lastSourceOffset ??
       (this.checkpoint === null ? null : this.sourceOffsetFor(this.checkpoint.lsn, 'false'));
-    await this.processReadOnlySnapshotTransaction(this.lastTransactionId, [], offset);
+    const chunksReady = await this.processReadOnlySnapshotTransaction(this.lastTransactionId, [], offset);
+    if (this.readOnlySnapshotWindow !== window && this.checkpoint !== null) await this.offsetStore.save(this.checkpoint);
+    if (chunksReady) this.continueReadOnlySnapshot(this.lastTransactionId);
   }
 
   private deduplicateIncrementalWindow(record: ChangeRecord): void {
@@ -1518,14 +1680,8 @@ export class PostgresConnector {
   }
 
   private expandSnapshotCollections(patterns: readonly string[]): readonly string[] {
-    const matches = patterns.map((pattern) => {
-      try {
-        return new RegExp(`^(?:${pattern})$`, 'i');
-      } catch (error) {
-        throw new SourceError(`Invalid PostgreSQL incremental snapshot data-collection pattern '${pattern}'`, { cause: error });
-      }
-    });
-    const included = createPostgresTableMatcher(this.options.tableIncludeList, this.options.tableExcludeList);
+    const matches = patterns.map(compileSnapshotPattern);
+    const included = createPostgresTableMatcher(this.options);
     const result: string[] = [];
     for (const identity of this.tableKeyColumns.keys()) {
       const [schema, table] = JSON.parse(identity) as [string, string];
@@ -1536,34 +1692,29 @@ export class PostgresConnector {
   }
 
   private applySnapshotStopRequests(): void {
-    for (const pattern of this.incrementalContext.getDataCollectionsToStop()) {
-      let matches: RegExp;
-      try {
-        matches = new RegExp(`^(?:${pattern})$`, 'i');
-      } catch (error) {
-        throw new SourceError(`Invalid PostgreSQL incremental snapshot stop pattern '${pattern}'`, { cause: error });
-      }
-      for (const collection of this.incrementalContext.getDataCollections()) {
-        if (matches.test(collection.identifier)) {
-          this.incrementalContext.removeDataCollectionFromSnapshot(collection.identifier);
-        }
-      }
+    this.incrementalContext.applySnapshotStops();
+    const window = this.readOnlySnapshotWindow;
+    if (window !== null && this.incrementalContext.currentDataCollection !== window.collection) {
+      // No transaction would close the window of a stopped table, and an open window keeps the next table from starting.
+      this.readOnlySnapshotWindow = null;
+      this.clearIncrementalWindow();
+      this.startPendingIncrementalSnapshot();
     }
-    if (!this.incrementalContext.snapshotRunning) {
-      this.incrementalContext.unsetCorrelationId();
-      this.readOnlySnapshotPrepared = false;
-    }
+    this.finishSnapshotIfDone();
   }
 
-  private completeCurrentSnapshotCollection(identifier: string): void {
+  private completeSnapshotCollection(
+    collection: IncrementalSnapshotDataCollection<string>,
+  ): void {
     this.applySnapshotStopRequests();
-    if (this.incrementalContext.currentDataCollection?.identifier === identifier) {
-      this.incrementalContext.nextDataCollection();
-    }
-    if (!this.incrementalContext.snapshotRunning) {
-      this.incrementalContext.unsetCorrelationId();
-      this.readOnlySnapshotPrepared = false;
-    }
+    if (this.incrementalContext.currentDataCollection === collection) this.incrementalContext.nextDataCollection();
+    this.finishSnapshotIfDone();
+  }
+
+  private finishSnapshotIfDone(): void {
+    if (this.incrementalContext.snapshotRunning) return;
+    this.incrementalContext.unsetCorrelationId();
+    this.readOnlySnapshotPrepared = false;
   }
 
   private makeCheckpoint(lsn: string, snapshotCompleted: boolean): Checkpoint {
@@ -1959,6 +2110,10 @@ function sameIdentity(left: Checkpoint['identity'], right: Checkpoint['identity'
     left.topicPrefix === right.topicPrefix &&
     (left.snapshotIsolationMode ?? 'repeatable-read') === right.snapshotIsolationMode &&
     (left.readOnly ?? false) === right.readOnly &&
+    JSON.stringify(left.schemaIncludeList ?? []) === JSON.stringify(right.schemaIncludeList ?? []) &&
+    JSON.stringify(left.schemaExcludeList ?? []) === JSON.stringify(right.schemaExcludeList ?? []) &&
+    left.messageKeyColumns === right.messageKeyColumns &&
+    JSON.stringify(left.skippedOperations ?? []) === JSON.stringify(right.skippedOperations ?? []) &&
     JSON.stringify(left.tableIncludeList ?? []) === JSON.stringify(right.tableIncludeList) &&
     JSON.stringify(left.tableExcludeList ?? []) === JSON.stringify(right.tableExcludeList) &&
     JSON.stringify(left.snapshotIncludeCollectionList ?? []) ===
@@ -1986,6 +2141,14 @@ function sameIdentity(left: Checkpoint['identity'], right: Checkpoint['identity'
     (left.sinkIdentity ?? null) === right.sinkIdentity;
 }
 
+function compileSnapshotPattern(pattern: string): RegExp {
+  try {
+    return new RegExp(`^(?:${pattern})$`, 'i');
+  } catch (error) {
+    throw new SourceError(`Invalid PostgreSQL incremental snapshot data-collection pattern '${pattern}'`, { cause: error });
+  }
+}
+
 function isRetryableReplicationError(error: unknown): boolean {
   if (hasNonRetryableConnectionErrorCode(error)) return false;
   const sqlState = postgresSqlState(error);
@@ -2006,14 +2169,23 @@ function isRetryableSourceError(error: unknown): boolean {
   return hasTransientNetworkErrorCode(error.cause) || hasRetryableDisconnectMessage(error.cause);
 }
 
+/** Errors that pg and pg-logical-replication raise for a lost connection without setting a code. */
+const RETRYABLE_DISCONNECT_MESSAGES = new Set([
+  'Connection terminated',
+  'Connection terminated unexpectedly',
+  'Connection terminated due to connection timeout',
+  'Client has encountered a connection error and is not queryable',
+  'Client was closed and is not queryable',
+  'timeout expired',
+  'PostgreSQL replication stream ended unexpectedly',
+]);
+
 function hasRetryableDisconnectMessage(error: unknown): boolean {
   const seen = new Set<Error>();
   let current = error;
   while (current instanceof Error && !seen.has(current)) {
     seen.add(current);
-    if (current.message === 'Connection terminated unexpectedly' ||
-      current.message === 'timeout expired' ||
-      current.message === 'PostgreSQL replication stream ended unexpectedly') return true;
+    if (RETRYABLE_DISCONNECT_MESSAGES.has(current.message)) return true;
     current = current.cause;
   }
   return false;
@@ -2021,7 +2193,8 @@ function hasRetryableDisconnectMessage(error: unknown): boolean {
 
 function isRetryablePostgresSqlState(sqlState: string): boolean {
   if (sqlState.startsWith('08')) return sqlState !== '08P01';
-  return ['40001', '40P01', '57P01', '57P02', '57P03', '57P05', '53300'].includes(sqlState);
+  // 55006 means another connection, often a dying predecessor of this one, still holds the replication slot.
+  return ['40001', '40P01', '55006', '57P01', '57P02', '57P03', '57P05', '53300'].includes(sqlState);
 }
 
 const TRANSIENT_NETWORK_ERROR_CODES = new Set([
@@ -2067,13 +2240,16 @@ function hasNonRetryableConnectionErrorCode(error: unknown): boolean {
   return false;
 }
 
+/** SQLSTATE classes start with a digit or one of these pairs, which keeps Node codes such as EPIPE out. */
+const SQL_STATE_PATTERN = /^(?:\d[0-9A-Z]|F0|HV|P0|XX)[0-9A-Z]{3}$/i;
+
 function postgresSqlState(error: unknown): string | null {
   const seen = new Set<Error>();
   let current = error;
   while (current instanceof Error && !seen.has(current)) {
     seen.add(current);
     const code = 'code' in current ? current.code : undefined;
-    if (typeof code === 'string' && /^[0-9A-Z]{5}$/i.test(code)) return code.toUpperCase();
+    if (typeof code === 'string' && SQL_STATE_PATTERN.test(code)) return code.toUpperCase();
     current = current.cause;
   }
   return null;

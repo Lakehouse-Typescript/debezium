@@ -9,7 +9,8 @@ import {
   type ProducerConfig,
 } from 'kafkajs';
 import { ConnectDataError } from './data.js';
-import { JsonConverter } from './converter.js';
+import { fetchTopicOffsets } from './kafka-topic.js';
+import { connectJsonInteger, JsonConverter } from './converter.js';
 
 const DEFAULT_STATUS_TOPIC = 'connect-statuses';
 const DEFAULT_STATUS_PARTITIONS = 5;
@@ -266,7 +267,7 @@ export class KafkaJsConnectStatusBackingStore {
         }],
       });
     }
-    const partitions = await this.admin.fetchTopicOffsets(this.topic);
+    const partitions = await fetchTopicOffsets(this.admin, this.topic);
     if (partitions.length < 1 || new Set(partitions.map((entry) => entry.partition)).size !== partitions.length) {
       throw new ConnectDataError(`Kafka status topic ${this.topic} must have at least one valid partition`);
     }
@@ -648,9 +649,9 @@ function parseStatus(
   if (!isRecord(value)) return null;
   const state = value['state'];
   const workerId = value['worker_id'];
-  const generation = value['generation'];
+  const generation = connectJsonInteger(value['generation']);
   if (typeof state !== 'string' || !['UNASSIGNED', 'RUNNING', 'PAUSED', 'FAILED', 'DESTROYED', 'RESTARTING', 'STOPPED'].includes(state) ||
-    typeof workerId !== 'string' || !Number.isSafeInteger(generation) || (generation as number) < 0) {
+    typeof workerId !== 'string' || generation === null) {
     return null;
   }
   const trace = value['trace'];
@@ -661,7 +662,7 @@ function parseStatus(
     connector,
     state: state as ConnectStatusState,
     workerId,
-    generation: generation as number,
+    generation,
     ...(typeof trace === 'string' ? { trace } : {}),
     ...(typeof version === 'string' ? { version } : {}),
   };
@@ -669,14 +670,15 @@ function parseStatus(
 }
 
 function parseTopicStatus(value: unknown): ConnectTopicStatus | null {
-  if (!isRecord(value) || typeof value['topic'] !== 'string' || typeof value['connector'] !== 'string' ||
-    !Number.isSafeInteger(value['task']) || (value['task'] as number) < 0 ||
-    !Number.isSafeInteger(value['discoverTimestamp']) || (value['discoverTimestamp'] as number) < 0) return null;
+  if (!isRecord(value) || typeof value['topic'] !== 'string' || typeof value['connector'] !== 'string') return null;
+  const task = connectJsonInteger(value['task']);
+  const discoverTimestamp = connectJsonInteger(value['discoverTimestamp']);
+  if (task === null || discoverTimestamp === null) return null;
   return Object.freeze({
     topic: value['topic'],
     connector: value['connector'],
-    task: value['task'] as number,
-    discoverTimestamp: value['discoverTimestamp'] as number,
+    task,
+    discoverTimestamp,
   });
 }
 

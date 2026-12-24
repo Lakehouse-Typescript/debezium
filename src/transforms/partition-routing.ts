@@ -1,6 +1,7 @@
 import { ConnectDataError, Schema, Struct } from '../connect/data.js';
 import type { ConnectRecord } from '../connect/record.js';
 import type { Transformation } from '../connect/transforms.js';
+import { unscaledDecimal } from '../jdbc/values.js';
 import { Envelope, EnvelopeFieldName, Operation } from '../connect/envelope.js';
 
 type HashFunction = 'java' | 'murmur';
@@ -116,7 +117,8 @@ function resolveField(
     }
     const field = current.schema.field(name);
     if (field === undefined) return null;
-    const value: unknown = current.get<unknown>(name);
+    const stored: unknown = current.get<unknown>(name);
+    const value: unknown = stored === null && field.schema.hasDefaultValue ? field.schema.defaultValue : stored;
     result = { schema: field.schema, value };
     if (index < segments.length - 1) {
       if (!(value instanceof Struct)) return null;
@@ -127,6 +129,11 @@ function resolveField(
 }
 
 function javaHash(value: unknown, schema: Schema): number {
+  // Java holds these logical types as BigDecimal and java.util.Date.
+  if (schema.name === 'org.apache.kafka.connect.data.Decimal' && value instanceof Uint8Array) {
+    return (31 * bigIntegerHash(unscaledDecimal(value)) + Number(schema.parameters['scale'] ?? 0)) | 0;
+  }
+  if (schema.name === 'org.apache.kafka.connect.data.Date') return javaLongHash(BigInt(Number(value)) * 86_400_000n);
   if (typeof value === 'string') return javaStringHash(value);
   if (typeof value === 'boolean') return value ? 1231 : 1237;
   if (schema.type === 'int64' || typeof value === 'bigint') return javaLongHash(toBigInt(value));
@@ -135,7 +142,7 @@ function javaHash(value: unknown, schema: Schema): number {
   }
   if (schema.type === 'float32') return float32Hash(Number(value));
   if (schema.type === 'float64') return float64Hash(Number(value));
-  if (value instanceof Uint8Array) return byteArrayHash(value);
+  if (value instanceof Uint8Array) return byteBufferHash(value);
   if (Array.isArray(value)) {
     let result = 1;
     for (const member of value) result = (31 * result + (member === null ? 0 : javaHash(member, schema.valueSchema ?? Schema.STRING_SCHEMA))) | 0;
@@ -164,7 +171,6 @@ function javaHash(value: unknown, schema: Schema): number {
 
 function murmurHash(value: unknown, schema: Schema): number {
   if (typeof value === 'string') return murmurHashBytes(javaUtf8(value));
-  if (value instanceof Uint8Array) return murmurHashBytes(value, true);
   return murmurHashInt(javaHash(value, schema));
 }
 
@@ -296,10 +302,21 @@ function float64Hash(value: number): number {
   return Number(BigInt.asIntN(32, ((bits >> 32n) ^ bits) & 0xffff_ffffn));
 }
 
-function byteArrayHash(value: Uint8Array): number {
+function byteBufferHash(value: Uint8Array): number {
   let result = 1;
-  for (const byte of value) result = (31 * result + (byte > 127 ? byte - 256 : byte)) | 0;
+  for (let index = value.length - 1; index >= 0; index--) {
+    const byte = value[index]!;
+    result = (31 * result + (byte > 127 ? byte - 256 : byte)) | 0;
+  }
   return result;
+}
+
+function bigIntegerHash(value: bigint): number {
+  let magnitude = value < 0n ? -value : value;
+  const words: number[] = [];
+  for (; magnitude > 0n; magnitude >>= 32n) words.unshift(Number(magnitude & 0xffff_ffffn));
+  const result = words.reduce((hash, word) => (Math.imul(31, hash) + word) | 0, 0);
+  return value < 0n ? -result | 0 : result;
 }
 
 function toBigInt(value: unknown): bigint {

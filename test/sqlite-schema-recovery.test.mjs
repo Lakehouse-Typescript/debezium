@@ -150,3 +150,101 @@ test('recreated tables clear their previous state before snapshotting', { timeou
     await f.close();
   }
 });
+
+async function capture(f, received, options, body) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error('timed out')), 8000);
+  const running = f.worker({ async writeBatch(records) { received.push(...records); } }, options).run({ signal: controller.signal });
+  void running.catch((error) => controller.abort(error));
+  try {
+    await body(controller.signal);
+  } finally {
+    clearTimeout(timeout);
+    if (!controller.signal.aborted) controller.abort();
+    await running;
+  }
+}
+
+const plain = (struct) => struct === null ? null : Object.fromEntries(struct.schema.fields.map(({ name }) => [name, struct.get(name)]));
+const rows = (records) => records.filter((record) => record.topic === 'app.items');
+
+test('SQLite key changes end the old row and start a new one', { timeout: 10000 }, async () => {
+  const f = await fixture();
+  const received = [];
+  try {
+    await capture(f, received, {}, async (signal) => {
+      await until(() => rows(received).length === 1, signal);
+      f.database.exec("UPDATE items SET id = 7 WHERE id = 1; UPDATE items SET name = 'seven' WHERE id = 7");
+      await until(() => rows(received).length === 5, signal);
+    });
+    assert.deepEqual(rows(received).slice(1).map((record) => [record.value?.get('op') ?? 'tombstone', plain(record.key), record.headers.map(({ key, value }) => [key, plain(value)])]), [
+      ['d', { id: 1n }, [['__debezium.newkey', { id: 7n }]]],
+      ['tombstone', { id: 1n }, [['__debezium.newkey', { id: 7n }]]],
+      ['c', { id: 7n }, [['__debezium.oldkey', { id: 1n }]]],
+      ['u', { id: 7n }, []],
+    ]);
+  } finally {
+    await f.close();
+  }
+});
+
+test('SQLite announces defaults only for columns that cannot hold NULL', { timeout: 10000 }, async () => {
+  const f = await fixture();
+  f.database.exec("CREATE TABLE defaults (id INTEGER PRIMARY KEY, maybe TEXT DEFAULT 'x', always TEXT NOT NULL DEFAULT 'y'); INSERT INTO defaults VALUES (1, NULL, 'z')");
+  const received = [];
+  try {
+    await capture(f, received, { tableIncludeList: ['defaults'] }, async (signal) => {
+      await until(() => received.some((record) => record.topic === 'app.defaults'), signal);
+    });
+    const record = received.find(({ topic }) => topic === 'app.defaults');
+    const row = record.valueSchema.field('after').schema;
+    assert.equal(row.field('maybe').schema.hasDefaultValue, false);
+    assert.equal(row.field('always').schema.defaultValue, 'y');
+    assert.equal(record.value.get('after').get('maybe'), null);
+  } finally {
+    await f.close();
+  }
+});
+
+test('SQLite refuses an offset from a newer copy of the database', { timeout: 10000 }, async () => {
+  const f = await fixture();
+  const received = [];
+  try {
+    await capture(f, received, {}, async (signal) => {
+      await until(() => rows(received).length === 1, signal);
+      f.database.exec("INSERT INTO items VALUES (2, 'two'), (3, 'three')");
+      await until(() => rows(received).length === 3, signal);
+    });
+    // What a restored backup looks like: the log ends before the checkpoint.
+    const { log } = f.database.prepare("SELECT name AS log FROM sqlite_master WHERE type = 'table' AND name GLOB '_debezium_cdc_log_*'").get();
+    f.database.exec(`DELETE FROM "${log}"; DELETE FROM sqlite_sequence WHERE name = '${log}'; UPDATE items SET name = 'restored' WHERE id = 1`);
+    await assert.rejects(capture(f, received, {}, (signal) => until(() => false, signal)), /restored from a backup/);
+    await capture(f, received, { snapshotMode: 'always' }, async (signal) => {
+      await until(() => rows(received).length === 6, signal);
+    });
+    assert.deepEqual(rows(received).slice(3).map((record) => record.value.get('op')), ['r', 'r', 'r']);
+  } finally {
+    await f.close();
+  }
+});
+
+test('SQLite columns can be dropped together with the capture triggers', { timeout: 10000 }, async () => {
+  const f = await fixture();
+  const received = [];
+  try {
+    await capture(f, received, {}, async (signal) => {
+      await until(() => rows(received).length === 1, signal);
+      assert.throws(() => f.database.exec('ALTER TABLE items DROP COLUMN name'), /trigger/);
+      const triggers = f.database.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB '__debezium_cdc_*'").all();
+      f.database.exec(`BEGIN; ${triggers.map(({ name }) => `DROP TRIGGER "${name}";`).join('')} ALTER TABLE items DROP COLUMN name; COMMIT`);
+      await until(() => rows(received).length === 2, signal);
+      f.database.exec('INSERT INTO items VALUES (2)');
+      await until(() => rows(received).length === 3, signal);
+    });
+    assert.deepEqual(rows(received).slice(1).map((record) => [record.value.get('op'), plain(record.value.get('after'))]), [
+      ['r', { id: 1n }], ['c', { id: 2n }],
+    ]);
+  } finally {
+    await f.close();
+  }
+});

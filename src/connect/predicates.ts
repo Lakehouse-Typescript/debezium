@@ -20,7 +20,7 @@ export class TopicNameMatches<R extends ConnectRecord<R>> implements RecordPredi
       throw new ConnectDataError('pattern must be a non-empty Java regular expression');
     }
     try {
-      this.pattern = new RegExp(pattern);
+      this.pattern = fullMatchPattern(pattern);
     } catch (error) {
       throw new ConnectDataError('pattern is not a valid regular expression', { cause: error });
     }
@@ -28,8 +28,7 @@ export class TopicNameMatches<R extends ConnectRecord<R>> implements RecordPredi
 
   test(record: R): boolean {
     if (record.topic === null || this.pattern === null) return false;
-    const result = this.pattern.exec(record.topic);
-    return result?.index === 0 && result[0] === record.topic;
+    return this.pattern.test(record.topic);
   }
 
   close(): void {}
@@ -75,7 +74,6 @@ export class RecordIsTombstone<R extends ConnectRecord<R>> implements RecordPred
 export class FieldValueMatches<R extends ConnectRecord<R>> implements RecordPredicate<R> {
   private path: readonly string[] = Object.freeze([]);
   private pattern: RegExp | null = null;
-  private fullMatch = true;
   private failOnUnevaluable = false;
 
   constructor(config: Readonly<Record<string, unknown>> = {}) {
@@ -93,15 +91,14 @@ export class FieldValueMatches<R extends ConnectRecord<R>> implements RecordPred
     }
     const expression = config['pattern'];
     if (typeof expression !== 'string') throw new ConnectDataError('pattern must be a regular expression string');
+    const matchMode = readEnumConfig(config['match.mode'], 'match.mode', 'full', ['full', 'partial']);
     try {
-      this.pattern = new RegExp(expression);
+      this.pattern = matchMode === 'full' ? fullMatchPattern(expression) : new RegExp(expression);
     } catch (error) {
       throw new ConnectDataError('pattern is not a valid regular expression', { cause: error });
     }
-    const matchMode = readEnumConfig(config['match.mode'], 'match.mode', 'full', ['full', 'partial']);
     const unevaluable = readEnumConfig(config['unevaluable.value'], 'unevaluable.value', 'ignore', ['ignore', 'fail']);
     this.path = Object.freeze(segments);
-    this.fullMatch = matchMode === 'full';
     this.failOnUnevaluable = unevaluable === 'fail';
   }
 
@@ -126,11 +123,7 @@ export class FieldValueMatches<R extends ConnectRecord<R>> implements RecordPred
       }
       const text = String(value);
       if (this.pattern === null) throw new ConnectDataError('FieldValueMatches is not configured');
-      this.pattern.lastIndex = 0;
-      const match = this.pattern.exec(text);
-      return this.fullMatch
-        ? match !== null && match.index === 0 && match[0] === text
-        : match !== null;
+      return this.pattern.test(text);
     }
     return false;
   }
@@ -141,6 +134,12 @@ export class FieldValueMatches<R extends ConnectRecord<R>> implements RecordPred
     if (this.failOnUnevaluable) throw new ConnectDataError(`Cannot evaluate FieldValueMatches on ${this.path.join('.')}: ${reason}`);
     return false;
   }
+}
+
+/** The anchors let every alternative be tried, so that `a|ab` matches `ab` as in Java. */
+function fullMatchPattern(expression: string): RegExp {
+  new RegExp(expression);
+  return new RegExp(`^(?:${expression})$`);
 }
 
 function readEnumConfig(value: unknown, name: string, fallback: string, allowed: readonly string[]): string {

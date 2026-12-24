@@ -1,6 +1,6 @@
 import type { ConnectorConfig, ConnectorContext } from './connector.js';
 import { ConnectDataError, RetriableConnectError } from './data.js';
-import { connectRetryBackoff, createConnectErrorHandlingSettings } from './error-handling.js';
+import { connectRetryBackoff, createConnectErrorHandlingSettings, type ConnectConversionStage } from './error-handling.js';
 import type { SinkConnector, SinkPartitionOffset, SinkTask, SinkTaskContext, TopicPartition } from './sink-connector.js';
 import { SinkRecord } from './sink-record.js';
 import type { TransformationChain } from './transforms.js';
@@ -17,7 +17,23 @@ export interface SinkSubscription {
 export interface SinkRecordSourceHandlers {
   onPartitionsAssigned(partitions: readonly TopicPartition[]): Promise<void>;
   onPartitionsRevoked(partitions: readonly TopicPartition[]): Promise<void>;
-  processRecords(records: readonly SinkRecord[]): Promise<void>;
+  processRecords(records: readonly SinkRecord[], options?: SinkRecordBatchOptions): Promise<void>;
+  /**
+   * Runs one converter call with the connector's error handling. Resolves to undefined when the failure is
+   * tolerated; pass such records to processRecords as skippedRecords so their offsets are committed.
+   */
+  convert?<T>(
+    record: SinkRecord,
+    stage: ConnectConversionStage,
+    operation: () => Promise<T>,
+  ): Promise<{ readonly value: T } | undefined>;
+}
+
+export interface SinkRecordBatchOptions {
+  /** Ends pending redelivery of the batch, for example because its partitions were lost. */
+  readonly signal?: AbortSignal;
+  /** Records dropped by a tolerated conversion failure. */
+  readonly skippedRecords?: readonly SinkRecord[];
 }
 
 /** Transport plug-in used by a sink worker to subscribe, receive records and commit offsets. */
@@ -37,7 +53,7 @@ export interface SinkRecordSource {
   close(): Promise<void> | void;
 }
 
-export type SinkErrorStage = 'TRANSFORMATION' | 'TASK_PUT';
+export type SinkErrorStage = ConnectConversionStage | 'TRANSFORMATION' | 'TASK_PUT';
 
 export interface SinkRecordFailureReport {
   readonly connectorName?: string;
@@ -75,7 +91,11 @@ export interface SinkWorkerOptions {
   readonly startConnector?: boolean;
   /** Selects the globally numbered task configs this worker owns. */
   readonly shouldRunTask?: (taskId: number) => boolean;
-  /** Total time to retry a RetriableConnectError before failing. Zero disables retries. */
+  /**
+   * Total time to retry a RetriableConnectError before failing. Zero disables retries. When omitted, a batch the
+   * task rejects with RetriableConnectError is delivered again until it succeeds, and errors.retry.timeout limits
+   * conversion and transformation retries.
+   */
   readonly retryTimeoutMs?: number;
   readonly retryDelayMs?: number;
   readonly errorReporter?: SinkErrorReporter;
@@ -99,6 +119,11 @@ interface TaskRuntime {
   started: boolean;
 }
 
+interface SinkTaskBatch {
+  readonly records: SinkRecord[];
+  readonly positions: Map<string, SinkPartitionOffset>;
+}
+
 interface SinkTaskContextState {
   readonly assignments: Map<string, TopicPartition>;
   retryDelayMs: number;
@@ -120,6 +145,7 @@ export class SinkWorker {
   private readonly startConnector: boolean;
   private readonly shouldRunTask: ((taskId: number) => boolean) | undefined;
   private readonly retryTimeoutMs: number;
+  private readonly deliveryRetryTimeoutMs: number;
   private readonly retryDelayMs: number;
   private readonly retryUsesConnectBackoff: boolean;
   private readonly retryMaxDelayMs: number;
@@ -166,6 +192,7 @@ export class SinkWorker {
     });
     this.retryUsesConnectBackoff = errorHandling.retryUsesConnectBackoff;
     this.retryTimeoutMs = errorHandling.retryTimeoutMs;
+    this.deliveryRetryTimeoutMs = options.retryTimeoutMs ?? -1;
     this.retryDelayMs = errorHandling.retryDelayMs;
     this.retryMaxDelayMs = errorHandling.retryMaxDelayMs;
     this.errorTolerance = errorHandling.tolerance;
@@ -187,6 +214,9 @@ export class SinkWorker {
     }
     if (this.retryTimeoutMs < -1 || !Number.isSafeInteger(this.retryTimeoutMs)) {
       throw new ConnectDataError('errors.retry.timeout must be -1 or a non-negative safe integer');
+    }
+    if (this.deliveryRetryTimeoutMs < -1 || !Number.isSafeInteger(this.deliveryRetryTimeoutMs)) {
+      throw new ConnectDataError('retryTimeoutMs must be -1 or a non-negative safe integer');
     }
     validateTimer(this.retryDelayMs, 'retryDelayMs');
     validateTimer(this.retryMaxDelayMs, 'errors.retry.delay.max.ms');
@@ -340,7 +370,8 @@ export class SinkWorker {
           await this.source.run(subscription, {
             onPartitionsAssigned: (partitions) => this.onPartitionsAssigned(partitions, runtimes),
             onPartitionsRevoked: (partitions) => this.onPartitionsRevoked(partitions),
-            processRecords: (records) => this.processRecords(records),
+            processRecords: (records, batchOptions) => this.processRecords(records, batchOptions),
+            convert: (record, stage, operation) => this.convert(record, stage, operation),
           }, signal);
         } finally {
           this.sourceRunning = false;
@@ -475,35 +506,61 @@ export class SinkWorker {
     if (errors.length > 0) throw new AggregateError(errors, 'Could not close sink task partitions');
   }
 
-  private async processRecords(records: readonly SinkRecord[]): Promise<void> {
-    await this.pauseGate.wait(this.activeSignal);
+  private runtimeFor(record: SinkRecord): TaskRuntime {
+    if (!(record instanceof SinkRecord)) throw new ConnectDataError('Sink record source must provide SinkRecord instances');
+    const partition = { topic: record.originalTopic, partition: record.originalKafkaPartition };
+    const runtime = this.taskForPartition.get(partitionKey(partition));
+    if (runtime === undefined) {
+      throw new ConnectDataError(`Received record for unassigned partition ${partition.topic}[${partition.partition}]`);
+    }
+    return runtime;
+  }
+
+  private async convert<T>(
+    record: SinkRecord,
+    stage: ConnectConversionStage,
+    operation: () => Promise<T>,
+  ): Promise<{ readonly value: T } | undefined> {
+    const runtime = this.runtimeFor(record);
+    try {
+      return { value: await this.withRetry(operation, this.activeSignal) };
+    } catch (error) {
+      if (this.activeSignal.aborted) throw this.activeSignal.reason;
+      if (!await this.handleSinkRecordFailure(runtime, record, error, stage)) throw error;
+      return undefined;
+    }
+  }
+
+  private async processRecords(records: readonly SinkRecord[], options: SinkRecordBatchOptions = {}): Promise<void> {
+    const signal = options.signal === undefined
+      ? this.activeSignal
+      : AbortSignal.any([this.activeSignal, options.signal]);
+    await this.pauseGate.wait(signal);
     if (this.activeSignal.aborted) return;
+    if (signal.aborted) throw signal.reason;
     if (!Array.isArray(records)) throw new ConnectDataError('Sink record source must provide an array of records');
-    const batches = new Map<TaskRuntime, {
-      records: SinkRecord[];
-      positions: Map<string, SinkPartitionOffset>;
-    }>();
-    for (const record of records) {
-      if (!(record instanceof SinkRecord)) throw new ConnectDataError('Sink record source must provide SinkRecord instances');
+    const skipped = new Set(options.skippedRecords);
+    const batches = new Map<TaskRuntime, SinkTaskBatch>();
+    for (const record of [...skipped, ...records]) {
+      const runtime = this.runtimeFor(record);
       const originalPartition = Object.freeze({
         topic: record.originalTopic,
         partition: record.originalKafkaPartition,
       });
       const key = partitionKey(originalPartition);
-      const runtime = this.taskForPartition.get(key);
-      if (runtime === undefined) {
-        throw new ConnectDataError(`Received record for unassigned partition ${originalPartition.topic}[${originalPartition.partition}]`);
-      }
       const batch = batches.get(runtime) ?? {
         records: [] as SinkRecord[],
         positions: new Map<string, SinkPartitionOffset>(),
       };
       let transformed: SinkRecord | null;
       try {
-        transformed = this.transformations === undefined
-          ? record
-          : await this.withRetry(runtime, () => this.transformations!.applyAsync(record));
+        transformed = skipped.has(record)
+          ? null
+          : this.transformations === undefined
+            ? record
+            : await this.withRetry(() => this.transformations!.applyAsync(record), signal);
       } catch (error) {
+        if (signal.aborted) throw signal.reason;
         if (!await this.handleSinkRecordFailure(runtime, record, error, 'TRANSFORMATION')) throw error;
         transformed = null;
       }
@@ -521,16 +578,34 @@ export class SinkWorker {
       batches.set(runtime, batch);
     }
 
-    await Promise.all([...batches.entries()].map(async ([runtime, batch]) => {
-      if (batch.records.length > 0) {
-        // A failed put may have written only part of the batch. Commit only after it succeeds.
-        await this.withRetry(runtime, () => runtime.task.put(Object.freeze(batch.records)));
+    // Every task has to settle first, because a failure closes and stops all of them.
+    const results = await Promise.allSettled([...batches].map(([runtime, batch]) => this.deliver(runtime, batch, signal)));
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure !== undefined) throw failure.reason;
+  }
+
+  private async deliver(runtime: TaskRuntime, batch: SinkTaskBatch, signal: AbortSignal): Promise<void> {
+    const deadline = this.deliveryRetryTimeoutMs < 0
+      ? Number.POSITIVE_INFINITY
+      : Date.now() + this.deliveryRetryTimeoutMs;
+    Object.freeze(batch.records);
+    while (true) {
+      try {
+        // A failed put or flush may have written only part of the batch, so both are repeated before the commit.
+        if (batch.records.length > 0) await runtime.task.put(batch.records);
+        const positions = new Map([...runtime.currentOffsets, ...batch.positions]);
+        await this.flushAndCommit(runtime, [...positions.values()]);
+        for (const [key, position] of batch.positions) runtime.currentOffsets.set(key, position);
+        return;
+      } catch (error) {
+        if (!(error instanceof RetriableConnectError)) throw error;
+        if (signal.aborted) throw signal.reason;
+        const now = Date.now();
+        if (now >= deadline) throw error;
+        await wait(Math.min(runtime.contextState.retryDelayMs, deadline - now), signal);
+        if (signal.aborted) throw signal.reason;
       }
-      for (const [key, position] of batch.positions) runtime.currentOffsets.set(key, position);
-      if (batch.positions.size > 0) {
-        await this.withRetry(runtime, () => this.flushAndCommit(runtime, [...runtime.currentOffsets.values()]));
-      }
-    }));
+    }
   }
 
   private async flushAndCommit(runtime: TaskRuntime, offsets: readonly SinkPartitionOffset[]): Promise<void> {
@@ -560,7 +635,7 @@ export class SinkWorker {
     runtime.contextState.commitRequested = false;
   }
 
-  private async withRetry<T>(runtime: TaskRuntime, operation: () => Promise<T> | T): Promise<T> {
+  private async withRetry<T>(operation: () => Promise<T> | T, signal: AbortSignal): Promise<T> {
     const startedAt = Date.now();
     const deadline = this.retryTimeoutMs < 0 ? Number.POSITIVE_INFINITY : startedAt + this.retryTimeoutMs;
     let attempt = 0;
@@ -569,14 +644,14 @@ export class SinkWorker {
         return await operation();
       } catch (error) {
         const now = Date.now();
-        if (!(error instanceof RetriableConnectError) || this.retryTimeoutMs === 0 || now >= deadline || this.activeSignal.aborted) {
+        if (!(error instanceof RetriableConnectError) || this.retryTimeoutMs === 0 || now >= deadline || signal.aborted) {
           throw error;
         }
         const delay = this.retryUsesConnectBackoff
           ? connectRetryBackoff(attempt++, this.retryMaxDelayMs)
-          : runtime.contextState.retryDelayMs;
-        await wait(Math.min(delay, Math.max(0, deadline - now)), this.activeSignal);
-        if (this.activeSignal.aborted) throw error;
+          : this.retryDelayMs;
+        await wait(Math.min(delay, Math.max(0, deadline - now)), signal);
+        if (signal.aborted) throw error;
       }
     }
   }
@@ -607,7 +682,7 @@ export class SinkWorker {
       }));
     }
     if (this.activeSignal.aborted || this.errorTolerance !== 'all') return false;
-    return stage === 'TRANSFORMATION' && error instanceof Error;
+    return stage !== 'TASK_PUT' && error instanceof Error;
   }
 
   private removeAssignment(partition: TopicPartition): void {

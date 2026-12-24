@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition, type SchemaOptions, type SchemaType } from '../connect/data.js';
 import type { ConnectRecord } from '../connect/record.js';
+import { decimalText } from '../jdbc/values.js';
 import type { Transformation } from '../connect/transforms.js';
 
 export type CastTarget = Exclude<SchemaType, 'array' | 'map' | 'struct'>;
@@ -52,15 +53,15 @@ export class Cast<R extends ConnectRecord<R>> implements Transformation<R> {
       if (this.primitiveType === null) transformedValue = castSchemalessFields(value, this.fieldTypes);
       else {
         assertPrimitive(value);
-        transformedValue = castValue(value, this.primitiveType);
+        transformedValue = castValue(value, this.primitiveType, null);
       }
     } else if (schema.type === 'struct' && value instanceof Struct && this.primitiveType === null) {
       const transformed = castStruct(value, schema, this.fieldTypes);
       transformedSchema = transformed.schema;
       transformedValue = transformed.value;
     } else if (isCastTarget(schema.type) && this.primitiveType !== null) {
-      transformedSchema = castSchema(this.primitiveType, schema.optional);
-      transformedValue = castValue(value, this.primitiveType);
+      transformedSchema = castSchema(this.primitiveType, schema);
+      transformedValue = castValue(value, this.primitiveType, schema);
     } else {
       throw new ConnectDataError('Cast ' + this.target + ' does not match the configured spec');
     }
@@ -108,12 +109,9 @@ function castStruct(
       definitions.push({ name: field.name, schema: field.schema });
       values.set(field.name, value);
     } else {
-      definitions.push({ name: field.name, schema: castSchema(type, field.schema.optional) });
-      values.set(field.name, value === null ? null : castValue(value, type));
+      definitions.push({ name: field.name, schema: castSchema(type, field.schema) });
+      values.set(field.name, value === null ? null : castValue(value, type, field.schema));
     }
-  }
-  for (const name of fieldTypes.keys()) {
-    if (schema.field(name) === undefined) throw new ConnectDataError('Cast field ' + name + ' does not exist in the record schema');
   }
   const transformedSchema = Schema.struct(definitions, copySchemaOptions(schema));
   const transformedValue = new Struct(transformedSchema);
@@ -127,7 +125,7 @@ function castSchemalessFields(value: unknown, fieldTypes: ReadonlyMap<string, Ca
     for (const [field, type] of fieldTypes) {
       if (!value.has(field)) continue;
       const member = value.get(field);
-      result.set(field, member === null ? null : castValue(member, type));
+      result.set(field, member === null ? null : castValue(member, type, null));
     }
     return result;
   }
@@ -136,19 +134,31 @@ function castSchemalessFields(value: unknown, fieldTypes: ReadonlyMap<string, Ca
   for (const [field, type] of fieldTypes) {
     if (!Object.hasOwn(value, field)) continue;
     const member = value[field];
-    result[field] = member === null ? null : castValue(member, type);
+    result[field] = member === null ? null : castValue(member, type, null);
   }
   return result;
 }
 
-function castSchema(type: CastTarget, optional: boolean): Schema {
-  return Schema.primitive(type, { optional });
+function castSchema(type: CastTarget, source: Schema): Schema {
+  return Schema.primitive(type, {
+    optional: source.optional,
+    ...(source.hasDefaultValue && source.defaultValue !== null
+      ? { defaultValue: castValue(source.defaultValue, type, source) }
+      : {}),
+  });
 }
 
-function castValue(value: unknown, target: CastTarget): unknown {
+function castValue(value: unknown, target: CastTarget, schema: Schema | null): unknown {
+  if (Array.isArray(value) || value instanceof Map || value instanceof Struct || isRecord(value)) {
+    throw new ConnectDataError('Cast does not support casting from array, map, or struct values');
+  }
+  if (schema?.name === 'org.apache.kafka.connect.data.Decimal' && value instanceof Uint8Array && target !== 'bytes') {
+    const text = decimalText(value, Number(schema.parameters['scale'] ?? 0));
+    if (target === 'string') return text;
+    return castValue(target === 'float32' || target === 'float64' ? Number(text) : BigInt(text.split('.')[0]!), target, null);
+  }
   switch (target) {
-    case 'string':
-      return value instanceof Uint8Array ? Buffer.from(value).toString('utf8') : String(value);
+    case 'string': return castString(value, schema);
     case 'bytes':
       return value instanceof Uint8Array ? Buffer.from(value) : Buffer.from(String(value), 'utf8');
     case 'boolean':
@@ -157,8 +167,8 @@ function castValue(value: unknown, target: CastTarget): unknown {
         if (/^true$/i.test(value.trim())) return true;
         if (/^false$/i.test(value.trim())) return false;
       }
-      if (value === 0 || value === 0n) return false;
-      if (value === 1 || value === 1n) return true;
+      if (typeof value === 'number') return !Number.isNaN(value) && Math.trunc(value) !== 0;
+      if (typeof value === 'bigint') return value !== 0n;
       throw new ConnectDataError('Cannot cast ' + displayValue(value) + ' to boolean');
     case 'int8': return castInteger(value, -128n, 127n, 'int8');
     case 'int16': return castInteger(value, -32768n, 32767n, 'int16');
@@ -169,9 +179,52 @@ function castValue(value: unknown, target: CastTarget): unknown {
   }
 }
 
+function castString(value: unknown, schema: Schema | null): string {
+  if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
+  if (typeof value === 'number' && (schema?.type === 'float32' || schema?.type === 'float64')) {
+    return javaFloatText(value, schema.type === 'float32');
+  }
+  switch (schema?.name) {
+    case 'org.apache.kafka.connect.data.Date':
+      return new Date(Number(value) * 86_400_000).toISOString().slice(0, -14);
+    case 'org.apache.kafka.connect.data.Time':
+      return new Date(Number(value)).toISOString().slice(11);
+    case 'org.apache.kafka.connect.data.Timestamp':
+      return new Date(Number(value)).toISOString();
+    default: return String(value);
+  }
+}
+
+/** Formats a number like Java's Float.toString and Double.toString, such as 1.0 and 1.0E21. */
+function javaFloatText(value: number, single: boolean): string {
+  if (!Number.isFinite(value)) return String(value);
+  if (value === 0) return Object.is(value, -0) ? '-0.0' : '0.0';
+  let [digits, exponent] = splitExponent(value);
+  if (single) {
+    for (let precision = 1; precision <= 9; precision++) {
+      const candidate = Number(value.toPrecision(precision));
+      if (Math.fround(candidate) !== Math.fround(value)) continue;
+      [digits, exponent] = splitExponent(candidate);
+      break;
+    }
+  }
+  const magnitude = Math.abs(value);
+  if (magnitude >= 1e-3 && magnitude < 1e7) {
+    const text = String(Number(`${digits}e${exponent}`));
+    return text.includes('.') ? text : `${text}.0`;
+  }
+  return `${digits.includes('.') ? digits : `${digits}.0`}E${exponent}`;
+}
+
+function splitExponent(value: number): [string, string] {
+  const [digits, exponent] = value.toExponential().split('e');
+  return [digits!, String(Number(exponent))];
+}
+
 function castInteger(value: unknown, minimum: bigint, maximum: bigint, type: CastTarget): number | bigint {
   let integer: bigint;
   if (typeof value === 'bigint') integer = value;
+  else if (typeof value === 'boolean') integer = value ? 1n : 0n;
   else if (typeof value === 'number' && Number.isSafeInteger(Math.trunc(value))) integer = BigInt(Math.trunc(value));
   else if (typeof value === 'string' && /^[-+]?\d+$/.test(value.trim())) integer = BigInt(value.trim());
   else throw new ConnectDataError('Cannot cast ' + displayValue(value) + ' to ' + type);
@@ -182,9 +235,11 @@ function castInteger(value: unknown, minimum: bigint, maximum: bigint, type: Cas
 function castFloat(value: unknown, type: string): number {
   if (typeof value === 'number') return value;
   if (typeof value === 'bigint') return Number(value);
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = Number(value.trim());
-    if (!Number.isNaN(parsed)) return parsed;
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (/^[-+]?NaN$/.test(text)) return Number.NaN;
+    const match = /^([-+]?(?:Infinity|(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?))[fFdD]?$/.exec(text);
+    if (match !== null) return Number(match[1]);
   }
   if (typeof value === 'boolean') return value ? 1 : 0;
   throw new ConnectDataError('Cannot cast ' + displayValue(value) + ' to ' + type);

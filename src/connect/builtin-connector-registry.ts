@@ -36,10 +36,18 @@ import { SqlServerSourceConnector } from '../sqlserver/source-connector.js';
 import { JdbcSinkConnector, type JdbcSinkConnectorConstructionOptions } from '../jdbc/sink-connector.js';
 import { MemoryOffsetStore } from '../core/offset-store.js';
 import { ConnectPostgresOffsetStore } from '../postgres/connect-offset-store.js';
+import type { TemporalPrecisionMode } from '../relational/temporal-precision.js';
 import {
-  DEFAULT_POSTGRES_MAX_TRANSACTION_BYTES,
-  DEFAULT_POSTGRES_MAX_TRANSACTION_EVENTS,
+  parseSkippedOperations,
+  parseSnapshotSelectStatementOverrides,
+  parseTlsFiles,
+  skippedOperationsField,
+  timePrecisionModeField,
+  unusedConnectorOptions,
+} from './connector-options.js';
+import {
   DEFAULT_POSTGRES_STREAMING_BATCH_SIZE,
+  DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER,
   normalizePostgresOptions,
   parsePostgresReplicaIdentityOverrides,
   type PostgresConnectionOptions,
@@ -57,6 +65,7 @@ import { SqliteSourceConnector } from '../sqlite/source-connector.js';
 import { ElasticsearchSinkConnector } from '../elasticsearch/sink-connector.js';
 import { CockroachDbSourceConnector } from '../cockroachdb/source-connector.js';
 import type { CockroachDbConnectorOptions } from '../cockroachdb/config.js';
+import { DEBEZIUM_VERSION } from '../core/version.js';
 
 const mongoKeyStore = optionalDependency<typeof import('jks-js')>('jks-js');
 
@@ -158,6 +167,7 @@ const PASSWORD = {
   sensitive: true,
   documentation: 'Database password.',
 } satisfies ConfigFieldDefinition;
+const maxRetriesField: ConfigFieldDefinition = { name: 'errors.max.retries', type: 'int', defaultValue: -1, validator: ConfigValidators.range({ min: -1 }), importance: 'medium', documentation: 'Reconnect attempts after connection errors; -1 retries without limit and 0 fails at once.' };
 const TOMBSTONES = booleanField('tombstones.on.delete', 'Emit a tombstone after delete events.', true);
 const sourceTaskMaxTasksConfigurationField: ConfigFieldDefinition = {
   name: 'tasks.max',
@@ -271,6 +281,10 @@ const postgresDefinition = new ConfigDefinition([
   stringField('database.dbname', 'Database name.', true),
   { name: 'database.application.name', type: 'string', importance: 'low', documentation: 'Application name sent to PostgreSQL.' },
   { name: 'database.sslmode', type: 'string', defaultValue: 'disable', allowedValues: ['disable', 'require', 'verify-ca', 'verify-full'], importance: 'medium', documentation: 'TLS mode used for the database connection.' },
+  stringField('database.sslrootcert', 'File with the root certificates that verify the PostgreSQL server.'),
+  stringField('database.sslcert', 'File with the client certificate.'),
+  stringField('database.sslkey', 'File with the client private key.'),
+  { name: 'database.sslpassword', type: 'password', sensitive: true, importance: 'medium', documentation: 'Password of the client private key.' },
   { name: 'slot.name', type: 'string', defaultValue: 'debezium', validator: ConfigValidators.nonEmptyString, importance: 'high', documentation: 'Logical replication slot name.' },
   booleanField('slot.drop.on.stop', 'Drop the logical replication slot after an orderly connector stop.', false),
   { name: 'slot.failover', type: 'boolean', defaultValue: false, importance: 'low', documentation: 'Create a failover-enabled logical replication slot.' },
@@ -282,8 +296,8 @@ const postgresDefinition = new ConfigDefinition([
   { name: 'postgres.streaming.batch.size', type: 'int', defaultValue: DEFAULT_POSTGRES_STREAMING_BATCH_SIZE, validator: ConfigValidators.range({ min: 1, max: 10000 }), importance: 'medium', documentation: 'Maximum committed PostgreSQL transactions grouped into one delivery and checkpoint.' },
   { name: 'postgres.streaming.batch.interval.ms', type: 'int', defaultValue: 25, validator: ConfigValidators.range({ min: 1, max: 2_147_483_647 }), importance: 'medium', documentation: 'Maximum time to buffer committed PostgreSQL transactions.' },
   { name: 'postgres.streaming.batch.max.bytes', type: 'long', defaultValue: 16777216, validator: ConfigValidators.range({ min: 1 }), importance: 'medium', documentation: 'Maximum buffered PostgreSQL transaction bytes before delivery.' },
-  { name: 'max.transaction.events', type: 'int', defaultValue: DEFAULT_POSTGRES_MAX_TRANSACTION_EVENTS, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Maximum row, truncate, and transactional message events in a PostgreSQL transaction.' },
-  { name: 'max.transaction.bytes', type: 'long', defaultValue: DEFAULT_POSTGRES_MAX_TRANSACTION_BYTES, validator: ConfigValidators.range({ min: 1, max: 2_147_483_647 }), importance: 'low', documentation: 'Maximum encoded bytes buffered for a PostgreSQL transaction.' },
+  { name: 'max.transaction.events', type: 'int', defaultValue: null, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Stops the connector when a PostgreSQL transaction has more row, truncate, and message events. Unlimited by default.' },
+  { name: 'max.transaction.bytes', type: 'long', defaultValue: null, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Stops the connector when the events of a PostgreSQL transaction take more encoded bytes. Unlimited by default.' },
   { name: 'lsn.flush.mode', type: 'string', allowedValues: ['connector', 'manual', 'connector_and_driver'], importance: 'low', documentation: 'Select connector-managed, externally managed, or connector and driver-managed replication slot LSN flushing; defaults to connector.' },
   { name: 'flush.lsn.source', type: 'boolean', importance: 'low', documentation: 'Deprecated boolean alias for lsn.flush.mode: true selects connector and false selects manual.' },
   { name: 'lsn.flush.timeout.ms', type: 'long', defaultValue: 30000, validator: ConfigValidators.range({ min: 1, max: 2_147_483_647 }), importance: 'medium', documentation: 'Maximum time to wait for a replication LSN flush.' },
@@ -312,12 +326,21 @@ const postgresDefinition = new ConfigDefinition([
   { name: 'snapshot.isolation.mode', type: 'string', defaultValue: 'repeatable_read', allowedValues: ['serializable', 'repeatable_read', 'read_committed', 'read_uncommitted'], importance: 'medium', documentation: 'Select the isolation level used during a snapshot.' },
   { name: 'snapshot.delay.ms', type: 'int', defaultValue: 0, validator: ConfigValidators.range({ min: 0 }), importance: 'low', documentation: 'Delay before starting a snapshot.' },
   { name: 'snapshot.fetch.size', type: 'int', defaultValue: 10240, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Maximum rows fetched in one snapshot page.' },
+  { name: 'snapshot.lock.timeout.ms', type: 'long', defaultValue: 10000, validator: ConfigValidators.range({ min: 1, max: 2_147_483_647 }), importance: 'low', documentation: 'Longest wait for table locks at the start of a snapshot.' },
+  { name: 'snapshot.select.statement.overrides', type: 'list', importance: 'low', documentation: 'Tables, as schema.table, whose snapshot rows come from the query in snapshot.select.statement.overrides.<schema>.<table>.' },
   { name: 'snapshot.locking.mode', type: 'string', defaultValue: 'none', allowedValues: ['none', 'shared'], importance: 'low', documentation: 'Select table locking during snapshot metadata reads.' },
+  { name: 'schema.include.list', type: 'list', importance: 'high', documentation: 'Regular expressions for schemas to capture.' },
+  { name: 'schema.exclude.list', type: 'list', importance: 'medium', documentation: 'Regular expressions for schemas to omit.' },
   { name: 'table.include.list', type: 'list', importance: 'medium', documentation: 'Fully qualified tables to capture.' },
   { name: 'table.exclude.list', type: 'list', importance: 'medium', documentation: 'Fully qualified tables excluded from capture.' },
   { name: 'snapshot.include.collection.list', type: 'list', importance: 'medium', documentation: 'Tables included in snapshots.' },
   { name: 'column.include.list', type: 'list', importance: 'medium', documentation: 'Fully qualified columns included in row values.' },
   { name: 'column.exclude.list', type: 'list', importance: 'medium', documentation: 'Fully qualified columns excluded from row values.' },
+  stringField('message.key.columns', 'Message key columns by table, as <table-pattern>:<column>[,<column>...][;...].'),
+  skippedOperationsField,
+  timePrecisionModeField('adaptive'),
+  maxRetriesField,
+  { name: 'unavailable.value.placeholder', type: 'string', defaultValue: DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER, validator: ConfigValidators.nonEmptyString, importance: 'medium', documentation: 'Value sent for unchanged TOAST columns; a hex: prefix gives bytes.' },
   { name: 'converters', type: 'list', importance: 'medium', documentation: 'Aliases for configured relational custom converters.' },
   TOMBSTONES,
   booleanField('provide.transaction.metadata', 'Include transaction metadata in emitted events.', false),
@@ -331,6 +354,7 @@ const postgresDefinition = new ConfigDefinition([
   { name: 'incremental.snapshot.chunk.size', type: 'int', defaultValue: 1024, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Maximum rows read in one PostgreSQL incremental snapshot chunk.' },
   { name: 'incremental.snapshot.watermarking.strategy', type: 'string', defaultValue: 'insert_insert', allowedValues: ['insert_insert', 'insert_delete'], importance: 'low', documentation: 'Select whether PostgreSQL snapshot windows use inserted open and close markers or insert and delete markers.' },
   { name: 'heartbeat.interval.ms', type: 'int', defaultValue: 0, validator: ConfigValidators.range({ min: 0 }), importance: 'low', documentation: 'Interval between heartbeat records.' },
+  stringField('heartbeat.action.query', 'Statement run in the source database with every heartbeat.'),
   { name: 'heartbeat.topics.prefix', type: 'string', defaultValue: '__debezium-heartbeat', importance: 'low', documentation: 'Prefix used for heartbeat topics.' },
   { name: 'hstore.handling.mode', type: 'string', defaultValue: 'json', allowedValues: ['json', 'map', 'raw'], importance: 'low', documentation: 'Select the representation used for PostgreSQL HSTORE values.' },
   { name: 'binary.handling.mode', type: 'string', defaultValue: 'bytes', allowedValues: ['bytes', 'base64', 'base64-url-safe', 'hex'], importance: 'low', documentation: 'Select the representation used for binary values.' },
@@ -437,10 +461,20 @@ const binlogDefinition = new ConfigDefinition([
     validator: ConfigValidators.range({ min: 1, max: 4_294_967_295 }),
     documentation: 'Unique replication client identifier.',
   },
-  { name: 'database.ssl.mode', type: 'string', defaultValue: 'disabled', allowedValues: ['disabled', 'required', 'verify_ca', 'verify_identity'], importance: 'medium', documentation: 'TLS mode used for the database connection.' },
+  { name: 'database.ssl.mode', type: 'string', defaultValue: 'preferred', allowedValues: ['disabled', 'preferred', 'required', 'verify_ca', 'verify_identity'], importance: 'medium', documentation: 'TLS mode used for the database connection.' },
+  stringField('database.sslrootcert', 'Path to the PEM certificate authority file that verifies the server.'),
+  stringField('database.sslcert', 'Path to the PEM client certificate.'),
+  stringField('database.sslkey', 'Path to the PEM client key.'),
+  { name: 'database.sslpassword', type: 'password', sensitive: true, importance: 'medium', documentation: 'Password of the client key.' },
+  { name: 'connect.timeout.ms', type: 'int', defaultValue: 30000, validator: ConfigValidators.range({ min: 0 }), importance: 'medium', documentation: 'Longest wait for a database connection.' },
+  maxRetriesField,
   { name: 'snapshot.mode', type: 'string', defaultValue: 'initial', allowedValues: ['initial', 'initial_only', 'always', 'no_data', 'never', 'when_needed', 'recovery', 'configuration_based', 'custom'], importance: 'high', documentation: 'Select the initial snapshot behavior.' },
   ...snapshotterConfigurationFields,
-  { name: 'snapshot.fetch.size', type: 'int', defaultValue: 1000, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Maximum rows fetched in one snapshot page.' },
+  { name: 'snapshot.fetch.size', type: 'int', defaultValue: 1000, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Snapshot rows handed over in one batch.' },
+  { name: 'snapshot.locking.mode', type: 'string', defaultValue: 'minimal', allowedValues: ['minimal', 'extended', 'none'], importance: 'low', documentation: 'How long a snapshot holds the global read lock: until it has its position, until it is complete, or never.' },
+  { name: 'snapshot.lock.timeout.ms', type: 'long', defaultValue: 10000, validator: ConfigValidators.range({ min: 1, max: 2_147_483_647 }), importance: 'low', documentation: 'Longest wait for the global read lock at the start of a snapshot.' },
+  { name: 'snapshot.include.collection.list', type: 'list', importance: 'medium', documentation: 'Tables included in snapshots.' },
+  { name: 'snapshot.select.statement.overrides', type: 'list', importance: 'low', documentation: 'Tables, as database.table, whose snapshot rows come from the query in snapshot.select.statement.overrides.<database>.<table>.' },
   { name: 'schema.history.internal.file.filename', type: 'string', importance: 'medium', documentation: 'Path to the JSON Lines file used to persist MySQL or MariaDB schema history.' },
   booleanField('schema.history.internal.store.only.captured.tables.ddl', 'Store schema history for tables selected by the capture filters.', false),
   booleanField('schema.history.internal.store.only.captured.databases.ddl', 'Store schema history for databases selected by the database filters.', false),
@@ -476,11 +510,21 @@ const binlogDefinition = new ConfigDefinition([
   { name: 'database.exclude.list', type: 'list', importance: 'medium', documentation: 'Database names excluded from capture.' },
   { name: 'table.include.list', type: 'list', importance: 'medium', documentation: 'Fully qualified table names to capture.' },
   { name: 'table.exclude.list', type: 'list', importance: 'medium', documentation: 'Fully qualified table names excluded from capture.' },
+  { name: 'column.include.list', type: 'list', importance: 'medium', documentation: 'Fully qualified columns included in row values.' },
+  { name: 'column.exclude.list', type: 'list', importance: 'medium', documentation: 'Fully qualified columns excluded from row values.' },
+  skippedOperationsField,
+  timePrecisionModeField('adaptive_time_microseconds'),
+  { name: 'decimal.handling.mode', type: 'string', defaultValue: 'precise', allowedValues: ['precise', 'string', 'double'], importance: 'medium', documentation: 'Representation of DECIMAL and NUMERIC values.' },
+  { name: 'bigint.unsigned.handling.mode', type: 'string', defaultValue: 'precise', allowedValues: ['precise', 'long'], importance: 'medium', documentation: 'Representation of BIGINT UNSIGNED values: precise keeps all of them, long only those up to 9223372036854775807.' },
+  { name: 'binary.handling.mode', type: 'string', defaultValue: 'bytes', allowedValues: ['bytes', 'base64', 'base64-url-safe', 'hex'], importance: 'low', documentation: 'Representation of binary values.' },
+  { name: 'heartbeat.interval.ms', type: 'int', defaultValue: 0, validator: ConfigValidators.range({ min: 0 }), importance: 'low', documentation: 'Interval between heartbeat records.' },
+  stringField('heartbeat.action.query', 'Statement run in the source database with every heartbeat.'),
+  { name: 'max.queue.size', type: 'int', defaultValue: 8192, validator: ConfigValidators.range({ min: 1 }), importance: 'medium', documentation: 'Records that may wait for delivery before the connector stops reading.' },
   booleanField('include.schema.changes', 'Publish database schema changes to the topic prefix.', true),
   booleanField('include.schema.comments', 'Include table and column comments in schema-change records.', false),
   TOMBSTONES,
   booleanField('provide.transaction.metadata', 'Include transaction metadata in emitted events.', false),
-  { name: 'max.transaction.events', type: 'int', defaultValue: 100_000, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Maximum events buffered for one transaction.' },
+  { name: 'max.transaction.events', type: 'int', validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Fail on transactions with more row changes; unlimited by default.' },
   { name: 'signal.data.collection', type: 'list', importance: 'medium', documentation: 'Database tables used to receive MySQL and MariaDB connector signals.' },
   { name: 'incremental.snapshot.chunk.size', type: 'int', defaultValue: 1024, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Maximum rows read in one MySQL or MariaDB incremental snapshot chunk.' },
   { name: 'incremental.snapshot.watermarking.strategy', type: 'string', defaultValue: 'insert_insert', allowedValues: ['insert_insert', 'insert_delete'], importance: 'low', documentation: 'Select whether incremental snapshot windows use inserted open and close markers or insert and delete markers.' },
@@ -491,6 +535,7 @@ const mongoDefinition = new ConfigDefinition([
   ...sourceTaskRuntimeConfigurationFields,
   ...topicNamingConfigurationFields(TopicNamingStrategyClassName.default),
   stringField('mongodb.connection.string', 'MongoDB connection URI.', true),
+  maxRetriesField,
   { name: 'mongodb.authentication.class', type: 'class', defaultValue: MongoDbAuthProviderClassName.default, importance: 'medium', documentation: 'Registered authentication provider used to configure MongoDB client credentials.' },
   stringField('mongodb.user', 'MongoDB user name for connector authentication.'),
   { name: 'mongodb.password', type: 'password', sensitive: true, importance: 'high', documentation: 'MongoDB password for connector authentication.' },
@@ -663,6 +708,7 @@ const oracleDefinition = new ConfigDefinition([
   { name: 'interval.handling.mode', type: 'string', defaultValue: 'numeric', allowedValues: ['numeric', 'string'], importance: 'low', documentation: 'Select the representation used for Oracle intervals.' },
   { name: 'decimal.handling.mode', type: 'string', defaultValue: 'precise', allowedValues: ['precise', 'string', 'double'], importance: 'medium', documentation: 'Select the representation used for Oracle numeric values.' },
   { name: 'log.mining.poll.interval.ms', type: 'int', defaultValue: 1000, validator: ConfigValidators.range({ min: 0 }), importance: 'low', documentation: 'Delay between LogMiner polling iterations.' },
+  { name: 'max.transaction.events', type: 'int', validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Fail on transactions with more row changes; unlimited by default.' },
   { name: 'signal.data.collection', type: 'list', importance: 'medium', documentation: 'Oracle table used to receive connector signals.' },
   { name: 'incremental.snapshot.chunk.size', type: 'int', defaultValue: 1024, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Maximum rows read in one Oracle incremental snapshot chunk.' },
   { name: 'incremental.snapshot.watermarking.strategy', type: 'string', defaultValue: 'insert_insert', allowedValues: ['insert_insert', 'insert_delete'], importance: 'low', documentation: 'Select whether snapshot windows use inserted open and close markers or insert and delete markers.' },
@@ -676,7 +722,8 @@ const sqlServerDefinition = new ConfigDefinition([
   { name: 'database.port', type: 'int', defaultValue: 1433, importance: 'high', documentation: 'Database TCP port.' },
   USER,
   PASSWORD,
-  stringField('database.dbname', 'Database name.', true),
+  { name: 'database.names', type: 'list', importance: 'high', documentation: 'Database to capture, as named by Debezium. Run one connector for each database.' },
+  stringField('database.dbname', 'Database to capture; the same as database.names with one name.'),
   booleanField('database.encrypt', 'Encrypt the database connection.', true),
   booleanField('database.trust.server.certificate', 'Trust the server certificate presented by the database.', false),
   { name: 'snapshot.mode', type: 'string', defaultValue: 'initial', allowedValues: ['initial', 'initial_only', 'no_data', 'always', 'never', 'recovery', 'when_needed', 'when_needed_no_data', 'configuration_based', 'custom'], importance: 'high', documentation: 'Select the initial snapshot behavior.' },
@@ -693,6 +740,8 @@ const sqlServerDefinition = new ConfigDefinition([
   { name: 'incremental.snapshot.chunk.size', type: 'int', defaultValue: 1024, validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Maximum rows read in one incremental snapshot chunk.' },
   { name: 'incremental.snapshot.watermarking.strategy', type: 'string', defaultValue: 'insert_insert', allowedValues: ['insert_insert', 'insert_delete'], importance: 'low', documentation: 'Select whether snapshot windows use inserted open and close markers or insert and delete markers.' },
   booleanField('incremental.snapshot.option.recompile', 'Add OPTION(RECOMPILE) to incremental snapshot queries.', false),
+  { name: 'max.transaction.events', type: 'int', validator: ConfigValidators.range({ min: 1 }), importance: 'low', documentation: 'Largest transaction, in row changes, whose transaction metadata can be written.' },
+  maxRetriesField,
   TOMBSTONES,
   booleanField('provide.transaction.metadata', 'Include transaction metadata in emitted events.', false),
   booleanField('include.schema.changes', 'Publish snapshot table schemas to the topic prefix.', true),
@@ -800,21 +849,21 @@ export function createBuiltInConnectorRegistry(options: BuiltInConnectorRegistry
     {
       name: 'io.debezium.connector.mongodb.MongoDbSinkConnector',
       aliases: ['mongodb-sink', 'MongoDbSinkConnector'],
-      version: '0.1.0',
+      version: DEBEZIUM_VERSION,
       kind: 'sink',
       create: () => new MongoDbSinkConnector(options.mongodbSink),
     },
     {
       name: 'io.debezium.connector.jdbc.JdbcSinkConnector',
       aliases: ['jdbc', 'JdbcSinkConnector'],
-      version: '0.1.0',
+      version: DEBEZIUM_VERSION,
       kind: 'sink',
       create: () => new JdbcSinkConnector(options.jdbc),
     },
     {
       name: 'io.debezium.connector.elasticsearch.ElasticsearchSinkConnector',
       aliases: ['elasticsearch', 'elasticsearch-sink', 'ElasticsearchSinkConnector'],
-      version: '0.1.0',
+      version: DEBEZIUM_VERSION,
       kind: 'sink',
       create: () => new ElasticsearchSinkConnector(),
     },
@@ -831,9 +880,9 @@ function configuredSourceRegistration(
   return {
     name,
     aliases,
-    version: '0.1.0',
+    version: DEBEZIUM_VERSION,
     kind: 'source',
-    create: (config = {}) => new FlatConfigSourceConnector(config, definition, createConnector),
+    create: (config = {}) => new FlatConfigSourceConnector(name, config, definition, createConnector),
   };
 }
 
@@ -927,11 +976,11 @@ function postgresOptions(
   const sslMode = parsed.getString('database.sslmode') ?? 'disable';
   const ssl: PostgresConnectionOptions['ssl'] = sslMode === 'disable'
     ? false
-    : sslMode === 'require'
-      ? { rejectUnauthorized: false }
-      : sslMode === 'verify-ca'
-        ? { rejectUnauthorized: true, checkServerIdentity: () => undefined }
-        : { rejectUnauthorized: true };
+    : {
+      ...parseTlsFiles(parsed),
+      rejectUnauthorized: sslMode !== 'require',
+      ...(sslMode === 'verify-ca' ? { checkServerIdentity: () => undefined } : {}),
+    };
   const tableIncludeList = parsed.getList('table.include.list');
   const tableExcludeList = parsed.getList('table.exclude.list');
   const snapshotIncludeCollectionList = parsed.getList('snapshot.include.collection.list');
@@ -946,6 +995,12 @@ function postgresOptions(
   const snapshotIsolationMode = parsed.getString('snapshot.isolation.mode') ?? 'repeatable_read';
   const snapshotLockingMode = parsed.getString('snapshot.locking.mode') ?? 'none';
 
+  const schemaIncludeList = parsed.getList('schema.include.list');
+  const schemaExcludeList = parsed.getList('schema.exclude.list');
+  const messageKeyColumns = parsed.getString('message.key.columns');
+  const heartbeatActionQuery = parsed.getString('heartbeat.action.query');
+  const maxTransactionEvents = parsed.getInt('max.transaction.events') ?? null;
+  const maxTransactionBytes = parsed.getLong('max.transaction.bytes') ?? null;
   return {
     connection: {
       host: requiredString(parsed, 'database.hostname'),
@@ -976,8 +1031,8 @@ function postgresOptions(
     streamingBatchSize: parsed.getInt('postgres.streaming.batch.size') ?? DEFAULT_POSTGRES_STREAMING_BATCH_SIZE,
     streamingBatchIntervalMs: parsed.getInt('postgres.streaming.batch.interval.ms') ?? 25,
     streamingBatchMaxBytes: Number(parsed.getLong('postgres.streaming.batch.max.bytes') ?? 16_777_216n),
-    maxTransactionEvents: parsed.getInt('max.transaction.events') ?? DEFAULT_POSTGRES_MAX_TRANSACTION_EVENTS,
-    maxTransactionBytes: Number(parsed.getLong('max.transaction.bytes') ?? BigInt(DEFAULT_POSTGRES_MAX_TRANSACTION_BYTES)),
+    ...(maxTransactionEvents === null ? {} : { maxTransactionEvents }),
+    ...(maxTransactionBytes === null ? {} : { maxTransactionBytes: Number(maxTransactionBytes) }),
     ...(parsed.getString('lsn.flush.mode') === undefined ? {} : {
       lsnFlushMode: parsed.getString('lsn.flush.mode') as 'connector' | 'manual' | 'connector_and_driver',
     }),
@@ -1007,6 +1062,16 @@ function postgresOptions(
     snapshotDelayMs: parsed.getInt('snapshot.delay.ms') ?? 0,
     snapshotBatchSize: parsed.getInt('snapshot.fetch.size') ?? 10240,
     snapshotLockingMode: snapshotLockingMode as 'none' | 'shared',
+    snapshotLockTimeoutMs: Number(parsed.getLong('snapshot.lock.timeout.ms') ?? 10_000n),
+    snapshotSelectStatementOverrides: parseSnapshotSelectStatementOverrides(parsed, config),
+    ...(schemaIncludeList === undefined ? {} : { schemaIncludeList }),
+    ...(schemaExcludeList === undefined ? {} : { schemaExcludeList }),
+    ...(messageKeyColumns === undefined ? {} : { messageKeyColumns }),
+    skippedOperations: parseSkippedOperations(parsed),
+    timePrecisionMode: parsed.getString('time.precision.mode') as TemporalPrecisionMode,
+    unavailableValuePlaceholder: parsed.getString('unavailable.value.placeholder') ?? DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER,
+    reconnect: { maxRetries: configuredRetries(parsed) },
+    ...(heartbeatActionQuery === undefined ? {} : { heartbeatActionQuery }),
     ...(tableIncludeList === undefined ? {} : { tableIncludeList }),
     ...(tableExcludeList === undefined ? {} : { tableExcludeList }),
     ...(snapshotIncludeCollectionList === undefined ? {} : { snapshotIncludeCollectionList }),
@@ -1041,13 +1106,14 @@ class FlatConfigSourceConnector implements SourceConnector {
   private delegate: SourceConnector | null = null;
 
   constructor(
+    private readonly name: string,
     private readonly initialConfig: ConnectorConfig,
     private readonly definition: ConfigDefinition,
     private readonly createConnector: (config: ConnectorConfig, context?: SourceConnectorContext) => SourceConnector,
   ) {}
 
   version(): string {
-    return '0.1.0';
+    return DEBEZIUM_VERSION;
   }
 
   configDefinition(): ConfigDefinition {
@@ -1066,7 +1132,15 @@ class FlatConfigSourceConnector implements SourceConnector {
 
   async start(config: ConnectorConfig, context: SourceConnectorContext): Promise<void> {
     if (this.delegate !== null) throw new Error('Configured source connector can only start once');
-    this.delegate = this.createConnector(config ?? this.initialConfig, context);
+    const effective = config ?? this.initialConfig;
+    const unused = unusedConnectorOptions(effective, this.definition);
+    if (unused.length > 0) {
+      process.emitWarning(`${this.name} does not use these options: ${unused.join(', ')}`, {
+        type: 'DebeziumConfigurationWarning',
+        code: 'DEBEZIUM_UNUSED_OPTIONS',
+      });
+    }
+    this.delegate = this.createConnector(effective, context);
     await this.delegate.start(config, context);
   }
 
@@ -1095,19 +1169,31 @@ function mysqlOptions(
   topicNamingStrategies: TopicNamingStrategyRegistry = createBuiltInTopicNamingStrategyRegistry(),
 ) {
   const parsed = binlogDefinition.parse(config);
-  const sslMode = parsed.getString('database.ssl.mode') ?? 'disabled';
+  const sslMode = parsed.getString('database.ssl.mode') ?? 'preferred';
   const connection: MySqlConnectionOptions = {
     host: requiredString(parsed, 'database.hostname'),
     port: parsed.getInt('database.port') ?? 3306,
     user: requiredString(parsed, 'database.user'),
     ...(parsed.getPassword('database.password') === undefined ? {} : { password: parsed.getPassword('database.password')!.value }),
-    ...(sslMode === 'disabled' ? {} : { ssl: { rejectUnauthorized: true } }),
+    connectTimeout: parsed.getInt('connect.timeout.ms') ?? 30_000,
+    ...(sslMode === 'disabled' ? {} : {
+      ssl: {
+        ...parseTlsFiles(parsed),
+        rejectUnauthorized: sslMode === 'verify_ca' || sslMode === 'verify_identity',
+        verifyIdentity: sslMode === 'verify_identity',
+      },
+    }),
   };
   const databaseIncludeList = parsed.getList('database.include.list');
   const databaseExcludeList = parsed.getList('database.exclude.list');
   const tableIncludeList = parsed.getList('table.include.list');
   const tableExcludeList = parsed.getList('table.exclude.list');
   const signalDataCollectionList = parsed.getList('signal.data.collection');
+  const columnIncludeList = parsed.getList('column.include.list');
+  const columnExcludeList = parsed.getList('column.exclude.list');
+  const snapshotIncludeCollectionList = parsed.getList('snapshot.include.collection.list');
+  const heartbeatActionQuery = parsed.getString('heartbeat.action.query');
+  const maxTransactionEvents = parsed.getInt('max.transaction.events');
   const messageKeyColumns = parsed.getString('message.key.columns');
   const schemaHistoryFilePath = parsed.getString('schema.history.internal.file.filename');
   const schemaHistoryKafkaTopic = parsed.getString('schema.history.internal.kafka.topic');
@@ -1140,6 +1226,7 @@ function mysqlOptions(
           : createKafkaSchemaHistoryStore(parsed, schemaHistoryKafkaTopic, schemaHistoryKafkaBrokers, requiredString(parsed, 'topic.prefix'));
   return {
     connection,
+    preferTls: sslMode === 'preferred',
     serverId: Number(parsed.getLong('database.server.id')),
     topicPrefix: requiredString(parsed, 'topic.prefix'),
     topicNamingStrategy: createTopicNamingStrategyFromParsed(parsed, topicNamingStrategies, TopicNamingStrategyClassName.default),
@@ -1159,7 +1246,22 @@ function mysqlOptions(
     tombstonesOnDelete: parsed.getBoolean('tombstones.on.delete') ?? true,
     provideTransactionMetadata: parsed.getBoolean('provide.transaction.metadata') ?? false,
     ignoreGtidOnRecovery: parsed.getBoolean('gtid.ignore.on.recovery') ?? false,
-    maxTransactionEvents: parsed.getInt('max.transaction.events') ?? 100_000,
+    ...(maxTransactionEvents === undefined ? {} : { maxTransactionEvents }),
+    maxQueueSize: parsed.getInt('max.queue.size') ?? 8_192,
+    reconnect: { maxRetries: configuredRetries(parsed) },
+    ...(columnIncludeList === undefined ? {} : { columnIncludeList }),
+    ...(columnExcludeList === undefined ? {} : { columnExcludeList }),
+    ...(snapshotIncludeCollectionList === undefined ? {} : { snapshotIncludeCollectionList }),
+    snapshotSelectStatementOverrides: parseSnapshotSelectStatementOverrides(parsed, config),
+    snapshotLockingMode: parsed.getString('snapshot.locking.mode') as 'minimal' | 'extended' | 'none',
+    snapshotLockTimeoutMs: Number(parsed.getLong('snapshot.lock.timeout.ms') ?? 10_000n),
+    skippedOperations: parseSkippedOperations(parsed),
+    timePrecisionMode: parsed.getString('time.precision.mode') as TemporalPrecisionMode,
+    decimalHandlingMode: parsed.getString('decimal.handling.mode') as 'precise' | 'string' | 'double',
+    bigintUnsignedHandlingMode: parsed.getString('bigint.unsigned.handling.mode') as 'precise' | 'long',
+    binaryHandlingMode: parsed.getString('binary.handling.mode') as 'bytes' | 'base64' | 'base64-url-safe' | 'hex',
+    heartbeatIntervalMs: parsed.getInt('heartbeat.interval.ms') ?? 0,
+    ...(heartbeatActionQuery === undefined ? {} : { heartbeatActionQuery }),
     ...(signalDataCollectionList === undefined ? {} : { signalDataCollectionList }),
     incrementalSnapshotChunkSize: parsed.getInt('incremental.snapshot.chunk.size') ?? 1024,
     incrementalSnapshotWatermarkingStrategy: (parsed.getString('incremental.snapshot.watermarking.strategy') ?? 'insert_insert') as 'insert_insert' | 'insert_delete',
@@ -1381,6 +1483,7 @@ function mongoOptions(
     ? parsed.getInt('cursor.max.await.time.ms') ?? 0
     : parsed.getInt('max.await.time.ms') ?? 1000;
   return {
+    reconnect: { maxRetries: configuredRetries(parsed) },
     connectionString,
     clientOptions,
     topicPrefix: requiredString(parsed, 'topic.prefix'),
@@ -1568,6 +1671,7 @@ function oracleOptions(
   const tableIncludeList = parsed.getList('table.include.list');
   const tableExcludeList = parsed.getList('table.exclude.list');
   const signalDataCollectionList = parsed.getList('signal.data.collection');
+  const maxTransactionEvents = parsed.getInt('max.transaction.events');
   return {
     connection: {
       connectString,
@@ -1582,6 +1686,7 @@ function oracleOptions(
     },
     topicPrefix: requiredString(parsed, 'topic.prefix'),
     connectionAdapter: parsed.getString('database.connection.adapter') as 'LogMiner' | 'OLR',
+    ...(maxTransactionEvents === undefined ? {} : { maxTransactionEvents }),
     ...(parsed.getString('database.connection.adapter') !== 'OLR' ? {} : {
       openLogReplicator: {
         source: requiredString(parsed, 'openlogreplicator.source'),
@@ -1644,6 +1749,17 @@ function oracleConnectStringFromDatabaseUrl(databaseUrl: string): string {
   return connectString;
 }
 
+function sqlServerDatabase(parsed: Configuration): string {
+  const names = parsed.getList('database.names') ?? [];
+  const single = parsed.getString('database.dbname');
+  const databases = new Set([...names, ...(single === undefined ? [] : [single])]);
+  if (databases.size === 1) return [...databases][0]!;
+  throw new ConfigurationError(databases.size === 0
+    ? 'database.names must name the SQL Server database to capture'
+    : `One SQL Server connector captures one database, but database.names and database.dbname name ${databases.size}; ` +
+      'run one connector for each database');
+}
+
 function sqlServerOptions(
   config: ConnectorConfig,
   snapshotters: SnapshotterRegistry,
@@ -1654,13 +1770,14 @@ function sqlServerOptions(
   const tableIncludeList = parsed.getList('table.include.list');
   const tableExcludeList = parsed.getList('table.exclude.list');
   const signalDataCollectionList = parsed.getList('signal.data.collection');
+  const maxTransactionEvents = parsed.getInt('max.transaction.events');
   return {
     connection: {
       server: requiredString(parsed, 'database.hostname'),
       port: parsed.getInt('database.port') ?? 1433,
       user: requiredString(parsed, 'database.user'),
       ...(parsed.getPassword('database.password') === undefined ? {} : { password: parsed.getPassword('database.password')!.value }),
-      database: requiredString(parsed, 'database.dbname'),
+      database: sqlServerDatabase(parsed),
       options: {
         encrypt: parsed.getBoolean('database.encrypt') ?? true,
         trustServerCertificate: parsed.getBoolean('database.trust.server.certificate') ?? false,
@@ -1680,6 +1797,8 @@ function sqlServerOptions(
     dataQueryMode: parsed.getString('data.query.mode') as 'direct' | 'function',
     streamingFetchSize: parsed.getInt('streaming.fetch.size') ?? 0,
     snapshotFetchSize: parsed.getInt('snapshot.fetch.size') ?? 1000,
+    ...(maxTransactionEvents === undefined ? {} : { maxTransactionEvents }),
+    reconnect: { maxRetries: configuredRetries(parsed) },
     ...(tableIncludeList === undefined ? {} : { tableIncludeList }),
     ...(tableExcludeList === undefined ? {} : { tableExcludeList }),
     tombstonesOnDelete: parsed.getBoolean('tombstones.on.delete') ?? true,
@@ -1693,6 +1812,12 @@ function sqlServerOptions(
     incrementalSnapshotOptionRecompile: parsed.getBoolean('incremental.snapshot.option.recompile') ?? false,
     ...(customConverterFactoryRegistry === undefined ? {} : { customConverterFactoryRegistry }),
   };
+}
+
+/** Connect counts retries from 0 and uses -1 for no limit. */
+function configuredRetries(config: Configuration): number {
+  const retries = config.getInt('errors.max.retries') ?? -1;
+  return retries < 0 ? Number.POSITIVE_INFINITY : retries;
 }
 
 function stringField(name: string, documentation: string, required = false): ConfigFieldDefinition {

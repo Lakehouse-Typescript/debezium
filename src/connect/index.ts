@@ -133,6 +133,7 @@ export {
   type ConnectorRuntimeState,
   type InitialConnectorState,
   type RestartConnectorOptions,
+  type SourceOffsetChange,
 } from './worker.js';
 export {
   ConnectRestApi,
@@ -178,6 +179,7 @@ export {
   type SinkErrorReporter,
   type SinkErrorStage,
   type SinkRecordFailureReport,
+  type SinkRecordBatchOptions,
   type SinkRecordSource,
   type SinkRecordSourceHandlers,
   type SinkSubscription,
@@ -263,6 +265,7 @@ export {
   SourceRecordWriterError,
   SourceWorker,
   type SourceRecordCommit,
+  type SourceConversionHandler,
   type SourceErrorReporter,
   type SourceRecordFailureReport,
   type SourceRecordWriter,

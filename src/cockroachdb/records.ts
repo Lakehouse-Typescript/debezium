@@ -6,6 +6,9 @@ import { SourceRecord } from '../connect/record.js';
 import { eventTimestampValues } from '../connect/timestamp.js';
 import type { CockroachTableId } from './changefeed.js';
 
+const INT64_MIN = -(2n ** 63n);
+const INT64_MAX = 2n ** 63n - 1n;
+
 export interface CockroachColumnDefinition {
   readonly name: string;
   readonly typeName: string;
@@ -37,6 +40,12 @@ export interface CockroachRecordContext {
   readonly sourceTimestampMs?: bigint;
   readonly sourceTimestampNanos?: bigint;
   readonly tombstonesOnDelete: boolean;
+  /** Replaces the operation that CockroachDB reports, such as `r` for a row of the initial scan. */
+  readonly operation?: OperationCode;
+  /** Whether `source.ts_hlc` contains the commit timestamp of the change. Defaults to true. */
+  readonly includeCommitTimestamp?: boolean;
+  /** Offset of a delete that a tombstone follows, so that a restart between the two repeats both. */
+  readonly precedingSourceOffset?: Readonly<Record<string, unknown>>;
 }
 
 export type CockroachChangefeedValue = Readonly<Record<string, unknown>>;
@@ -94,9 +103,8 @@ export function createCockroachSourceRecords(
   context: CockroachRecordContext,
 ): readonly SourceRecord[] {
   const payload = payloadOf(value);
-  const operation = operationCode(payload.op, payload.after, payload.before);
-  const updated = typeof payload.updated === 'string' ? payload.updated
-    : isRecord(payload.source) && typeof payload.source.ts_hlc === 'string' ? payload.source.ts_hlc : null;
+  const operation = context.operation ?? operationCode(payload.op, payload.after, payload.before);
+  const updated = context.includeCommitTimestamp === false ? null : cockroachCommitTimestamp(payload);
   const processingTimestampMs = BigInt(Date.now());
   const eventTimes = eventTimestampValues(processingTimestampMs);
   const keyObject = parseKey(keyJson, schemas.table.primaryKey);
@@ -115,8 +123,6 @@ export function createCockroachSourceRecords(
     : objectStruct(schemas.keySchema, keyObject, schemas.table.columns);
   if (isRecord(payload.before)) {
     envelopeValue.put('before', objectStruct(schemas.beforeSchema, payload.before, schemas.table.columns, true));
-  } else if ((operation === 'u' || operation === 'd') && keyObject !== null) {
-    envelopeValue.put('before', objectStruct(schemas.beforeSchema, keyObject, schemas.table.columns, true));
   }
   if (isRecord(payload.after)) {
     envelopeValue.put('after', objectStruct(schemas.rowSchema, payload.after, schemas.table.columns));
@@ -136,16 +142,43 @@ export function createCockroachSourceRecords(
     key,
     timestamp: Number(processingTimestampMs),
   } as const;
-  const eventRecord = new SourceRecord({ ...base, valueSchema: schemas.envelope.schema, value: envelopeValue });
-  if (operation !== 'd' || context.tombstonesOnDelete === false || key === null) return Object.freeze([eventRecord]);
+  const event = { ...base, valueSchema: schemas.envelope.schema, value: envelopeValue };
+  if (operation !== 'd' || context.tombstonesOnDelete === false || key === null) {
+    return Object.freeze([new SourceRecord(event)]);
+  }
   return Object.freeze([
-    eventRecord,
+    new SourceRecord({ ...event, sourceOffset: context.precedingSourceOffset ?? context.sourceOffset }),
     new SourceRecord({ ...base, valueSchema: null, value: null }),
   ]);
 }
 
 export function isCockroachResolvedValue(value: CockroachChangefeedValue): boolean {
   return typeof payloadOf(value).resolved === 'string';
+}
+
+/** Returns the hybrid logical clock timestamp at which the change was committed. */
+export function cockroachCommitTimestamp(value: CockroachChangefeedValue): string | null {
+  const payload = payloadOf(value);
+  if (typeof payload.updated === 'string') return payload.updated;
+  return isRecord(payload.source) && typeof payload.source.ts_hlc === 'string' ? payload.source.ts_hlc : null;
+}
+
+/** Compares two hybrid logical clock timestamps without losing digits. */
+export function compareCockroachHlc(first: string, second: string): number {
+  const [left, right] = [hlcParts(first), hlcParts(second)];
+  const wall = left.wallNanos - right.wallNanos;
+  const difference = wall === 0n ? left.logical - right.logical : wall;
+  return difference < 0n ? -1 : difference > 0n ? 1 : 0;
+}
+
+export function isCockroachHlc(value: string | null): value is string {
+  return value !== null && /^\d+(?:\.\d{1,10})?$/.test(value);
+}
+
+function hlcParts(value: string): { readonly wallNanos: bigint; readonly logical: bigint } {
+  if (!isCockroachHlc(value)) throw new ConnectDataError(`Invalid CockroachDB HLC timestamp ${value}`);
+  const [wall, logical = ''] = value.split('.');
+  return { wallNanos: BigInt(wall!), logical: BigInt(logical.padEnd(10, '0')) };
 }
 
 export function parseCockroachTimestamp(value: string | null): { readonly epochSeconds: bigint; readonly nanoseconds: number } | null {
@@ -244,14 +277,13 @@ function convertColumnValue(value: unknown, column: CockroachColumnDefinition, s
   const typeName = (column.userDefinedTypeName ?? column.typeName).toUpperCase();
   const numberText = value instanceof JsonNumber ? value.value : typeof value === 'number' ? String(value) : null;
   if (/^(BOOL|BOOLEAN)$/.test(typeName)) return value === true || value === 'true';
-  if (/^(INT2|SMALLINT|SMALLSERIAL)$/.test(typeName)) return toInteger(value, 16);
-  if (/^(INT4|INT|INTEGER|SERIAL)$/.test(typeName)) return toInteger(value, 32);
-  if (/^(INT8|BIGINT|BIGSERIAL)$/.test(typeName)) return BigInt(numberText ?? String(value));
-  if (/^(FLOAT4|REAL)$/.test(typeName)) return Number(numberText ?? value);
-  if (/^(FLOAT8|DOUBLE PRECISION)$/.test(typeName)) return Number(numberText ?? value);
+  if (/^(INT2|SMALLINT|SMALLSERIAL)$/.test(typeName)) return Number(toInteger(value, 16));
+  if (/^(INT4|INT|INTEGER|SERIAL)$/.test(typeName)) return Number(toInteger(value, 32));
+  if (/^(INT8|BIGINT|BIGSERIAL)$/.test(typeName)) return toInteger(value, 64);
+  if (/^(FLOAT4|REAL|FLOAT8|FLOAT|DOUBLE PRECISION)$/.test(typeName)) return floatValue(numberText ?? String(value));
   if (/^(NUMERIC|DECIMAL|DEC)$/.test(typeName)) {
     const exact = numberText ?? (typeof value === 'string' ? value : stringifyConnectJson(value));
-    return decimalToPlainString(exact);
+    return /^(?:NaN|[+-]?Inf(?:inity)?)$/i.test(exact) ? exact : decimalToPlainString(exact);
   }
   if (/^(BYTEA|BYTES|BLOB)$/.test(typeName)) {
     if (typeof value !== 'string') throw new ConnectDataError(`CockroachDB ${column.name} byte value must be a string`);
@@ -260,16 +292,17 @@ function convertColumnValue(value: unknown, column: CockroachColumnDefinition, s
   if (typeName === 'DATE') return dateDays(String(value));
   if (/^(TIME|TIME WITHOUT TIME ZONE)$/.test(typeName)) return timeMicros(String(value));
   if (/^(TIMESTAMP|TIMESTAMP WITHOUT TIME ZONE)$/.test(typeName)) {
-    const parsed = parseCockroachTimestamp(String(value));
-    if (parsed === null) return null;
-    return eventTimestampValues(parsed).microseconds;
+    return timestampMicros(String(value));
   }
   if (/^(TIMESTAMPTZ|TIMESTAMP WITH TIME ZONE)$/.test(typeName)) return normalizeZonedTemporal(String(value));
   if (/^(TIMETZ|TIME WITH TIME ZONE)$/.test(typeName)) return normalizeZonedTemporal(String(value));
-  if (typeName === 'JSON' || typeName === 'JSONB' || typeName.endsWith('[]')) {
-    return typeof value === 'string' ? value : stringifyConnectJson(value);
+  if (typeName === 'JSON' || typeName === 'JSONB') return stringifyConnectJson(value);
+  if (typeName === 'VECTOR') {
+    const elements = typeof value === 'string' ? parseConnectJson(Buffer.from(value, 'utf8')) : value;
+    if (!Array.isArray(elements)) throw new ConnectDataError(`CockroachDB ${column.name} vector value must be an array`);
+    return elements.map((element) => floatValue(element instanceof JsonNumber ? element.value : String(element)));
   }
-  if (schema.type === 'string') return value instanceof JsonNumber ? value.value : String(value);
+  if (schema.type === 'string') return typeof value === 'string' ? value : stringifyConnectJson(value);
   return value;
 }
 
@@ -281,7 +314,7 @@ function schemaForColumn(column: CockroachColumnDefinition): Schema {
   else if (/^(INT4|INT|INTEGER|SERIAL)$/.test(type)) builder = SchemaBuilder.int32();
   else if (/^(INT8|BIGINT|BIGSERIAL)$/.test(type)) builder = SchemaBuilder.int64();
   else if (/^(FLOAT4|REAL)$/.test(type)) builder = SchemaBuilder.float32();
-  else if (/^(FLOAT8|DOUBLE PRECISION)$/.test(type)) builder = SchemaBuilder.float64();
+  else if (/^(FLOAT8|FLOAT|DOUBLE PRECISION)$/.test(type)) builder = SchemaBuilder.float64();
   else if (/^(NUMERIC|DECIMAL|DEC)$/.test(type)) builder = SchemaBuilder.string();
   else if (/^(BYTEA|BYTES|BLOB)$/.test(type)) builder = SchemaBuilder.bytes();
   else if (type === 'DATE') builder = SchemaBuilder.int32().name('io.debezium.time.Date');
@@ -289,6 +322,8 @@ function schemaForColumn(column: CockroachColumnDefinition): Schema {
   else if (/^(TIMESTAMP|TIMESTAMP WITHOUT TIME ZONE)$/.test(type)) builder = SchemaBuilder.int64().name('io.debezium.time.MicroTimestamp');
   else if (/^(TIMETZ|TIME WITH TIME ZONE)$/.test(type)) builder = SchemaBuilder.string().name('io.debezium.time.ZonedTime');
   else if (/^(TIMESTAMPTZ|TIMESTAMP WITH TIME ZONE)$/.test(type)) builder = SchemaBuilder.string().name('io.debezium.time.ZonedTimestamp');
+  else if (type === 'JSON' || type === 'JSONB') builder = SchemaBuilder.string().name('io.debezium.data.Json').version(1);
+  else if (type === 'VECTOR') builder = SchemaBuilder.array(Schema.primitive('float64')).name('io.debezium.data.DoubleVector').version(1);
   else builder = SchemaBuilder.string();
   builder.optional();
   return builder.build();
@@ -307,7 +342,7 @@ function operationCode(value: unknown, after: unknown, before: unknown): Operati
 function parseKey(value: string | Uint8Array | null, primaryKey: readonly string[]): Readonly<Record<string, unknown>> | null {
   if (value === null || primaryKey.length === 0) return null;
   const parsed = parseConnectJson(typeof value === 'string' ? Buffer.from(value, 'utf8') : value);
-  const key = isRecord(parsed) && Object.hasOwn(parsed, 'payload') ? parsed.payload : parsed;
+  const key = isRecord(parsed) && Object.hasOwn(parsed, 'payload') && isRecord(parsed.schema) ? parsed.payload : parsed;
   if (isRecord(key)) return key;
   if (Array.isArray(key) && key.length === primaryKey.length) {
     return Object.freeze(Object.fromEntries(primaryKey.map((name, index) => [name, key[index]])));
@@ -320,12 +355,14 @@ function payloadOf(value: CockroachChangefeedValue): CockroachChangefeedValue {
   return isRecord(value.payload) ? value.payload : value;
 }
 
-function toInteger(value: unknown, bits: 16 | 32): number {
-  const parsed = BigInt(value instanceof JsonNumber ? value.value : String(value));
+function toInteger(value: unknown, bits: 16 | 32 | 64): bigint {
+  const text = value instanceof JsonNumber ? value.value : String(value);
+  if (!/^-?\d+$/.test(text)) throw new ConnectDataError(`Invalid CockroachDB integer value ${text}`);
+  const parsed = BigInt(text);
   const minimum = -(1n << BigInt(bits - 1));
   const maximum = (1n << BigInt(bits - 1)) - 1n;
   if (parsed < minimum || parsed > maximum) throw new ConnectDataError(`CockroachDB integer value exceeds int${bits}`);
-  return Number(parsed);
+  return parsed;
 }
 
 function decimalToPlainString(value: string): string {
@@ -341,10 +378,41 @@ function decimalToPlainString(value: string): string {
   return `${sign}${digits.slice(0, decimalIndex)}.${digits.slice(decimalIndex)}`;
 }
 
-function dateDays(value: string): number {
-  const time = Date.parse(`${value}T00:00:00.000Z`);
-  if (!Number.isFinite(time) || time % 86_400_000 !== 0) throw new ConnectDataError(`Invalid CockroachDB date ${value}`);
-  return time / 86_400_000;
+function floatValue(text: string): number {
+  if (/^\+?Inf(?:inity)?$/i.test(text)) return Number.POSITIVE_INFINITY;
+  if (/^-Inf(?:inity)?$/i.test(text)) return Number.NEGATIVE_INFINITY;
+  const value = Number(text);
+  if (Number.isNaN(value) && !/^NaN$/i.test(text)) throw new ConnectDataError(`Invalid CockroachDB float value ${text}`);
+  return value;
+}
+
+/** Uses the values that Debezium emits for infinite dates and timestamps. */
+function dateDays(value: string): number | null {
+  if (/^\+?infinity$/i.test(value)) return null;
+  if (/^-infinity$/i.test(value)) return -2_147_472_691;
+  const match = /^([+-]?\d+)-(\d{2})-(\d{2})( BC)?$/.exec(value);
+  if (match === null) throw new ConnectDataError(`Invalid CockroachDB date ${value}`);
+  return epochDay(match[1]!, match[2]!, match[3]!, match[4] !== undefined);
+}
+
+function timestampMicros(value: string): bigint | null {
+  if (/^\+?infinity$/i.test(value)) return INT64_MAX;
+  if (/^-infinity$/i.test(value)) return INT64_MIN;
+  const match = /^([+-]?\d+)-(\d{2})-(\d{2})[T ](\d{2}:\d{2}:\d{2}(?:\.\d+)?)(?:Z|[+-]00(?::?00)*)?( BC)?$/i.exec(value);
+  if (match === null) throw new ConnectDataError(`Invalid CockroachDB timestamp ${value}`);
+  const days = epochDay(match[1]!, match[2]!, match[3]!, match[5] !== undefined);
+  const micros = BigInt(days) * 86_400_000_000n + timeMicros(match[4]!);
+  return micros < INT64_MIN || micros > INT64_MAX ? null : micros;
+}
+
+function epochDay(yearText: string, monthText: string, dayText: string, beforeChrist: boolean): number {
+  const month = Number(monthText);
+  const year = (beforeChrist ? 1 - Number(yearText) : Number(yearText)) - (month <= 2 ? 1 : 0);
+  const era = Math.floor(year / 400);
+  const yearOfEra = year - era * 400;
+  const dayOfYear = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + Number(dayText) - 1;
+  const dayOfEra = yearOfEra * 365 + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100) + dayOfYear;
+  return era * 146_097 + dayOfEra - 719_468;
 }
 
 function timeMicros(value: string): bigint {
@@ -355,8 +423,14 @@ function timeMicros(value: string): bigint {
 }
 
 function normalizeZonedTemporal(value: string): string {
-  const normalized = value.trim().replace(' ', 'T');
-  if (/Z$/i.test(normalized) || /[+-]\d{2}:\d{2}$/.test(normalized)) return normalized;
+  if (/^[+-]?infinity$/i.test(value)) return value;
+  const beforeChrist = /^(\d+)(-.*) BC$/.exec(value.trim());
+  if (beforeChrist !== null) {
+    const year = 1 - Number(beforeChrist[1]);
+    return normalizeZonedTemporal(`${year < 0 ? '-' : ''}${String(Math.abs(year)).padStart(4, '0')}${beforeChrist[2]}`);
+  }
+  const normalized = value.trim().replace(' ', 'T').replace(/([+-]\d{2}:\d{2}):00$/, '$1');
+  if (/Z$/i.test(normalized) || /[+-]\d{2}:\d{2}(?::\d{2})?$/.test(normalized)) return normalized;
   if (/[+-]\d{4}$/.test(normalized)) return normalized.replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
   if (/[+-]\d{2}$/.test(normalized)) return normalized.replace(/([+-]\d{2})$/, '$1:00');
   return `${normalized}Z`;

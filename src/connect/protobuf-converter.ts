@@ -1,5 +1,5 @@
 import * as protobuf from 'protobufjs';
-import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition, type SchemaOptions } from './data.js';
+import { ConnectDataError, RetriableConnectError, Schema, Struct, type SchemaFieldDefinition, type SchemaOptions } from './data.js';
 import type { Converter, SchemaAndValue } from './converter.js';
 import type { RecordHeader } from './record.js';
 
@@ -318,7 +318,7 @@ class ProtobufSchemaRegistryClient {
         throw new ConnectDataError(`Schema Registry ${url} returned invalid JSON`, { cause: error });
       }
     }
-    throw new ConnectDataError('Could not reach a configured Schema Registry URL', {
+    throw new RetriableConnectError('Could not reach a configured Schema Registry URL', {
       cause: errors.length === 1 ? errors[0] : new AggregateError(errors),
     });
   }

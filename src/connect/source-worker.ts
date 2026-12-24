@@ -8,7 +8,12 @@ import type {
   SourceTaskContext,
 } from './connector.js';
 import { ConnectDataError, RetriableConnectError } from './data.js';
-import { connectRetryBackoff, createConnectErrorHandlingSettings, type ConnectErrorHandlingSettings } from './error-handling.js';
+import {
+  connectRetryBackoff,
+  createConnectErrorHandlingSettings,
+  type ConnectConversionStage,
+  type ConnectErrorHandlingSettings,
+} from './error-handling.js';
 import { canonicalSourcePartition, type SourceOffsetStore } from './offset-store.js';
 import type { SourceRecord } from './record.js';
 import type { TransformationChain } from './transforms.js';
@@ -16,7 +21,7 @@ import { validateConnectorConfig } from './connector-validation.js';
 import type { WorkerTaskState, WorkerTaskStateChange } from './worker-state.js';
 import { PauseGate } from './pause-gate.js';
 import { ConnectorLifecycle } from './connector-lifecycle.js';
-import { InProcessSignalChannel, parseStandardSignalCommand } from './signals.js';
+import { InProcessSignalChannel, parseStandardSignalCommand, warnIgnoredSignal } from './signals.js';
 import { SchemaNameAdjuster } from './schema-name-adjuster.js';
 
 export interface SourceRecordCommit {
@@ -38,8 +43,20 @@ export class SourceRecordWriterError extends Error {
   }
 }
 
+/**
+ * Runs one converter call with the connector's error handling. Resolves to undefined when the failure is tolerated;
+ * the writer then skips the record and still reports it as committed.
+ */
+export type SourceConversionHandler = <T>(
+  record: SourceRecord,
+  stage: ConnectConversionStage,
+  operation: () => Promise<T> | T,
+) => Promise<{ readonly value: T } | undefined>;
+
 export interface SourceRecordWriter {
   start?(): Promise<void> | void;
+  /** Called before start when the connector configures error handling that covers converters. */
+  useConversionHandler?(handler: SourceConversionHandler): void;
   writeBatch(records: readonly SourceRecord[]): Promise<void | readonly SourceRecordCommit[]>;
   close?(): Promise<void> | void;
 }
@@ -49,7 +66,7 @@ export interface SourceRecordFailureReport {
   readonly taskId: number;
   readonly record: SourceRecord;
   readonly error: unknown;
-  readonly stage: 'TRANSFORMATION';
+  readonly stage: ConnectConversionStage | 'TRANSFORMATION';
   readonly log: boolean;
   readonly includeRecordInLog: boolean;
   readonly deadLetterQueue?: Readonly<{
@@ -117,6 +134,7 @@ export class SourceWorker {
   private readonly errorHandling: ConnectErrorHandlingSettings;
   private readonly errorReporter: SourceErrorReporter | undefined;
   private readonly schemaNameAdjuster: SchemaNameAdjuster;
+  private readonly origins = new WeakMap<SourceRecord, { readonly record: SourceRecord; readonly taskId: number }>();
   readonly signalChannel: InProcessSignalChannel;
   private readonly maxTasks: number;
   private readonly providedTaskConfigs: readonly ConnectorConfig[] | undefined;
@@ -291,6 +309,10 @@ export class SourceWorker {
     try {
       await validateConnectorConfig(this.connector, this.config);
       if (signal.aborted) throw signal.reason;
+      if (this.errorHandling.tolerance === 'all' || this.errorHandling.retryTimeoutMs !== 0 ||
+        this.errorHandling.logEnabled || this.errorHandling.deadLetterQueueTopic !== undefined) {
+        this.writer.useConversionHandler?.((record, stage, operation) => this.convert(record, stage, operation, signal));
+      }
       await this.writer.start?.();
       if (signal.aborted) throw signal.reason;
       if (this.startConnector) {
@@ -347,7 +369,6 @@ export class SourceWorker {
           task,
           taskContext.signalChannel,
           signal,
-          context.raiseError,
         ));
       }
       if (this.startConnector) await this.onTasksStarted?.(taskConfigs);
@@ -442,7 +463,6 @@ export class SourceWorker {
     task: SourceTask,
     signalChannel: NonNullable<SourceTaskContext['signalChannel']>,
     signal: AbortSignal,
-    raiseError: (error: Error) => void,
   ): Promise<void> {
     while (!signal.aborted && signalChannel.isOpen) {
       const next = await signalChannel.next(signal);
@@ -450,10 +470,7 @@ export class SourceWorker {
       try {
         await task.handleSignal?.(next, parseStandardSignalCommand(next) ?? undefined);
       } catch (error) {
-        if (!signal.aborted) {
-          raiseError(error instanceof Error ? error : new ConnectDataError(String(error)));
-        }
-        return;
+        if (!signal.aborted) warnIgnoredSignal(next, error);
       }
     }
   }
@@ -471,7 +488,7 @@ export class SourceWorker {
         nextRecord = 0;
         outputRecordsForPolledBatch.clear();
         pendingCommits = [];
-        const polledRecords = await task.poll();
+        const polledRecords = await this.poll(task);
         if (signal.aborted) return;
         await this.pauseGate.wait(signal);
         if (signal.aborted) return;
@@ -498,9 +515,9 @@ export class SourceWorker {
         try {
           output = this.transformations === undefined
             ? adjustedRecord
-            : await this.retryTransformation(signal, () => this.transformations!.applyAsync(adjustedRecord));
+            : await this.retryRecordOperation(signal, () => this.transformations!.applyAsync(adjustedRecord));
         } catch (error) {
-          if (!await this.handleTransformationFailure(taskId, record, error, signal)) throw error;
+          if (!await this.handleRecordFailure(taskId, record, error, 'TRANSFORMATION', signal)) throw error;
           continue;
         }
         if (output === null) continue;
@@ -508,6 +525,7 @@ export class SourceWorker {
           throw new ConnectDataError('Source transformations returned the same output record more than once in a batch');
         }
         outputRecordsForPolledBatch.add(output);
+        this.origins.set(output, { record, taskId });
         outputBySource.set(record, output);
         sourceByOutput.set(output, record);
       }
@@ -617,7 +635,31 @@ export class SourceWorker {
     }
   }
 
-  private async retryTransformation<T>(signal: AbortSignal, operation: () => Promise<T> | T): Promise<T> {
+  private async poll(task: SourceTask): Promise<readonly SourceRecord[] | null> {
+    try {
+      return await task.poll();
+    } catch (error) {
+      if (error instanceof RetriableConnectError) return null;
+      throw error;
+    }
+  }
+
+  private async convert<T>(
+    output: SourceRecord,
+    stage: ConnectConversionStage,
+    operation: () => Promise<T> | T,
+    signal: AbortSignal,
+  ): Promise<{ readonly value: T } | undefined> {
+    try {
+      return { value: await this.retryRecordOperation(signal, operation) };
+    } catch (error) {
+      const origin = this.origins.get(output);
+      if (!await this.handleRecordFailure(origin?.taskId ?? 0, origin?.record ?? output, error, stage, signal)) throw error;
+      return undefined;
+    }
+  }
+
+  private async retryRecordOperation<T>(signal: AbortSignal, operation: () => Promise<T> | T): Promise<T> {
     const startedAt = Date.now();
     const timeout = this.errorHandling.retryTimeoutMs;
     const deadline = timeout < 0 ? Number.POSITIVE_INFINITY : startedAt + timeout;
@@ -627,22 +669,25 @@ export class SourceWorker {
         return await operation();
       } catch (error) {
         const now = Date.now();
-        if (!(error instanceof RetriableConnectError) || timeout === 0 || now >= deadline || signal.aborted) throw error;
+        if (!(error instanceof RetriableConnectError) || timeout === 0 || now >= deadline) throw error;
+        if (signal.aborted) throw signal.reason;
         const delay = this.errorHandling.retryUsesConnectBackoff
           ? connectRetryBackoff(attempt++, this.errorHandling.retryMaxDelayMs)
           : this.errorHandling.retryDelayMs;
         await wait(Math.min(delay, Math.max(0, deadline - now)), signal);
-        if (signal.aborted) throw error;
+        if (signal.aborted) throw signal.reason;
       }
     }
   }
 
-  private async handleTransformationFailure(
+  private async handleRecordFailure(
     taskId: number,
     record: SourceRecord,
     error: unknown,
+    stage: ConnectConversionStage | 'TRANSFORMATION',
     signal: AbortSignal,
   ): Promise<boolean> {
+    if (signal.aborted && Object.is(error, signal.reason)) return false;
     if (this.errorHandling.logEnabled || this.errorHandling.deadLetterQueueTopic !== undefined) {
       const deadLetterQueue = this.errorHandling.deadLetterQueueTopic === undefined
         ? undefined
@@ -656,7 +701,7 @@ export class SourceWorker {
         taskId,
         record,
         error,
-        stage: 'TRANSFORMATION',
+        stage,
         log: this.errorHandling.logEnabled,
         includeRecordInLog: this.errorHandling.logIncludeRecord,
         ...(deadLetterQueue === undefined ? {} : { deadLetterQueue }),
@@ -679,7 +724,7 @@ async function waitForAbort(signal: AbortSignal): Promise<void> {
 }
 
 async function wait(milliseconds: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted || milliseconds === 0) return;
+  if (signal.aborted) return;
   await new Promise<void>((resolve) => {
     const timer = setTimeout(done, milliseconds);
     signal.addEventListener('abort', done, { once: true });

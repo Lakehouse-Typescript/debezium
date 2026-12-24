@@ -1,9 +1,9 @@
-import { Binary, Decimal128, EJSON, Int32, Long, ObjectId, Timestamp } from 'bson';
+import { Binary, Decimal128, Double, EJSON, Int32, Long, ObjectId, Timestamp } from 'bson';
 import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition, type SchemaOptions } from '../connect/data.js';
 import type { ConnectRecord } from '../connect/record.js';
 import type { Transformation } from '../connect/transforms.js';
 import { Envelope } from '../connect/envelope.js';
-import { convertMongoDocumentPair } from './extract-new-document-state.js';
+import { convertMongoDocumentPair, parseExtendedJson } from './extract-new-document-state.js';
 
 interface MappingField {
   readonly name: string;
@@ -276,17 +276,15 @@ function convertMappedValue(value: unknown, schema: Schema, pointer: string, ori
       return Math.floor(timestampMillis(value) / 86_400_000);
     case 'org.apache.kafka.connect.data.Time':
     case 'io.debezium.time.Time':
-      return new Date(timestampMillis(value)).getUTCHours() * 3_600_000 +
-        new Date(timestampMillis(value)).getUTCMinutes() * 60_000 +
-        new Date(timestampMillis(value)).getUTCSeconds() * 1_000 +
-        new Date(timestampMillis(value)).getUTCMilliseconds();
+      return millisOfDay(value);
     case 'io.debezium.time.MicroTime':
-      return BigInt(timestampMillis(value) % 86_400_000) * 1_000n;
+      return BigInt(millisOfDay(value)) * 1_000n;
     case 'io.debezium.time.NanoTime':
-      return BigInt(timestampMillis(value) % 86_400_000) * 1_000_000n;
+      return BigInt(millisOfDay(value)) * 1_000_000n;
     case 'io.debezium.time.ZonedTimestamp':
-    case 'io.debezium.time.ZonedTime':
       return value instanceof Date ? value.toISOString() : String(value);
+    case 'io.debezium.time.ZonedTime':
+      return value instanceof Date ? value.toISOString().split('T')[1] : String(value);
     case 'io.debezium.time.Year':
       return value instanceof Date ? value.getUTCFullYear() : checkedNumber(value, 'int32');
     case 'io.debezium.time.MicroDuration':
@@ -317,7 +315,7 @@ function convertMappedValue(value: unknown, schema: Schema, pointer: string, ori
     case 'string':
       if (typeof value === 'string') return value;
       if (value instanceof ObjectId) return value.toHexString();
-      if (value instanceof Decimal128 || value instanceof Long || value instanceof Int32) return value.toString();
+      if (value instanceof Decimal128 || value instanceof Long || value instanceof Int32 || value instanceof Double) return value.toString();
       if (typeof value === 'number' || typeof value === 'bigint' || typeof value === 'boolean') return String(value);
       if (value instanceof Date) return value.toISOString();
       throw new ConnectDataError('Expected a scalar value for string mapping');
@@ -335,7 +333,7 @@ function parseDocument(value: unknown, field: string): Readonly<Record<string, u
   if (typeof value !== 'string') throw new ConnectDataError('MongoDB ' + field + ' must be an Extended JSON string');
   let document: unknown;
   try {
-    document = EJSON.parse(value, { relaxed: false });
+    document = parseExtendedJson(value);
   } catch (error) {
     throw new ConnectDataError('MongoDB ' + field + ' contains invalid Extended JSON', { cause: error });
   }
@@ -419,7 +417,7 @@ function finiteNumber(value: unknown): number {
 }
 
 function decimalText(value: unknown): string {
-  if (value instanceof Decimal128 || value instanceof Long || value instanceof Int32) return value.toString();
+  if (value instanceof Decimal128 || value instanceof Long || value instanceof Int32 || value instanceof Double) return value.toString();
   if (typeof value === 'number' || typeof value === 'bigint' || typeof value === 'string') return String(value);
   throw new ConnectDataError('Expected a BSON number or numeric string');
 }
@@ -430,6 +428,11 @@ function timestampMillis(value: unknown): number {
   const numeric = finiteNumber(value);
   if (!Number.isSafeInteger(numeric)) throw new ConnectDataError('Expected a millisecond timestamp');
   return numeric;
+}
+
+function millisOfDay(value: unknown): number {
+  const milliseconds = timestampMillis(value);
+  return milliseconds - Math.floor(milliseconds / 86_400_000) * 86_400_000;
 }
 
 function encodeDecimal(text: string, scale: number): Uint8Array {

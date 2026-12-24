@@ -139,7 +139,7 @@ test('JDBC only truncates for an envelope operation', () => {
   assert.equal(resolveJdbcSinkChange(truncate, options).operation, 'truncate');
 });
 
-test('timezone conversion uses the same offset sign at every precision', () => {
+test('timezone conversion reads timestamps as wall clock time in the target zone at every precision', () => {
   const row = Schema.struct([
     { name: 'ms', schema: Schema.primitive('int64', { name: 'io.debezium.time.Timestamp' }) },
     { name: 'us', schema: Schema.primitive('int64', { name: 'io.debezium.time.MicroTimestamp' }) },
@@ -156,9 +156,9 @@ test('timezone conversion uses the same offset sign at every precision', () => {
     });
     new TimezoneConverter({ 'converted.timezone': zone }).apply(record);
     const after = value.get('after');
-    assert.equal(after.get('ms'), seconds * 1000n);
-    assert.equal(after.get('us'), seconds * 1_000_000n);
-    assert.equal(after.get('ns'), seconds * 1_000_000_000n);
-    assert.equal(value.get('source').get('ts_ms'), seconds * 1000n);
+    assert.equal(after.get('ms'), -seconds * 1000n);
+    assert.equal(after.get('us'), -seconds * 1_000_000n);
+    assert.equal(after.get('ns'), -seconds * 1_000_000_000n);
+    assert.equal(value.get('source').get('ts_ms'), 0n);
   }
 });

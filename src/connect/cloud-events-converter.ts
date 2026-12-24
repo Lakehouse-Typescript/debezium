@@ -143,6 +143,9 @@ export class CloudEventsConverter implements Converter {
     const transaction = this.metadataSources.global === 'header'
       ? optionalStructHeader(headers, EnvelopeFieldName.TRANSACTION)
       : optionalStructField(value, EnvelopeFieldName.TRANSACTION);
+    const transactionSchema = this.metadataSources.global === 'header'
+      ? transaction?.schema ?? null
+      : schema.field(EnvelopeFieldName.TRANSACTION)?.schema ?? null;
     const connectorType = requireStringField(source, 'connector');
     const sourceName = sourceField(source, 'name');
     const eventId = this.eventId(source, headers);
@@ -154,6 +157,7 @@ export class CloudEventsConverter implements Converter {
       source,
       operation,
       transaction,
+      transactionSchema,
       sourceName,
       eventId,
       eventType,
@@ -197,6 +201,9 @@ export class CloudEventsConverter implements Converter {
     const transaction = this.metadataSources.global === 'header'
       ? optionalStructHeader(headers, EnvelopeFieldName.TRANSACTION)
       : optionalStructField(value, EnvelopeFieldName.TRANSACTION);
+    const transactionSchema = this.metadataSources.global === 'header'
+      ? transaction?.schema ?? null
+      : schema.field(EnvelopeFieldName.TRANSACTION)?.schema ?? null;
     const connectorType = requireStringField(source, 'connector');
     const sourceName = sourceField(source, 'name');
     const eventId = this.eventId(source, headers);
@@ -222,14 +229,14 @@ export class CloudEventsConverter implements Converter {
     if (this.serializerType === 'avro') {
       if (dataBytes === null) throw new ConnectDataError('Avro CloudEvents require an Avro data payload');
       const event = this.buildCloudEvent(
-        source, operation, transaction, sourceName, eventId, eventType, eventTime,
+        source, operation, transaction, transactionSchema, sourceName, eventId, eventType, eventTime,
         dataContentType, dataSchemaUri, dataSchema, dataBytes, headers,
       );
       return fromConnectDataAsync(this.requireAvroConverter(), topic, event.schema, event.value);
     }
 
     const event = this.buildCloudEvent(
-      source, operation, transaction, sourceName, eventId, eventType, eventTime,
+      source, operation, transaction, transactionSchema, sourceName, eventId, eventType, eventTime,
       dataContentType, dataSchemaUri, dataSchema, dataBytes, headers,
     );
     const jsonEvent = structToPlainObject(event.value, event.schema);
@@ -323,6 +330,7 @@ export class CloudEventsConverter implements Converter {
     source: Struct,
     operation: string,
     transaction: Struct | null,
+    transactionSchema: Schema | null,
     sourceName: unknown,
     id: string,
     type: string,
@@ -346,7 +354,7 @@ export class CloudEventsConverter implements Converter {
       fields.push({ name: 'traceparent', schema: Schema.primitive('string', { optional: true }) });
     }
     const extensions = this.extensionAttributesEnable
-      ? extensionFields(source.schema, transaction?.schema ?? null)
+      ? extensionFields(source.schema, transactionSchema)
       : [];
     fields.push(...extensions.map((extension) => ({ name: extension.name, schema: extension.schema })));
     fields.push({
@@ -522,10 +530,9 @@ function adjustSchemaName(name: string, mode: 'none' | 'avro' | 'avro_unicode'):
 }
 
 function propertiesWithPrefix(config: Readonly<Record<string, unknown>>, prefix: string): Record<string, unknown> {
-  const marker = `${prefix}.`;
   return Object.fromEntries(Object.entries(config)
-    .filter(([key]) => key.startsWith(marker))
-    .map(([key, value]) => [key.slice(marker.length), value]));
+    .filter(([key]) => key.startsWith(prefix))
+    .map(([key, value]) => [key.slice(prefix.length), value]));
 }
 
 function serializerType(value: unknown, fallback: SerializerType, name: string): SerializerType {

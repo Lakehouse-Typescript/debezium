@@ -9,6 +9,7 @@ import {
   type ProducerConfig,
 } from 'kafkajs';
 import { ConnectDataError } from './data.js';
+import { fetchTopicOffsets } from './kafka-topic.js';
 import {
   parseSchemaHistoryRecordValue,
   type SchemaHistoryRecord,
@@ -143,7 +144,7 @@ export class KafkaJsSchemaHistoryStore implements SchemaHistoryStore {
         }],
       });
     }
-    const partitions = await this.admin.fetchTopicOffsets(this.topic);
+    const partitions = await fetchTopicOffsets(this.admin, this.topic);
     const partition = partitions.find((entry) => entry.partition === 0);
     if (partition === undefined) throw new ConnectDataError(`Kafka schema history topic ${this.topic} has no partition 0`);
     const firstOffset = BigInt(partition.low);

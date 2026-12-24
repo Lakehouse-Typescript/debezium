@@ -35,10 +35,10 @@ export class SetSchemaMetadata<R extends ConnectRecord<R>> implements Transforma
   apply(record: R): R {
     const schema = this.target === 'key' ? record.keySchema : record.valueSchema;
     const value = this.target === 'key' ? record.key : record.value;
-    if (schema === null || value === null || (this.name === undefined && this.version === undefined)) return record;
+    if (schema === null || (this.name === undefined && this.version === undefined)) return record;
 
     const updatedSchema = withMetadata(schema, this.name, this.version);
-    const updatedValue = schema.type === 'struct'
+    const updatedValue = schema.type === 'struct' && value !== null
       ? copyStruct(requireStruct(value), updatedSchema)
       : value;
     if (this.target === 'key') {

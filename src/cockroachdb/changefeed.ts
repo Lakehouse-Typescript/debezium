@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { ConnectDataError } from '../connect/data.js';
 import type { NormalizedCockroachDbConnectorOptions } from './config.js';
 
 export interface CockroachTableId {
@@ -37,31 +38,54 @@ export function buildCockroachChangefeedQuery(
     const sinkUri = withSinkTlsParams(withTopicPrefix(options.sinkUri!, resolvedSinkTopicPrefix(options)), options);
     clauses.push(`INTO '${quoteLiteral(sinkUri)}'`);
   }
-  const withOptions: string[] = [];
-  if (options.sinkType === 'kafka') withOptions.push('full_table_name');
-  withOptions.push("envelope = 'enriched'");
-  withOptions.push("format = 'json'");
-  withOptions.push(`resolved = '${quoteLiteral(options.resolvedInterval)}'`);
+  const withOptions = new Map<string, string | null>();
+  if (options.sinkType === 'kafka') withOptions.set('full_table_name', null);
+  withOptions.set('envelope', 'enriched');
+  withOptions.set('format', 'json');
   const scan = initialScanOverride === undefined
     ? initialScan(options.snapshotMode, snapshotCompleted)
     : initialScanOverride;
-  if (scan !== null) withOptions.push(`initial_scan = '${scan}'`);
-  if (options.includeUpdated) withOptions.push('updated');
-  if (options.includeDiff) withOptions.push('diff');
+  // CockroachDB rejects resolved, updated, and diff together with initial_scan = 'only'.
+  if (scan !== 'only') {
+    withOptions.set('resolved', options.resolvedInterval);
+    withOptions.set('updated', null);
+    if (options.includeDiff) withOptions.set('diff', null);
+  }
+  if (scan !== null) withOptions.set('initial_scan', scan);
   if (options.enrichedProperties !== undefined && options.enrichedProperties.trim().length > 0) {
-    withOptions.push(`enriched_properties = '${quoteLiteral(options.enrichedProperties)}'`);
+    withOptions.set('enriched_properties', options.enrichedProperties);
   }
-  if (cursor !== null && cursor !== 'initial' && cursor !== 'now' && options.snapshotMode !== 'always') {
-    withOptions.push(`cursor = '${quoteLiteral(cursor)}'`);
-  }
-  if (options.sinkOptions !== undefined && options.sinkOptions.trim().length > 0) {
-    withOptions.push(quoteLiteral(options.sinkOptions));
-  }
+  if (cursor !== null && cursor !== 'initial' && cursor !== 'now') withOptions.set('cursor', cursor);
   if (options.sinkType === 'kafka' && options.kafkaSinkConfig !== undefined && options.kafkaSinkConfig.trim().length > 0) {
-    withOptions.push(`kafka_sink_config='${quoteLiteral(options.kafkaSinkConfig)}'`);
+    withOptions.set('kafka_sink_config', options.kafkaSinkConfig);
   }
-  clauses.push(`WITH ${withOptions.join(', ')}`);
+  for (const [name, value] of parseCockroachChangefeedOptions(options.sinkOptions)) withOptions.set(name, value);
+  clauses.push(`WITH ${[...withOptions]
+    .map(([name, value]) => value === null ? name : `${name} = '${quoteLiteral(value)}'`)
+    .join(', ')}`);
   return clauses.join(' ');
+}
+
+/** Reads the comma-separated `name=value` pairs of cockroachdb.changefeed.sink.options. */
+export function parseCockroachChangefeedOptions(text: string | undefined): ReadonlyMap<string, string | null> {
+  const options = new Map<string, string | null>();
+  if (text === undefined || text.trim().length === 0) return options;
+  const pattern = /\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*(?:'((?:[^']|'')*)'|([^,']*?)))?\s*(?:,|$)/y;
+  while (pattern.lastIndex < text.length) {
+    const position = pattern.lastIndex;
+    const match = pattern.exec(text);
+    if (match === null) {
+      throw new ConnectDataError(`cockroachdb.changefeed.sink.options is invalid near '${text.slice(position).trim()}'`);
+    }
+    const name = match[1]!.toLowerCase();
+    if (['envelope', 'format', 'cursor', 'initial_scan', 'full_table_name'].includes(name)) {
+      throw new ConnectDataError(`cockroachdb.changefeed.sink.options must not set ${name}; the connector controls it`);
+    }
+    // One event per column family would look like a row with missing columns.
+    if (name === 'split_column_families') continue;
+    options.set(name, match[2]?.replaceAll("''", "'") ?? match[3] ?? null);
+  }
+  return options;
 }
 
 function initialScan(mode: NormalizedCockroachDbConnectorOptions['snapshotMode'], snapshotCompleted: boolean): 'yes' | 'no' | 'only' | null {
