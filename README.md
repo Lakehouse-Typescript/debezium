@@ -4,7 +4,7 @@ Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
 
 An independent TypeScript toolkit for database change data capture. It provides Debezium-compatible records, source connectors, Connect-style workers, an embedded Engine, and a Server that sends records to a sink. The upstream Debezium project is maintained separately.
 
-[Quick start](#quick-start) · [Guides](#documentation) · [Development](#development) · [License](#license)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/debezium/blob/main/FEATURES.md) · [Guides](#documentation) · [Development](#development) · [License](#license)
 
 
 ## Quick start
