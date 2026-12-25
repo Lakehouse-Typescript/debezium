@@ -222,9 +222,15 @@ class FakeSqlServer {
         this.commit((number === null ? 10 : Buffer.from(number).readUInt32BE(4)) + 1, [{ table: name, insert: signal }]);
         return [];
       }
+      const types = this.columnTypes();
+      // Node 22.15 exposes SQLite rows as objects only.
+      if (!prepared.setReturnArrays || !prepared.columns) {
+        return prepared.all(parameters).map(row => Object.fromEntries(
+          Object.entries(row).map(([name, value]) => [name, driverValue(name, value, types.get(name))]),
+        ));
+      }
       prepared.setReturnArrays(true);
       const names = prepared.columns().map((column) => column.name);
-      const types = this.columnTypes();
       return prepared.all(parameters).map((values) => {
         const row = {};
         values.forEach((value, index) => {

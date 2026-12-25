@@ -1066,8 +1066,10 @@ export class PostgresConnector {
         sourceOffsets.push(sourceOffset);
       }
     }
-    if (records.length > 0) {
-      await this.sink.writeBatch(records, { sourceOffset: last.sourceOffset, sourceOffsets });
+    // Filtered transactions can advance the checkpoint without delivering a record.
+    const sourceOffset = sourceOffsets.at(-1);
+    if (sourceOffset !== undefined) {
+      await this.sink.writeBatch(records, { sourceOffset, sourceOffsets });
     }
     const checkpoint = { ...current, lsn: last.batch.lsn };
     await this.offsetStore.save(checkpoint);

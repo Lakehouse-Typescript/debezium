@@ -103,6 +103,27 @@ test('validates PostgreSQL streaming batch limits', () => {
   ]) assert.throws(() => normalizePostgresOptions({ ...options, ...invalid }));
 });
 
+test('a trailing empty transaction advances the checkpoint without changing the last record offset', async () => {
+  const events = [];
+  const connector = new PostgresConnector({
+    connection: { database: 'app' }, slotName: 'slot', publicationName: 'publication', topicPrefix: 'app',
+  }, {
+    async save(checkpoint) { events.push(['save', checkpoint.lsn]); },
+  }, {
+    async writeBatch(records, metadata) {
+      assert.equal(records.length, 1);
+      assert.equal(metadata.sourceOffset, metadata.sourceOffsets.at(-1));
+      events.push(['write', metadata.sourceOffset.lsn]);
+    },
+  });
+  connector.checkpoint = { lsn: '0/1' };
+  await connector.persistStreamingBatches([
+    { batch: { lsn: '0/2', records: [{ key: { id: 1 } }] }, sourceOffset: { lsn: 2n } },
+    { batch: { lsn: '0/3', records: [] }, sourceOffset: { lsn: 3n } },
+  ], { async acknowledge(lsn) { events.push(['ack', lsn]); } });
+  assert.deepEqual(events, [['write', 2n], ['save', '0/3'], ['ack', '0/3']]);
+});
+
 test('groups committed transactions and flushes idle records with their own offsets', { skip: !host }, async () => {
   await withDatabase(async ({ options, insert }) => {
     const offsets = new MemoryOffsetStore();
