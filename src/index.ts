@@ -627,6 +627,7 @@ export {
   PubSubServerSink,
   type PubSubServerClient,
   type PubSubServerPublisher,
+  type PubSubServerPublishOptions,
   type PubSubServerRecord,
   type PubSubServerSinkOptions,
 } from './server/pubsub-sink.js';

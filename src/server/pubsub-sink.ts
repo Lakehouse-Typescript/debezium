@@ -1,5 +1,4 @@
 import { optionalDependency } from '../core/optional-dependency.js';
-import type { PublishOptions } from '@google-cloud/pubsub';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
 import { SourceRecord } from '../connect/record.js';
@@ -19,8 +18,35 @@ export interface PubSubServerPublisher {
   publishMessage(message: { readonly data: Buffer; readonly attributes?: Readonly<Record<string, string>>; readonly orderingKey?: string }): Promise<string>;
 }
 
+/** Topic configuration passed by the sink to a publisher. */
+export interface PubSubServerPublishOptions {
+  readonly messageOrdering: boolean;
+  readonly batching: {
+    readonly maxMilliseconds: number;
+    readonly maxMessages: number;
+    readonly maxBytes: number;
+  };
+  readonly flowControlOptions?: {
+    readonly maxOutstandingMessages: number;
+    readonly maxOutstandingBytes: number;
+  };
+  readonly gaxOpts: {
+    readonly retry: {
+      readonly backoffSettings: {
+        readonly initialRetryDelayMillis: number;
+        readonly retryDelayMultiplier: number;
+        readonly maxRetryDelayMillis: number;
+        readonly initialRpcTimeoutMillis: number;
+        readonly rpcTimeoutMultiplier: number;
+        readonly maxRpcTimeoutMillis: number;
+        readonly totalTimeoutMillis: number;
+      };
+    };
+  };
+}
+
 export interface PubSubServerClient {
-  topic(name: string, options?: PublishOptions): PubSubServerPublisher;
+  topic(name: string, options: PubSubServerPublishOptions): PubSubServerPublisher;
   close(): Promise<void>;
 }
 
@@ -228,7 +254,7 @@ export class PubSubServerSink implements DebeziumServerSink<PubSubServerRecord> 
     return publisher;
   }
 
-  private publisherOptions(): PublishOptions {
+  private publisherOptions(): PubSubServerPublishOptions {
     return {
       messageOrdering: this.orderingEnabled,
       batching: {
