@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { optionalDependency } from '../core/optional-dependency.js';
-import type { CreateBatchOptions, EventData, EventDataBatch } from '@azure/event-hubs';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
 import { EngineChangeEvent, engineFormatSelectionFromConfig, type EngineFormatSelection, type EngineSerializationFormat } from '../engine/record-format.js';
@@ -13,10 +12,27 @@ export type EventHubsServerRecord = SourceRecord | EngineChangeEvent;
 export type EventHubsDynamicPartitionRouting = 'DEFAULT' | 'KEY' | 'PARTITIONID' | 'KEYPARTITION';
 export type EventHubsHashFunction = 'java' | 'md5' | 'sha1' | 'sha256';
 
+export interface EventHubsBatchOptions {
+  readonly partitionId?: string;
+  readonly partitionKey?: string;
+  readonly maxSizeInBytes?: number;
+}
+
+export interface EventHubsMessage {
+  readonly body: string | Buffer;
+  readonly properties: Record<string, string>;
+}
+
+/** A batch belongs to the producer that created it. */
+export interface EventHubsBatch {
+  readonly count: number;
+  tryAdd(message: EventHubsMessage): boolean;
+}
+
 export interface EventHubsServerProducer {
   getPartitionIds(): Promise<readonly string[]>;
-  createBatch(options?: CreateBatchOptions): Promise<EventDataBatch>;
-  sendBatch(batch: EventDataBatch): Promise<void>;
+  createBatch(options?: EventHubsBatchOptions): Promise<EventHubsBatch>;
+  sendBatch(batch: EventHubsBatch): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -123,7 +139,7 @@ export class EventHubsServerSink implements DebeziumServerSink<EventHubsServerRe
     if (latestPartitionIds.length === 0) throw new ConnectDataError('Event Hubs returned no partitions');
     this.partitionIds = Object.freeze([...latestPartitionIds]);
 
-    const batches = new Map<string, { readonly options: CreateBatchOptions; batch: EventDataBatch }>();
+    const batches = new Map<string, { readonly options: EventHubsBatchOptions; batch: EventHubsBatch }>();
     for (const record of records) {
       const body = eventBody(record);
       if (body === undefined) continue;
@@ -162,7 +178,7 @@ export class EventHubsServerSink implements DebeziumServerSink<EventHubsServerRe
     if (producer !== undefined) await producer.close();
   }
 
-  private routeFor(record: EventHubsServerRecord): { readonly key: string; readonly options: CreateBatchOptions } {
+  private routeFor(record: EventHubsServerRecord): { readonly key: string; readonly options: EventHubsBatchOptions } {
     if (this.configuredPartitionId !== '') {
       const partitionId = String(parsePartitionId(this.configuredPartitionId, 'partitionid'));
       return { key: `partition:${partitionId}`, options: { ...this.batchSizeOptions(), partitionId } };
@@ -197,11 +213,11 @@ export class EventHubsServerSink implements DebeziumServerSink<EventHubsServerRe
     return { key: `partition:${partitionId}`, options: { ...this.batchSizeOptions(), partitionId: String(partitionId) } };
   }
 
-  private batchSizeOptions(): CreateBatchOptions {
+  private batchSizeOptions(): EventHubsBatchOptions {
     return this.maxBatchSize === 0 ? {} : { maxSizeInBytes: this.maxBatchSize };
   }
 
-  private createBatch(routeOptions: CreateBatchOptions): Promise<EventDataBatch> {
+  private createBatch(routeOptions: EventHubsBatchOptions): Promise<EventHubsBatch> {
     if (this.producer === undefined) throw new ConnectDataError('Event Hubs producer is unavailable');
     return this.producer.createBatch(routeOptions);
   }
@@ -214,7 +230,7 @@ function eventBody(record: EventHubsServerRecord): string | Buffer | undefined {
   return undefined;
 }
 
-function eventData(record: EventHubsServerRecord, body: string | Buffer): EventData {
+function eventData(record: EventHubsServerRecord, body: string | Buffer): EventHubsMessage {
   const properties: Record<string, string> = {};
   const headers = record instanceof EngineChangeEvent && record.format?.value !== 'connect'
     ? record.headers
