@@ -73,6 +73,14 @@ Configure `connection.cloud.id` instead of `connection.url` for Elastic Cloud. B
 
 ### Kafka
 
+With acknowledgements enabled, the KafkaJS sink and source writer track each
+message's partition, including custom routing, and keep that route on retries.
+Every selected topic and partition must return a successful receipt before the
+source batch is acknowledged. The offset and status stores check their writes
+too. Keep the default `acks=all` for replicated delivery. Setting `acks=0`
+selects fire-and-forget delivery and skips receipt checks for the sink.
+
+
 The KafkaJS Server sink and source writer accept producer interceptors through `KafkaProducerInterceptorRegistry`. Configure `debezium.sink.kafka.producer.interceptor.classes=io.debezium.tracing.DebeziumTracingProducerInterceptor` to read trace context from Kafka headers and publish traced records.
 
 The sink splits large batches using an estimated 900 KiB send limit. Set `debezium.sink.kafka.batch.max.bytes` or the `maxBatchBytes` option to tune it for your broker. The estimate includes keys, values, headers, and framing. An individual record larger than the limit is sent on its own. Source records are acknowledged after all sends succeed, so a partial failure can replay records already delivered.

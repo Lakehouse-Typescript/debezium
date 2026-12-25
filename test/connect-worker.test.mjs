@@ -77,15 +77,23 @@ function fakeKafka(t, { settled = true } = {}) {
 
   const buffer = (value) => (value === null ? null : Buffer.from(value));
   t.mock.method(kafkajs.Kafka.prototype, 'consumer', (config) => new Consumer(config));
-  t.mock.method(kafkajs.Kafka.prototype, 'producer', () => ({
+  t.mock.method(kafkajs.Kafka.prototype, 'producer', (options = {}) => ({
+    route: options.createPartitioner?.(),
     async connect() {}, async disconnect() {},
     async send({ topic, messages }) {
       await nextTurn();
-      return messages.map(({ key, value, partition = 0 }) => {
+      const receipts = new Map();
+      for (const message of messages) {
+        const { key, value } = message;
+        const partitionMetadata = topics.get(topic).map((_, partitionId) => ({ partitionId, leader: 1 }));
+        const partition = this.route?.({ topic, partitionMetadata, message }) ?? message.partition ?? 0;
         const log = topics.get(topic)[partition];
         log.push({ key: buffer(key), value: buffer(value), offset: String(log.length) });
-        return { topicName: topic, partition, errorCode: 0, baseOffset: String(log.length - 1) };
-      }).slice(0, 1);
+        if (!receipts.has(partition)) {
+          receipts.set(partition, { topicName: topic, partition, errorCode: 0, baseOffset: String(log.length - 1) });
+        }
+      }
+      return [...receipts.values()];
     },
   }));
   t.mock.method(kafkajs.Kafka.prototype, 'admin', () => ({

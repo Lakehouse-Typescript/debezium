@@ -1,3 +1,4 @@
+import { acknowledge } from './fixtures/kafka-receipts.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SourceRecord } from '../dist/connect/record.js';
@@ -22,7 +23,7 @@ function makeSink(options = {}) {
   sink.producer = {
     async connect() {},
     async disconnect() {},
-    async sendBatch(batch) { sent.push(batch); },
+    async sendBatch(batch) { sent.push(batch); return acknowledge(sink, batch); },
   };
   return { sink, sent };
 }
@@ -52,6 +53,7 @@ test('counts UTF-8 and interceptor headers, and reports partial send failures', 
   sink.producer.sendBatch = async (batch) => {
     sent.push(batch);
     if (sent.length === 2) throw failure;
+    return acknowledge(sink, batch);
   };
   const sourceAcknowledgements = [];
   await sink.start();

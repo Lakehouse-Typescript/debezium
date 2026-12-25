@@ -1,3 +1,4 @@
+import { KafkaDelivery } from '../connect/kafka-delivery.js';
 import {
   Kafka,
   type IHeaders,
@@ -119,6 +120,7 @@ export function createKafkaJsServerSinkFromConfig(config: ConnectorConfig): Kafk
 }
 
 export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord> {
+  private readonly delivery = new KafkaDelivery();
   private readonly producer: Producer;
   private readonly keyConverter: Converter;
   private readonly valueConverter: Converter;
@@ -137,11 +139,11 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
       throw new ConnectDataError('Kafka maxBatchBytes must be a positive safe integer');
     }
     const kafka = new Kafka(options.kafka);
-    this.producer = kafka.producer({
+    this.producer = kafka.producer(this.delivery.config({
       allowAutoTopicCreation: true,
       idempotent: true,
       ...options.producer,
-    });
+    }));
     this.producerInterceptors = (options.producerInterceptorRegistry ?? createBuiltInKafkaProducerInterceptorRegistry())
       .create(options.producerInterceptorClasses ?? [], options.producerInterceptorConfig);
     const converters = createConnectConverterSet({
@@ -197,7 +199,7 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
     const pending = new Set(prepared.records);
     try {
       for (const batch of splitKafkaSendBatches(prepared.topicMessages, prepared.records, this.maxBatchBytes)) {
-        await this.producer.sendBatch({
+        await this.delivery.sendBatch(this.producer, {
           topicMessages: batch.topicMessages,
           acks: -1,
           ...this.options.send,

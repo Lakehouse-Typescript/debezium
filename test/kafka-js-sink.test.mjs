@@ -1,3 +1,4 @@
+import { acknowledge } from './fixtures/kafka-receipts.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SourceRecord } from '../dist/connect/record.js';
@@ -29,7 +30,7 @@ function makeSink(options = {}) {
   const calls = [];
   sink.producer = {
     async connect() { calls.push('connect'); },
-    async sendBatch(batch) { calls.push(batch); },
+    async sendBatch(batch) { calls.push(batch); return acknowledge(sink, batch); },
     async disconnect() { calls.push('disconnect'); },
   };
   return { sink, calls };
@@ -97,4 +98,23 @@ test('failed delivery never acknowledges records', async () => {
   await assert.rejects(sink.writeBatch([makeRecord('a', '1', 'one')], () => { acknowledged = true; }), /delivery failed/);
   assert.equal(acknowledged, false);
   await sink.close();
+});
+
+test('partial KafkaJS receipts block every source acknowledgement', async () => {
+  const records = Array.from({ length: 16 }, (_, kafkaPartition) =>
+    makeRecord('orders', String(kafkaPartition), 'value', { kafkaPartition }));
+  for (const response of [
+    [],
+    records.slice(0, 10).map(({ kafkaPartition }) => ({ topicName: 'orders', partition: kafkaPartition, errorCode: 0 })),
+    records.map(({ kafkaPartition }) => ({ topicName: 'orders', partition: kafkaPartition, errorCode: kafkaPartition === 1 ? 6 : 0 })),
+    records.map(({ kafkaPartition }) => ({ topicName: 'other', partition: kafkaPartition, errorCode: 0 })),
+  ]) {
+    const { sink } = makeSink();
+    const acknowledged = [];
+    sink.producer.sendBatch = async () => response;
+    await sink.start();
+    await assert.rejects(sink.writeBatch(records, record => acknowledged.push(record)), /Kafka.*receipt/i);
+    assert.deepEqual(acknowledged, []);
+    await sink.close();
+  }
 });

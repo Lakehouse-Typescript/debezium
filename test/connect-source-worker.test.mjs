@@ -1,3 +1,4 @@
+import { acknowledge } from './fixtures/kafka-receipts.mjs';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
@@ -57,6 +58,7 @@ function kafkaWriter(options) {
     async connect() {}, async disconnect() {},
     async sendBatch({ topicMessages }) {
       sent.push(...topicMessages.flatMap(({ messages }) => messages.map(({ value }) => value.toString())));
+      return acknowledge(writer, { topicMessages });
     },
   };
   return { writer, sent };

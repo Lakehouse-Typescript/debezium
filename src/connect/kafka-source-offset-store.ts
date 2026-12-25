@@ -1,3 +1,4 @@
+import { KafkaDelivery } from './kafka-delivery.js';
 import { randomUUID } from 'node:crypto';
 import {
   Kafka,
@@ -50,6 +51,7 @@ export class KafkaJsSourceOffsetStore extends MemorySourceOffsetStore {
   private readonly keyConverter = new JsonConverter({ schemasEnable: false });
   private readonly valueConverter = new JsonConverter({ schemasEnable: false });
   private readonly admin: Admin;
+  private readonly delivery = new KafkaDelivery();
   private readonly producer: Producer;
   private readonly consumer: Consumer;
   private readonly persisted = new Map<string, PersistedOffset>();
@@ -74,7 +76,7 @@ export class KafkaJsSourceOffsetStore extends MemorySourceOffsetStore {
     this.createTopic = options.createTopic;
     this.snapshotTimeoutMs = options.snapshotTimeoutMs ?? 30_000;
     this.admin = this.kafka.admin();
-    this.producer = this.kafka.producer(options.producerConfig);
+    this.producer = this.kafka.producer(this.delivery.config(options.producerConfig));
     this.consumer = this.kafka.consumer({
       ...options.consumerConfig,
       groupId: `dbzts-offset-reader-${randomUUID()}`,
@@ -118,7 +120,7 @@ export class KafkaJsSourceOffsetStore extends MemorySourceOffsetStore {
     if (messages.length === 0) return;
 
     try {
-      await this.producer.send({ topic: this.topic, messages });
+      await this.delivery.send(this.producer, { topic: this.topic, messages });
     } catch (error) {
       throw new ConnectDataError(`Could not commit source offsets to Kafka topic ${this.topic}`, { cause: error });
     }
@@ -184,7 +186,7 @@ export class KafkaJsSourceOffsetStore extends MemorySourceOffsetStore {
       const key = this.keyConverter.fromConnectData(this.topic, null, [BARRIER_NAMESPACE, 'snapshot']);
       const value = this.valueConverter.fromConnectData(this.topic, null, { barrierId });
       if (key === null || value === null) throw new ConnectDataError('Kafka offset snapshot barrier was not serialized');
-      await this.producer.send({
+      await this.delivery.send(this.producer, {
         topic: this.topic,
         messages: [...this.snapshotPartitions].map((partition) => ({
           key: Buffer.from(key),

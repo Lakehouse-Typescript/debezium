@@ -1,3 +1,4 @@
+import { KafkaDelivery } from './kafka-delivery.js';
 import { randomUUID } from 'node:crypto';
 import {
   Kafka,
@@ -82,6 +83,7 @@ export class KafkaJsConnectStatusBackingStore {
   private readonly snapshotTimeoutMs: number;
   private readonly converter = new JsonConverter({ schemasEnable: false });
   private readonly admin: Admin;
+  private readonly delivery = new KafkaDelivery();
   private readonly producer: Producer;
   private readonly consumer: Consumer;
   private readonly connectorStatuses = new Map<string, ConnectConnectorStatus>();
@@ -107,7 +109,7 @@ export class KafkaJsConnectStatusBackingStore {
     this.createTopic = options.createTopic;
     this.snapshotTimeoutMs = options.snapshotTimeoutMs ?? DEFAULT_SNAPSHOT_TIMEOUT_MS;
     this.admin = this.kafka.admin();
-    this.producer = this.kafka.producer(options.producerConfig);
+    this.producer = this.kafka.producer(this.delivery.config(options.producerConfig));
     this.consumer = this.kafka.consumer({
       ...options.consumerConfig,
       groupId: `dbzts-status-reader-${randomUUID()}`,
@@ -286,7 +288,7 @@ export class KafkaJsConnectStatusBackingStore {
     let snapshotError: unknown;
     let barrierCleanupError: unknown;
     try {
-      await this.producer.send({
+      await this.delivery.send(this.producer, {
         topic: this.topic,
         acks: -1,
         messages: [...barrierPartitions].map(([key, partition]) => ({ key, value: Buffer.from('snapshot'), partition })),
@@ -327,7 +329,7 @@ export class KafkaJsConnectStatusBackingStore {
       this.rejectSnapshot = undefined;
       if (barrierWritten) {
         try {
-          await this.producer.send({
+          await this.delivery.send(this.producer, {
             topic: this.topic,
             acks: -1,
             messages: [...barrierPartitions].map(([key, partition]) => ({ key, value: null, partition })),
@@ -451,7 +453,7 @@ export class KafkaJsConnectStatusBackingStore {
       messages.push({ key: topicStatusKey(topic, connector), value: null });
     }
     try {
-      await this.producer.send({ topic: this.topic, acks: -1, messages });
+      await this.delivery.send(this.producer, { topic: this.topic, acks: -1, messages });
     } catch (error) {
       throw new ConnectDataError(`Could not write Kafka Connect status topic ${this.topic}`, { cause: error });
     }
@@ -480,7 +482,7 @@ export class KafkaJsConnectStatusBackingStore {
 
   private async send(key: string, value: Buffer | null): Promise<void> {
     try {
-      await this.producer.send({
+      await this.delivery.send(this.producer, {
         topic: this.topic,
         acks: -1,
         messages: [{ key, value }],

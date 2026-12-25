@@ -1,5 +1,7 @@
 # Debezium for TypeScript
 
+Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 An independent TypeScript toolkit for database change data capture. It provides Debezium-compatible records, source connectors, Connect-style workers, an embedded Engine, and a Server that sends records to a sink. The upstream Debezium project is maintained separately.
 
 [Quick start](#quick-start) · [Guides](#documentation) · [Development](#development) · [License](#license)
@@ -43,8 +45,11 @@ const engine = DebeziumEngine.builder({
   connector: new SqliteSourceConnector({ databaseFilePath: './app.db', topicPrefix: 'app' }),
   offsets,
 }).notifying((record) => {
-  const operation = record.value === null ? 'tombstone'
-    : record.valueSchema?.field('op') ? record.value.get('op') : 'schema';
+  const value = record.value;
+  const operation = value == null ? 'tombstone'
+    : typeof value === 'object' && 'get' in value &&
+      typeof value.get === 'function' && record.valueSchema?.field('op')
+      ? value.get('op') : 'schema';
   console.log(record.topic, operation);
 }).build();
 
@@ -169,3 +174,6 @@ npm test
 ## License
 
 Apache-2.0
+
+[lh-pkg]: https://www.npmjs.com/package/debezium
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
