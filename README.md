@@ -1,11 +1,10 @@
-# Debezium for TypeScript
+# Debezium for TypeScript — Change data capture
 
-Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Stream database changes as Debezium-compatible change data capture (CDC) events in TypeScript. Run a source connector in the embedded Engine, start a Connect-style worker, or use the Server to send records to a sink. This toolkit is maintained independently of upstream Debezium.
 
-An independent TypeScript toolkit for database change data capture. It provides Debezium-compatible records, source connectors, Connect-style workers, an embedded Engine, and a Server that sends records to a sink. The upstream Debezium project is maintained separately.
+Node.js 22.15.0+ · [`debezium` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/debezium/blob/main/FEATURES.md) · [Guides](#documentation) · [Development](#development) · [License](#license)
-
 
 ## Quick start
 

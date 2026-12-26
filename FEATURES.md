@@ -1,4 +1,6 @@
-# Debezium features
+# Debezium for TypeScript features
+
+[Quick start](README.md#quick-start) · [debezium](README.md)
 
 ## Capture database changes
 
