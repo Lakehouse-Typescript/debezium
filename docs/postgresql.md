@@ -231,9 +231,9 @@ The source worker preserves shared source positions across size-limited writes. 
 
 Logical replication slots retain WAL until the connector advances its checkpoint. The connector detects when a saved slot has lost required WAL and gives a recovery message before streaming resumes. Monitor retained WAL and size `pg_wal` capacity for the longest expected gap between connector runs.
 
-## Differences from Debezium for Java
+## PostgreSQL event compatibility
 
-Records were compared with Debezium 3.8.0 for the same changes. These differences are intentional:
+These examples describe records produced for the same changes as Debezium for Java 3.8.0.
 
 - Nullable columns have no default in their schema. A default there would replace an explicit null in consumers. Required columns keep their default, and a computed default such as `now()` becomes zero.
 - Composite and `interval[]` columns are kept. Java leaves them out.

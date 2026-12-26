@@ -180,9 +180,9 @@ LogMiner returns only the columns that a statement changed. The connector comple
 
 `NUMBER` columns without a scale use a decimal that carries its own scale, `INTEGER` uses an exact decimal, and `DATE` and `TIMESTAMP` use epoch values as in Debezium. Changes made only to `LOB` contents through `DBMS_LOB` are not captured.
 
-Two limits matter for busy databases:
+For consistent capture on busy databases, check the instance and mining timeout.
 
-- Real Application Clusters are not supported. The connector reads open transactions from one instance only, so it can miss changes made on another. It prints a `DEBEZIUM_ORACLE_RAC` warning when it finds more than one redo thread.
+- Use a single Oracle instance for LogMiner capture. On Real Application Clusters, the connector reads open transactions from only one instance and can miss changes on others. It logs `DEBEZIUM_ORACLE_RAC` when it detects multiple redo threads.
 - Each mining pass reads up to the current SCN. If the connector is far behind and a pass takes longer than `queryTimeoutMs`, raise that limit or set it to `0`.
 
 ## MongoDB source connector
