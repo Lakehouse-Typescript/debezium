@@ -97,7 +97,9 @@
     }
   },
   "bin": {
-    "debezium-ts": "dist/bin/debezium-ts.js"
+    "debezium": "dist/bin/debezium-ts.js",
+    "debezium-ts": "dist/bin/debezium-ts.js",
+    "debezium-typescript": "dist/bin/debezium-ts.js"
   },
   "keywords": [
     "debezium",

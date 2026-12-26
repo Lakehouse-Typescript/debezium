@@ -9,6 +9,8 @@ An independent TypeScript toolkit for database change data capture. It provides 
 
 ## Quick start
 
+Use `debezium` for the CLI. Its aliases are `debezium-ts` and `debezium-typescript`.
+
 Use Node.js 22.15 or later.
 
 ```sh
@@ -99,7 +101,7 @@ Run the capture with your PostgreSQL connection settings:
 
 ```sh
 PGHOST=localhost PGUSER=debezium PGPASSWORD=replace-me \
-  npx debezium-ts --config ./debezium.json
+  npx debezium --config ./debezium.json
 ```
 
 The runner writes records to `./debezium-events.ndjson` and saves progress in `./debezium-offset.json`. Configure custom paths in `debezium.json` or pass `--output` and `--checkpoint`.

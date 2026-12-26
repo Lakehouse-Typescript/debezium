@@ -168,7 +168,7 @@ test('CLI help works without a database configuration', () => {
   const result = spawnSync(process.execPath, [cli, '--help'], { encoding: 'utf8' });
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /^Usage: debezium-ts --config/);
+  assert.match(result.stdout, /^Usage: debezium --config/);
 });
 
 test('invalid checkpoints are rejected with a public checkpoint error', async () => {

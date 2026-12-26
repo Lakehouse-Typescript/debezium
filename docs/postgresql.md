@@ -80,7 +80,7 @@ Set `replicaIdentityAutosetValues` or Kafka Connect's `replica.identity.autoset.
 
 ```sh
 PGHOST=localhost PGUSER=debezium PGPASSWORD=replace-me \
-  npx debezium-ts --config ./debezium.json
+  npx debezium --config ./debezium.json
 ```
 
 By default, the runner appends records to `./debezium-events.ndjson` and stores offsets in `./debezium-offset.json`. Set `outputPath` and `checkpointPath` in the configuration, or override them with `--output` and `--checkpoint`. The runner resolves checkpoint and output paths before locking, so symlink aliases share the same lock and output identity. The output file is reserved to one running process, and locks left by stopped processes on the same host are reclaimed automatically. The CLI reports snapshot, durable LSN, streaming, and reconnect progress to stderr.

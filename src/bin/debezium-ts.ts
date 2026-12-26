@@ -1,9 +1,15 @@
 #!/usr/bin/env node
+import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import { assertStoragePathsDoNotOverlap } from '../core/file-system.js';
 import { JsonLinesFileSink } from '../core/sink.js';
 import { PostgresConnector } from '../postgres/connector.js';
 import type { PostgresConnectionOptions, PostgresConnectorOptions } from '../postgres/config.js';
+
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName = invokedName === 'debezium-ts' || invokedName === 'debezium-typescript'
+  ? invokedName
+  : 'debezium';
 
 interface CliConfig extends Omit<
   PostgresConnectorOptions,
@@ -107,6 +113,11 @@ const RECONNECT_CONFIG_FIELDS = {
 } as const;
 
 async function main(): Promise<void> {
+  if (process.argv.length === 3 && process.argv[2] === '--version') {
+    const { version } = createRequire(import.meta.url)('../../package.json') as { version: string };
+    console.log(version);
+    return;
+  }
   const args = parseArguments(process.argv.slice(2));
   if (args === null) return;
   const config = await readConfig(args.configPath);
@@ -235,7 +246,7 @@ function assertKnownFields<K extends string>(
 
 function printUsage(): void {
   process.stdout.write(
-    'Usage: debezium-ts --config <file.json> [--checkpoint <file>] [--output <file>]\n',
+    `Usage: ${cliName} --config <file.json> [--checkpoint <file>] [--output <file>]\n\nOptions:\n  -h, --help  Show this help\n  --version   Print the version\n`,
   );
 }
 
