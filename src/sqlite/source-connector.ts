@@ -341,6 +341,12 @@ class SqliteSourceTask implements SourceTask {
     while (!signal.aborted) {
       await this.refreshSchema(signal);
       const changes = await retryBusy(() => rows.all(this.lastEmittedChangeId, this.options.cdcLogBatchSize), signal);
+      // DDL and its first insert can commit between refreshSchema and the
+      // log read. Never deliver a provisional create before reconciliation.
+      if (changes.some((change) => change.operation === 'pending-create')) {
+        this.schemaVersion = -1;
+        continue;
+      }
       if (changes.length === 0) {
         await wait(this.options.pollIntervalMs, signal);
         continue;
@@ -351,7 +357,8 @@ class SqliteSourceTask implements SourceTask {
         const changeId = requiredBigInt(change.change_id, 'change_id');
         const tableName = requiredString(change.table_name, 'table_name');
         const operation = requiredString(change.operation, 'operation');
-        if (change.schema_id === null && !matchesTable(this.options, tableName)) {
+        if (change.operation === 'snapshot-create' ||
+            (change.schema_id === null && !matchesTable(this.options, tableName))) {
           this.lastEmittedChangeId = changeId;
           continue;
         }
@@ -504,6 +511,8 @@ class SqliteSourceTask implements SourceTask {
       }
       database.exec('CREATE INDEX IF NOT EXISTS ' + sqliteQuoteIdentifier(this.logTable + '_legacy_schema') +
         ' ON ' + sqliteQuoteIdentifier(this.logTable) + ' (table_name) WHERE schema_id IS NULL');
+      database.exec('CREATE INDEX IF NOT EXISTS ' + sqliteQuoteIdentifier(this.logTable + '_pending_create') +
+        ' ON ' + sqliteQuoteIdentifier(this.logTable) + " (table_name) WHERE operation='pending-create'");
       if (resuming) this.requireLogReachesCheckpoint();
       database.exec('COMMIT');
     } catch (error) {
@@ -623,9 +632,11 @@ class SqliteSourceTask implements SourceTask {
       database.prepare(
         'UPDATE ' + sqliteQuoteIdentifier(CAPTURE_STATE_TABLE) + ' SET schema_signature = ? WHERE capture_key = ?',
       ).run(signature, this.captureKey);
+      const log = sqliteQuoteIdentifier(this.logTable);
       const expected = new Set<string>();
       for (const table of tables) {
-        const desired = this.tableTriggers(table);
+        const definition = database.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(table.name)?.sql;
+        const desired = this.tableTriggers(table, requiredString(definition, 'table definition'));
         for (const trigger of desired) expected.add(trigger.name);
         const installed = desired.map((trigger) => existing.get(trigger.name)).filter((sql) => sql !== undefined);
         if (installed.length === desired.length && sameSqlList(installed, desired.map((trigger) => trigger.sql))) continue;
@@ -651,6 +662,19 @@ class SqliteSourceTask implements SourceTask {
           if (!change.current) continue;
           const table = change.current;
           event.run(table.name, change.old && !change.reset ? 'A' : 'C', now, schemaId(table));
+          // An old trigger cannot see newly added columns. Coalesce only
+          // post-DDL inserts whose entire captured image still exists in the
+          // durable replacement snapshot. Keep queued pre-DDL creates and
+          // transient rows that no longer match the snapshot.
+          const previousColumns = change.old?.columns.map((column) => column.name);
+          if (previousColumns && !change.reset && previousColumns.length < table.columns.length &&
+              previousColumns.every((name, i) => name === table.columns[i]?.name)) {
+            database.prepare(
+              "UPDATE " + log + " SET operation='snapshot-create' WHERE operation='pending-create' AND table_name=? " +
+              "AND new_row_data IN (SELECT " + jsonObjectExpression('snapshot', previousColumns) +
+              " FROM " + sqliteQuoteIdentifier(table.name) + " AS snapshot)",
+            ).run(table.name);
+          }
           const values = jsonObjectExpression('snapshot', table.columns.map((column) => column.name));
           database.exec(
             'INSERT INTO ' + sqliteQuoteIdentifier(this.logTable) +
@@ -660,6 +684,8 @@ class SqliteSourceTask implements SourceTask {
           );
         }
       }
+      // For unrelated DDL, or a row that disappeared, retain the old event.
+      database.exec("UPDATE " + log + " SET operation='c' WHERE operation='pending-create'");
       database.exec('COMMIT');
       transactionOpen = false;
       return Object.freeze({ tables, boundary });
@@ -669,7 +695,7 @@ class SqliteSourceTask implements SourceTask {
     }
   }
 
-  private tableTriggers(table: SqliteTable): readonly { readonly name: string; readonly sql: string }[] {
+  private tableTriggers(table: SqliteTable, definition?: string): readonly { readonly name: string; readonly sql: string }[] {
     const tableId = sqliteQuoteIdentifier(table.name);
     const triggerBase = TRIGGER_PREFIX + this.captureSuffix + '_' + createHash('sha256').update(table.name).digest('hex').slice(0, 24);
     const committedAt = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
@@ -684,11 +710,16 @@ class SqliteSourceTask implements SourceTask {
     const deleteId = sqliteQuoteIdentifier(deleteName);
     const logTable = sqliteQuoteIdentifier(this.logTable);
     const schema = quoteSqlLiteral(schemaId(table));
+    // Check the table itself, not schema_version: another table's DDL has
+    // no bearing on the row image captured here.
+    const createOperation = definition === undefined ? "'c'" :
+      "CASE WHEN (SELECT sql FROM sqlite_master WHERE type='table' AND name=" + quoteSqlLiteral(table.name) +
+      ") IS " + quoteSqlLiteral(definition) + " THEN 'c' ELSE 'pending-create' END";
     const columns = ' (table_name, operation, old_row_data, new_row_data, committed_at, schema_id) VALUES (';
     return Object.freeze([
       Object.freeze({ name: insertName, sql: 'CREATE TRIGGER ' + insertId + ' AFTER INSERT ON ' + tableId + ' BEGIN ' +
         'INSERT INTO ' + logTable + columns +
-        quoteSqlLiteral(table.name) + ", 'c', NULL, " + newRow + ', ' + committedAt + ', ' + schema + '); END' }),
+        quoteSqlLiteral(table.name) + ', ' + createOperation + ', NULL, ' + newRow + ', ' + committedAt + ', ' + schema + '); END' }),
       Object.freeze({ name: updateName, sql: 'CREATE TRIGGER ' + updateId + ' AFTER UPDATE ON ' + tableId + ' BEGIN ' +
         'INSERT INTO ' + logTable + columns +
         quoteSqlLiteral(table.name) + ", 'u', " + oldRow + ', ' + newRow + ', ' + committedAt + ', ' + schema + '); END' }),

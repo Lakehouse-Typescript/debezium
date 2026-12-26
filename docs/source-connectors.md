@@ -74,9 +74,13 @@ capture is running or when it resumes. Set `schemaChangeMode: 'fail'` to
 coordinate schema changes with a fresh `snapshotMode: 'always'` run. The
 Connect setting is `schema.change.mode`.
 
-Reconciliation preserves queued events with their original schemas, emits a
+Reconciliation preserves pre-DDL events with their original schemas, emits a
 schema event, and stages a snapshot of each affected table in the capture
-log. Delivery resumes from the last acknowledged change ID after a restart.
+log. An insert after ADD COLUMN can reach an old trigger before the connector
+rebuilds it. When the captured row is still present, the snapshot delivers
+the complete row instead of first emitting a create without the new columns.
+Rows that disappeared or changed before reconciliation keep their original
+events. Delivery resumes from the last acknowledged change ID after a restart.
 Tables that were dropped or recreated also emit a drop event so downstream
 consumers can clear their previous state. Consumers should apply snapshot
 records as upserts. The table snapshot is taken in a write transaction, so

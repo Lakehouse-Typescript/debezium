@@ -96,6 +96,8 @@ test('SQLite resumes a staged table snapshot after delivery fails', { timeout: 1
     await until(() => resumed.some(e => e.op === 'r' && e.value.after.id === 2), controller.signal);
     const all = [...first, ...resumed];
     assert.ok(all.some(e => e.op === 'u' && e.value.before.name === 'one'));
+    assert.equal(all.some(e => e.op === 'c' && e.value.after.id === 2), false);
+    assert.equal(all.findIndex(e => e.op === 'schema') + 1, all.findIndex(e => e.op === 'r'));
     assert.deepEqual(all.filter(e => e.op === 'r').map(e => [e.value.after.id, e.value.after.label]).sort((a, b) => a[0] - b[0]), [[1, 'x'], [2, 'y']]);
   } finally {
     clearTimeout(timeout);
@@ -247,4 +249,22 @@ test('SQLite columns can be dropped together with the capture triggers', { timeo
   } finally {
     await f.close();
   }
+});
+
+test('an insert in the same transaction as ADD COLUMN first arrives with its full schema', { timeout: 10000 }, async () => {
+  const f = await fixture();
+  const received = [];
+  try {
+    await capture(f, received, {}, async (signal) => {
+      await until(() => rows(received).length === 1, signal);
+      f.database.exec("BEGIN; INSERT INTO items VALUES(2,'before'); ALTER TABLE items ADD COLUMN note TEXT; " +
+        "INSERT INTO items VALUES(3,'after','kept'); COMMIT");
+      await until(() => rows(received).some(r => r.value.get('op') === 'r' && plain(r.value.get('after')).id === 3n), signal);
+    });
+    const events = received.map(event);
+    assert.ok(events.some(e => e.op === 'c' && e.value.after.id === 2));
+    const added = events.filter(e => e.value?.after?.id === 3);
+    assert.deepEqual(added.map(e => [e.op, e.value.after.note]), [['r', 'kept']]);
+    assert.deepEqual(events.map(e => e.op), ['schema', 'r', 'c', 'schema', 'r', 'r', 'r']);
+  } finally { await f.close(); }
 });
