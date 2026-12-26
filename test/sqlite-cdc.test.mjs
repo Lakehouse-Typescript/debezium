@@ -490,3 +490,49 @@ test('SQLite replays a delete and tombstone when delivery stops between them', a
     await fixture.close();
   }
 });
+
+test('SQLite replays deletes and changed keys across an interrupted initial snapshot', { timeout: 10000 }, async () => {
+  const f = await databaseFixture();
+  const backing = new StoredOffsetStore();
+  const periodic = () => new EngineOffsetCommitStore(backing, { performCommit: () => false });
+  const live = new Set();
+  const controller = new AbortController();
+  const failure = new Error('sink interrupted');
+  try {
+    // Discard the buffered store just as a killed worker would.
+    await assert.rejects(workerFor(f.path, periodic(), {
+      async writeBatch(records) {
+        for (const record of records) {
+          if (operation(record) !== 'r') continue;
+          live.add(record.key.get('id'));
+          if (live.size === 2) throw failure;
+        }
+      },
+    }).run(), failure);
+    assert.equal((await backing.getOffset({ server: 'app' })).snapshot, 'true');
+    f.database.exec("DELETE FROM items WHERE id = 1; UPDATE items SET id = 22 WHERE id = 2; DELETE FROM items WHERE id = 3; INSERT INTO items VALUES (3, 'again')");
+    const received = [];
+    await workerFor(f.path, periodic(), {
+      async writeBatch(records) {
+        for (const record of records) {
+          const op = operation(record);
+          if (op === 'schema' || op === 'tombstone') continue;
+          const id = record.key.get('id');
+          if (op === 'd') live.delete(id);
+          else live.add(id);
+          if (op !== 'r') {
+            assert.equal((await backing.getOffset({ server: 'app' })).snapshot, 'last');
+            received.push([op, id]);
+          }
+          if (op === 'c' && id === 3n) setImmediate(() => controller.abort());
+        }
+      },
+    }).run({ signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) });
+    assert.deepEqual(received, [['d', 1n], ['d', 2n], ['c', 22n], ['d', 3n], ['c', 3n]]);
+    assert.deepEqual(live, new Set([3n, 22n]));
+  } finally {
+    controller.abort();
+    await backing.close();
+    await f.close();
+  }
+});

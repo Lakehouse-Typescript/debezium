@@ -227,7 +227,11 @@ class SqliteSourceTask implements SourceTask {
     const shouldSnapshot = this.options.snapshotMode === 'always' ||
       (this.options.snapshotMode !== 'no_data' && (!offsetExists || incompleteSnapshot));
     if (shouldSnapshot) {
-      await this.runSnapshot(signal);
+      // A replacement snapshot cannot remove keys already sent to an upsert
+      // sink. Retain the original boundary until streaming replays those deletes.
+      const replayFrom = incompleteSnapshot && this.options.snapshotMode === 'initial'
+        ? this.lastCommittedChangeId : null;
+      await this.runSnapshot(signal, replayFrom);
       if (this.options.snapshotMode === 'initial_only') return;
     } else if (this.options.snapshotMode === 'initial_only') {
       return;
@@ -237,14 +241,15 @@ class SqliteSourceTask implements SourceTask {
     await this.runStreaming(signal);
   }
 
-  private async runSnapshot(signal: AbortSignal): Promise<void> {
+  private async runSnapshot(signal: AbortSignal, replayFrom: bigint | null): Promise<void> {
     const database = this.requireDatabase();
     this.throwIfAborted(signal);
     database.exec('BEGIN');
     let transactionOpen = true;
     try {
       // This read establishes the WAL snapshot before any schema or row reads.
-      const changeId = await retryBusy(() => this.latestChangeId(), signal);
+      const current = await retryBusy(() => this.latestChangeId(), signal);
+      const changeId = replayFrom ?? current;
       const tables = this.readCapturedTables();
       const snapshotSchemaVersion = this.readSchemaVersion();
       const rowCounts = tables.map((table) => this.countTableRows(table));
@@ -258,7 +263,11 @@ class SqliteSourceTask implements SourceTask {
         timestamp,
         offsetFor(changeId, totalRows === 0n && index === tables.length - 1 ? 'last' : 'true'),
       ));
-      if (schemaRecords.length > 0) await this.push(schemaRecords, signal);
+      if (schemaRecords.length > 0) {
+        await this.push(schemaRecords, signal);
+        // Persist the starting position before any snapshot rows reach the sink.
+        await this.sourceOffsets?.flush?.();
+      }
 
       let batch: SourceRecord[] = [];
       let lastValidRow: {
@@ -320,6 +329,9 @@ class SqliteSourceTask implements SourceTask {
       this.throwIfAborted(signal);
       database.exec('COMMIT');
       transactionOpen = false;
+      // push waits for the sink and offset store. Force the completion
+      // marker to disk before periodic commits can buffer streaming offsets.
+      if (totalRows !== 0n) await this.sourceOffsets?.flush?.();
       this.lastEmittedChangeId = changeId;
       this.schemaVersion = snapshotSchemaVersion;
       this.log('info', 'SQLite snapshot completed for ' + tables.length + ' captured tables');
