@@ -1,19 +1,18 @@
 import assert from 'node:assert/strict';
-import { readFile, mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const require = createRequire(import.meta.url);
-const packageRoot = dirname(fileURLToPath(import.meta.resolve('debezium')));
-const manifest = JSON.parse(await readFile(join(packageRoot, '..', 'package.json'), 'utf8'));
+const manifest = require('debezium/package.json');
 for (const [name, metadata] of Object.entries(manifest.peerDependenciesMeta)) {
   if (!metadata.optional || name.startsWith('@types/')) continue;
   assert.throws(() => require.resolve(name), { code: 'MODULE_NOT_FOUND' }, `${name} was installed unexpectedly`);
 }
 for (const entry of Object.keys(manifest.exports)) {
+  if (entry === './package.json') continue;
   await import(entry === '.' ? 'debezium' : 'debezium' + entry.slice(1));
 }
 

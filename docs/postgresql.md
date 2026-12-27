@@ -87,9 +87,9 @@ By default, the runner appends records to `./debezium-events.ndjson` and stores 
 
 ## Snapshots and table selection
 
-Use `snapshotMode: "no-data"` to publish table schemas on first startup without copying row data, then begin the replication stream from the new slot. Set `includeSchemaChanges: false` to start streaming directly from the selected position. Set `tombstonesOnDelete` to `false` to omit delete tombstones. Transaction metadata is enabled with `provideTransactionMetadata`.
+Use `snapshotMode: "no-data"` to publish just the table schemas on first startup, then begin the replication stream from the new slot. Set `includeSchemaChanges: false` to start streaming directly from the selected position. Set `tombstonesOnDelete` to `false` to omit delete tombstones. Transaction metadata is enabled with `provideTransactionMetadata`.
 
-Use `snapshotMode: "when-needed"` to take a snapshot on first startup and refresh table state when the saved WAL position is unavailable or its slot is missing, including when that state is detected as streaming starts. You can select this mode when resuming an existing checkpoint. Before replacing an existing slot, the connector confirms that it belongs to this source and is inactive. A new snapshot also replaces an inactive matching slot when no checkpoint is available.
+Use `snapshotMode: "when-needed"` for an initial snapshot and automatic recovery from a lost replication slot or expired WAL position. This works when resuming a checkpoint and when the connector detects either condition as streaming starts. The connector verifies ownership and inactivity before replacing a slot. A fresh start with an empty checkpoint store also replaces an inactive matching slot.
 
 Use `snapshotMode: "always"` to take a fresh initial snapshot every time the connector starts, then stream from that snapshot's consistent LSN.
 
@@ -101,7 +101,7 @@ Use `snapshotMode: "initial-only"` to complete an initial snapshot and return wi
 
 Set `snapshotDelayMs` to wait before each new snapshot begins. The delay defaults to `0` and can stagger snapshots when several connectors start together.
 
-Set `tableIncludeList` and `snapshotIncludeCollectionList` together to snapshot only a subset of tables while continuing to stream every table selected by `tableIncludeList`. Snapshot patterns match fully qualified `schema.table` names and use full-name regular-expression matching. The snapshot list applies to initial, initial-only, always, and when-needed snapshots; it does not change streaming selection.
+Set `tableIncludeList` and `snapshotIncludeCollectionList` together to snapshot only a subset of tables while continuing to stream every table selected by `tableIncludeList`. Snapshot patterns match fully qualified `schema.table` names and use full-name regular-expression matching. The snapshot list applies to initial, initial-only, always, and when-needed snapshots. `tableIncludeList` continues to control streaming independently.
 
 For logical-message-only capture, create an empty publication such as `CREATE PUBLICATION app_messages;`. An initial snapshot completes without table records, and the connector continues with logical decoding messages.
 
@@ -117,13 +117,13 @@ Connect schemas follow the table definition. A `NOT NULL` column has a required 
 
 `binaryHandlingMode` controls PostgreSQL `BYTEA` values in snapshots and streamed records, including array elements and domains. It defaults to `bytes`, preserving `Buffer` values for custom sinks; the JSON Lines sink serializes binary values as Base64. Set it to `base64`, `base64-url-safe` (without padding), or `hex` to emit strings. Binary arrays with catalog-resolved element types are decoded as nested arrays and use the matching element conversion. Keep the mode consistent when resuming a checkpoint.
 
-`pgoutputDataFormat` controls PostgreSQL row values in the replication stream. It defaults to `text`, matching PostgreSQL and Debezium defaults. Set it to `binary` to request binary transfer for types with a PostgreSQL binary sender; the connector applies its binary converters and preserves unsupported binary values as `Buffer`s. Relation metadata refreshes as schemas change, and streamed text values use the current type mappings. Range and multirange types resolve their subtype from PostgreSQL catalogs and convert supported values to range strings, including when nested in arrays or domains. This option requires PostgreSQL 14 or later. Snapshots continue to use PostgreSQL's SQL text results, so custom types without a binary converter can have different representations in snapshots and streams. The selected format is stored in checkpoint identity.
+`pgoutputDataFormat` controls PostgreSQL row values in the replication stream. It defaults to `text`, matching PostgreSQL and Debezium defaults. Set it to `binary` to request binary transfer for types with a PostgreSQL binary sender. The connector applies its binary converters and preserves other binary values as `Buffer`s. Relation metadata refreshes as schemas change, and streamed text values use the current type mappings. Range and multirange types resolve their subtype from PostgreSQL catalogs and convert supported values to range strings, including when nested in arrays or domains. This option requires PostgreSQL 14 or later. Snapshots continue to use PostgreSQL's SQL text results, so custom types without a binary converter can have different representations in snapshots and streams. The selected format is stored in checkpoint identity.
 
 `pgoutputOrigin` controls which changes PostgreSQL includes in the replication stream. It defaults to `any`, which includes changes regardless of their origin. Set it to `none` to receive only changes without a replication origin, which can help prevent loops in cascaded replication. This option is available on PostgreSQL 16 and later, and is stored in checkpoint identity.
 
 ## Recovery and slot safety
 
-If the slot exists but no position is saved, for example because the process was killed during its first snapshot, the connector prints a warning and keeps the slot. It takes a new snapshot and streams from there. With `no-data`, it streams from the position of the slot. The slot must belong to the same database and output plugin, and no other connector may use it.
+If an existing slot lacks a saved position, the connector prints a warning and keeps the slot. This can happen when the first snapshot stops before its checkpoint. It takes a new snapshot and streams from there. With `no-data`, it streams from the position of the slot. Use a dedicated slot for each connector and match its database and output plugin.
 
 Set `offsetMismatchStrategy` or Kafka Connect's `offset.mismatch.strategy` to choose how the saved checkpoint and replication slot are reconciled. The default is `trust_offset`, which reports a mismatch when the slot has moved past the saved checkpoint. When PostgreSQL permits, it advances a lagging slot to the checkpoint. `trust_slot` moves the checkpoint forward to the slot position when the slot is ahead, skipping changes between those positions. `trust_greater_lsn` uses the higher position and advances a lagging slot when possible. `no_validation` preserves the saved checkpoint without comparing the two positions.
 
@@ -215,11 +215,11 @@ try {
 }
 ```
 
-`PostgresConnector.open()` creates a file-backed offset store. When the sink is `JsonLinesFileSink`, the connector checks that checkpoint and output paths do not overlap with each other's lock files. For custom storage or an in-memory run, construct `PostgresConnector` with an `OffsetStore` and `ChangeEventSink`. A custom sink's `writeBatch()` should resolve after its records are durably stored so each following checkpoint represents the same capture progress. The connector closes both resources when `close()` completes. An aborted `run()` signal cancels an active snapshot query or replication stream. Pass a `logger` to `run()` to receive structured progress entries. A sink can expose a stable `checkpointIdentity` to bind its destination to the checkpoint; `JsonLinesFileSink` uses its resolved file path.
+`PostgresConnector.open()` creates a file-backed offset store. When the sink is `JsonLinesFileSink`, the connector requires separate paths for the checkpoint, output and their lock files. For custom storage or an in-memory run, construct `PostgresConnector` with an `OffsetStore` and `ChangeEventSink`. A custom sink's `writeBatch()` should resolve after its records are durably stored so each following checkpoint represents the same capture progress. The connector closes both resources when `close()` completes. An aborted `run()` signal cancels an active snapshot query or replication stream. Pass a `logger` to `run()` to receive structured progress entries. A sink can expose a stable `checkpointIdentity` to bind its destination to the checkpoint; `JsonLinesFileSink` uses its resolved file path.
 
 ## Record format and checkpoints
 
-Each JSON Lines entry contains `topic`, `key`, and `value`. Table topics use `<topicPrefix>.<schema>.<table>`. Row values follow the Debezium envelope with `before`, `after`, `source`, `op`, and processing timestamps. The top-level timestamps describe when the connector handled the record; `source.ts_ms`, `source.ts_us`, and `source.ts_ns` describe the PostgreSQL commit time as Unix epoch values. Snapshot rows and non-transactional logical messages use capture time when PostgreSQL does not provide a commit timestamp. PostgreSQL 14+ logical decoding messages use `<topicPrefix>.message`, include the message prefix and base64 content, and omit `source.schema` and `source.table`. See the [Debezium PostgreSQL event documentation](https://debezium.io/documentation/reference/stable/connectors/postgresql.html) for field semantics.
+Each JSON Lines entry contains `topic`, `key`, and `value`. Table topics use `<topicPrefix>.<schema>.<table>`. Row values follow the Debezium envelope with `before`, `after`, `source`, `op`, and processing timestamps. The top-level timestamps describe when the connector handled the record; `source.ts_ms`, `source.ts_us`, and `source.ts_ns` describe the PostgreSQL commit time as Unix epoch values. Snapshot rows and non-transactional logical messages use capture time when PostgreSQL omits the commit timestamp. PostgreSQL 14+ logical decoding messages use `<topicPrefix>.message`, include the message prefix and base64 content, and omit `source.schema` and `source.table`. See the [Debezium PostgreSQL event documentation](https://debezium.io/documentation/reference/stable/connectors/postgresql.html) for field semantics.
 
 Initial PostgreSQL snapshots publish one schema-history `CREATE` record per captured table to `<topicPrefix>` before that table's row records. The `no-data` mode publishes these schema records on first startup without copying row data. Records include the table's published columns, primary key columns, native type metadata, defaults, and generated or identity-column flags. Set `includeSchemaChanges: false` or `include.schema.changes=false` to disable these records. Table and column comments are included only when `includeSchemaComments: true` or `include.schema.comments=true` is configured.
 
@@ -235,12 +235,12 @@ Logical replication slots retain WAL until the connector advances its checkpoint
 
 These examples describe records produced for the same changes as Debezium for Java 3.8.0.
 
-- Nullable columns have no default in their schema. A default there would replace an explicit null in consumers. Required columns keep their default, and a computed default such as `now()` becomes zero.
+- The schema omits defaults for nullable columns so consumers preserve explicit nulls. Required columns keep their default, and a computed default such as `now()` becomes zero.
 - Composite and `interval[]` columns are kept. Java leaves them out.
-- A partitioned table is read once in the initial snapshot, not once for the parent and once for each partition.
+- The initial snapshot reads each partitioned table once, including all its partitions.
 - Numeric columns with a negative scale have the correct value.
 - Elements of `numeric[]` columns keep their trailing zeros, for example `1.00`.
 - `float4` values use their shortest exact form.
 - `source.txId` is null in snapshot records.
 - After a snapshot, the first entry of `source.sequence` is the snapshot position until the first transaction commits. Java sends null.
-- Heartbeats advance the replication slot while captured tables are idle, so changes to other tables do not keep WAL.
+- Heartbeats advance the replication slot while captured tables are idle, allowing PostgreSQL to release WAL from other tables.

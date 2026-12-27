@@ -117,11 +117,11 @@ The Azure Event Hubs sink sends serialized values with source headers as applica
 
 ### Amazon SQS
 
-The SQS sink sends serialized event values to one queue in source order. SQS does not accept empty messages, so tombstones are acknowledged without being sent. Configure it with `debezium.sink.type: 'sqs'`, `debezium.sink.sqs.region`, and `debezium.sink.sqs.queue.url`. It also accepts `debezium.sink.sqs.endpoint` for local AWS-compatible services, `debezium.sink.sqs.credentials.profile` for a named AWS profile, and `debezium.sink.sqs.fifo.message.group.id` for FIFO queues (default `cdc-group`). The AWS SDK uses its Node.js credential provider chain when a profile is not set.
+The SQS sink sends serialized event values to one queue in source order. SQS requires a nonempty message body, so the sink acknowledges tombstones locally and skips delivery. Configure it with `debezium.sink.type: 'sqs'`, `debezium.sink.sqs.region`, and `debezium.sink.sqs.queue.url`. It also accepts `debezium.sink.sqs.endpoint` for local AWS-compatible services, `debezium.sink.sqs.credentials.profile` for a named AWS profile, and `debezium.sink.sqs.fifo.message.group.id` for FIFO queues (default `cdc-group`). The AWS SDK uses its Node.js credential provider chain when a profile is not set.
 
 ### Amazon SNS
 
-The SNS sink resolves a destination as a topic ARN, or composes it from `debezium.sink.sns.topic.arn.prefix` and the destination, with `debezium.sink.sns.topic.arn` as the default topic. It publishes batches of up to ten, forwards source headers as string message attributes, and retries failed batch entries. SNS does not accept empty messages, so tombstones are acknowledged without being sent. FIFO topics read the message group from the configured header, then the record key, then `default`; an optional deduplication ID header is supported. Configure `debezium.sink.sns.region` and choose a topic mapping setting to enable SNS delivery.
+The SNS sink resolves a destination as a topic ARN, or composes it from `debezium.sink.sns.topic.arn.prefix` and the destination, with `debezium.sink.sns.topic.arn` as the default topic. It publishes batches of up to ten, forwards source headers as string message attributes, and retries failed batch entries. SNS requires a nonempty message body, so the sink acknowledges tombstones locally and skips delivery. FIFO topics read the message group from the configured header, then the record key, then `default`; an optional deduplication ID header is supported. Configure `debezium.sink.sns.region` and choose a topic mapping setting to enable SNS delivery.
 
 ### Google Cloud Pub/Sub
 

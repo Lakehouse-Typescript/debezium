@@ -28,10 +28,10 @@ Source connectors read database changes and produce Debezium-compatible records.
 
 ## Snapshot signals
 
-PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, and MongoDB run incremental snapshots when they receive an `execute-snapshot` signal. All of them handle problems in the same way:
+PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, and MongoDB run incremental snapshots when they receive an `execute-snapshot` signal. Each connector reports the outcome consistently.
 
-- A signal that cannot be carried out, for example because no table matches, is ignored with a `DEBEZIUM_SIGNAL_IGNORED` warning.
-- A snapshot that fails before its first row, for example because of a mistake in its filter, is skipped with a `DEBEZIUM_SNAPSHOT_SKIPPED` warning. So is a table that no longer exists.
+- A `DEBEZIUM_SIGNAL_IGNORED` warning identifies skipped signals, such as a selection matching zero tables.
+- A `DEBEZIUM_SNAPSHOT_SKIPPED` warning identifies snapshots skipped before the first row, such as an invalid filter or a dropped table.
 - A snapshot that fails after its first row stops the connector with the error, because rows would be missing. It continues at the same row after a restart. Lost connections are retried first.
 
 ## CockroachDB source connector
@@ -178,9 +178,9 @@ The connector emits table topics as `<topicPrefix>.<schema>.<table>`, schema-his
 
 Kafka Connect also accepts `database.url` with an Oracle JDBC URL, TNS alias, Easy Connect string, or connect descriptor. JDBC service URLs and SID URLs are translated to node-oracledb connection strings. Set `database.dbname` and `database.user` with either connection form. When `database.url` is absent, configure `database.hostname` and the connector uses Java's default listener port, `1528`. Set `database.connection.adapter=OLR` with `openlogreplicator.source`, `openlogreplicator.host`, and `openlogreplicator.port` to stream through OpenLogReplicator. `query.fetch.size` defaults to `10,000` buffered rows per query; set it to `0` to use the driver default. `snapshot.fetch.size` independently controls the number of rows in each snapshot page. `database.query.timeout.ms` defaults to 600,000 milliseconds per database operation; set it to `0` to allow long-running operations.
 
-LogMiner returns only the columns that a statement changed. The connector completes each row from earlier changes of the same transaction, or else with a flashback query. Enable supplemental logging of all columns on captured tables to avoid those queries. Without it, capture stops with an error when undo data for a row is no longer available. Changes that a rollback to a savepoint undid are not sent.
+LogMiner returns only the columns that a statement changed. The connector completes each row from earlier changes of the same transaction, or else with a flashback query. Enable supplemental logging for all captured columns to eliminate those queries. Flashback queries require retained undo data, and capture stops with an error if that data expires. The connector excludes changes rolled back to a savepoint.
 
-`NUMBER` columns without a scale use a decimal that carries its own scale, `INTEGER` uses an exact decimal, and `DATE` and `TIMESTAMP` use epoch values as in Debezium. Changes made only to `LOB` contents through `DBMS_LOB` are not captured.
+`NUMBER` columns with an omitted scale use a decimal that carries its own scale. `INTEGER` uses an exact decimal, and `DATE` and `TIMESTAMP` use epoch values as in Debezium. Capture excludes changes made solely to `LOB` contents through `DBMS_LOB`.
 
 For consistent capture on busy databases, check the instance and mining timeout.
 
@@ -232,7 +232,7 @@ The connector retries transient binlog disconnects from the last delivered posit
 
 ### Table changes
 
-The connector reads each row with the table definition that was valid when the row was written. It takes the definition from the server when `binlog_row_metadata=FULL`, and otherwise from the schema history. Keep the history in a store that survives a restart, such as a file or a Kafka topic. The default store is in memory, so a table that is altered while the connector is stopped cannot be read with the default `MINIMAL` metadata. See [Checkpoints and schema history](storage.md#mysql-and-mariadb-schema-history).
+The connector reads each row with the table definition that was valid when the row was written. It takes the definition from the server when `binlog_row_metadata=FULL`, and otherwise from the schema history. Keep the history in a store that survives a restart, such as a file or a Kafka topic. With the default `MINIMAL` metadata, reading tables altered during downtime requires persistent schema history. The default store lasts for the lifetime of the process. See [Checkpoints and schema history](storage.md#mysql-and-mariadb-schema-history).
 
 ### Snapshot locks
 
@@ -256,13 +256,13 @@ Values follow Debezium's MySQL connector:
 | `ENUM`, `SET` | Label text, with the allowed labels in the schema |
 | `JSON` | JSON text |
 
-`timePrecisionMode`, `decimalHandlingMode`, `bigintUnsignedHandlingMode`, and `binaryHandlingMode` select other representations. Java Debezium sends `BIGINT UNSIGNED` as a signed `long` unless configured otherwise. Set `bigintUnsignedHandlingMode: 'long'` for the same result, which cannot hold values above 9223372036854775807.
+`timePrecisionMode`, `decimalHandlingMode`, `bigintUnsignedHandlingMode`, and `binaryHandlingMode` select other representations. Java Debezium sends `BIGINT UNSIGNED` as a signed `long` unless configured otherwise. Set `bigintUnsignedHandlingMode: 'long'` for the same result, with a maximum signed value of 9223372036854775807.
 
 `columnIncludeList` and `columnExcludeList` select columns by `<database>.<table>.<column>`. Key columns always stay in the record key. `skippedOperations` leaves out streamed operations and defaults to truncates.
 
 ### Secure connections
 
-In Connect properties, `database.ssl.mode` defaults to `preferred`, which uses TLS when the server offers it. `required` always encrypts but does not check the certificate. Use `verify_ca` or `verify_identity` with `database.sslrootcert` to check it. In TypeScript, TLS is also used when the server offers it. Pass `ssl` in `connection`, as for `mysql2`, to require it and check the certificate, or set `preferTls: false` to connect without it.
+In Connect properties, `database.ssl.mode` defaults to `preferred`, which uses TLS when the server offers it. `required` enforces encryption alone. For certificate verification, use `verify_ca` or `verify_identity` with `database.sslrootcert`. In TypeScript, TLS is also used when the server offers it. Pass `ssl` in `connection`, as for `mysql2`, to require it and check the certificate, or set `preferTls: false` to select plaintext.
 
 ### Heartbeats
 
@@ -272,7 +272,7 @@ Set `heartbeatIntervalMs` to send a heartbeat record at an interval. This moves 
 
 Delivery is at least once. Transactions can have any size: rows are sent while the transaction is still being read, and a restart in the middle sends the start of the transaction again. Set `maxTransactionEvents` to reject larger transactions, and `maxQueueSize` to change how many records may wait for delivery.
 
-Capture fails with an explanation for features whose rows cannot be read: `binlog_transaction_compression` and `binlog_row_value_options=PARTIAL_JSON`. Rows changed by statements that a session logs with `binlog_format=STATEMENT` are not captured, and the connector prints a warning. Changes in an XA transaction are sent when it is prepared.
+For row capture, use row-based logging, disable `binlog_transaction_compression`, and omit `PARTIAL_JSON` from `binlog_row_value_options`. Transaction compression or partial JSON stops capture with a diagnostic. The connector warns and skips changes logged with `binlog_format=STATEMENT`. It sends XA changes at transaction preparation.
 
 ### Incremental snapshots
 
@@ -300,7 +300,7 @@ The connector scans rows by primary key, or by the requested `surrogate-key`, an
 
 ### Record keys and metadata
 
-Set `binlog.metadata.based.schema=true`, or `binlogMetadataBasedSchema: true` in the TypeScript API, to read column schemas and primary keys only from the binlog. This mode requires `binlog_row_metadata=FULL` and does not use a schema history. The default is `false`.
+Set `binlog.metadata.based.schema=true`, or `binlogMetadataBasedSchema: true` in the TypeScript API, to read column schemas and primary keys only from the binlog. This mode requires `binlog_row_metadata=FULL` and reads schemas directly from the binlog, independently of schema history. The default is `false`.
 
 `message.key.columns` accepts semicolon-separated `<table-pattern>:<column>[,<column>...]` rules and applies them to snapshot and streaming record keys. Tables without a primary key or a rule produce records without a key.
 
@@ -321,7 +321,7 @@ const connector = new MongoDbSourceConnector({
 
 The first run snapshots selected collections and then streams from its captured change-stream position. Offsets preserve BSON resume tokens; `snapshotMode` accepts `initial` (default), `initial_only`, `always`, `no_data`, `when_needed`, and `never`. `captureScope` selects `deployment` (default), `database`, or `collection`; set `captureTarget` to a database name for database scope or `database.collection` for collection scope. `postImageMode` selects `off`, `lookup` (default), `post_image`, or `post_image_required`; `preImageMode` selects `off`, `when_available`, or `required`. The Connect config path accepts Java-compatible `capture.mode.post.image`, `capture.mode.pre.image`, and `json.serialization.mode` properties, including legacy `capture.mode` combinations. `jsonSerializationMode` accepts `legacy`, `strict`, `extended`, `canonical`, and `relaxed`; `fullDocumentBeforeChange` remains available for existing TypeScript configurations.
 
-Keys and documents have the same text as in Debezium for Java, including spaces, so both connectors can write to the same compacted topics. There are two exceptions. In `relaxed` mode, integers above 2^53 in documents are written as `{"$numberLong": "…"}`, because `JSON.parse` would change a plain number of that size. `NaN` and `Infinity` are always written as `{"$numberDouble": "…"}`, because the plain words that Java writes by default are not valid JSON. The MongoDB driver for Node.js also reads a DBRef whose collection name contains one dot, such as `fs.files`, as database `fs` and collection `files`.
+Keys and documents have the same text as in Debezium for Java, including spaces, so both connectors can write to the same compacted topics. There are two exceptions. In `relaxed` mode, integers above 2^53 in documents are written as `{"$numberLong": "…"}`, because `JSON.parse` would change a plain number of that size. `NaN` and `Infinity` are always written as `{"$numberDouble": "…"}`, to keep the output valid JSON while preserving these values. The MongoDB driver for Node.js also reads a DBRef whose collection name contains one dot, such as `fs.files`, as database `fs` and collection `files`.
 
 `MongoToRelationalMapper` converts Extended JSON before/after values into shared Connect struct schemas. Configure `schema.mapping.<database>.<collection>` with a JSON field mapping to select fixed output fields and BSON types, or use inferred schemas for the full document. `json.output.mode` selects input-preserving or canonical Extended JSON for fields mapped as `io.debezium.data.Json`.
 

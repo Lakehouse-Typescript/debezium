@@ -4,19 +4,19 @@ Stream database changes as Debezium-compatible change data capture (CDC) events 
 
 Node.js 22.15.0+ · [`debezium` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/debezium/blob/main/FEATURES.md) · [Guides](#documentation) · [Development](#development) · [License](#license)
+[Quick start](#quick-start) · [Source connectors](#source-connectors) · [Features](https://github.com/Lakehouse-Typescript/debezium/blob/main/FEATURES.md) · [Guides](#documentation) · [Development](#development) · [License](#license)
 
 ## Quick start
 
-Use `debezium` for the CLI. Its aliases are `debezium-ts` and `debezium-typescript`.
-
-Use Node.js 22.15 or later.
+Capture a SQLite order, follow live changes, then resume from a saved offset.
+Use Node.js 22.15 or later. The example runs in one process.
 
 ```sh
 npm install debezium
 ```
 
-SQLite and the embedded Engine work with this installation. For PostgreSQL
+The default installation includes SQLite, the embedded Engine and the `debezium`
+CLI, also available as `debezium-ts` and `debezium-typescript`. For PostgreSQL
 capture, install its clients alongside the package.
 
 ```sh
@@ -131,7 +131,7 @@ before committing the corresponding source offsets.
 | Connector | How it is tested |
 | --- | --- |
 | PostgreSQL | Live servers, and records compared with Debezium 3.8.0 for Java |
-| MySQL | Live servers, with and without full row metadata in the binary log |
+| MySQL | Live servers using both minimal and full row metadata in the binary log |
 | SQLite | Real database files |
 | JDBC sink | Live PostgreSQL and MySQL servers |
 | MongoDB | Stand-ins for the server, plus one live test that needs your own replica set |

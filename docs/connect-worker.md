@@ -8,7 +8,7 @@ Use the worker to run source and sink connectors as managed tasks. It provides a
 
 The worker can manage several connectors at once. It regenerates task settings when a connector requests reconfiguration and keeps the connector's saved offsets.
 
-A source connector that starts with an option it does not know prints a `DEBEZIUM_UNUSED_OPTIONS` warning that names it, which helps to find spelling mistakes and unsupported Debezium options.
+At startup, source connectors list unrecognized options in a `DEBEZIUM_UNUSED_OPTIONS` warning. Check the listed names against the connector’s configuration guide.
 
 ## REST API
 
