@@ -223,6 +223,122 @@ test('SQLite retains the log when a buffered checkpoint cannot be flushed', asyn
   }
 });
 
+test('SQLite compacts after a snapshot without blocking or losing a concurrent insert', async () => {
+  const fixture = await databaseFixture();
+  const offsets = new StoredOffsetStore();
+  const controller = new AbortController();
+  const delivered = [];
+  try {
+    await workerFor(fixture.path, offsets, { async writeBatch() {} }, { snapshotMode: 'initial_only' }).run();
+    fixture.database.exec("INSERT INTO items VALUES (4, 'four')");
+    const { log_table: log } = fixture.database.prepare('SELECT log_table FROM _debezium_cdc_capture_state').get();
+    const retained = fixture.database.prepare('SELECT change_id FROM "' + log + '" ORDER BY change_id');
+
+    await workerFor(fixture.path, offsets, {
+      async writeBatch(records) {
+        for (const record of records) {
+          const op = operation(record);
+          if (op === 'schema') {
+            // The snapshot already has a read transaction. Writing here prevents
+            // it from upgrading that transaction to delete the first log row.
+            fixture.database.exec("INSERT INTO items VALUES (5, 'five')");
+            continue;
+          }
+          delivered.push([op, record.key.get('id')]);
+          if (op === 'c') {
+            assert.deepEqual(retained.all().map(row => row.change_id), [2]);
+            setImmediate(() => controller.abort());
+          }
+        }
+      },
+    }, { snapshotMode: 'always', logCompactionThreshold: 1 }).run({
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+    });
+    assert.deepEqual(delivered, [['r', 1n], ['r', 2n], ['r', 3n], ['r', 4n], ['c', 5n]]);
+    assert.deepEqual(retained.all(), []);
+    assert.equal((await offsets.getOffset({ server: 'app' })).change_id, 2n);
+  } finally {
+    controller.abort();
+    await offsets.close();
+    await fixture.close();
+  }
+});
+
+test('SQLite waits for the final snapshot checkpoint before compacting, including on an empty retry', async () => {
+  const fixture = await databaseFixture();
+  const backing = new StoredOffsetStore();
+  const periodic = () => new EngineOffsetCommitStore(backing, { performCommit: () => false });
+  const options = { snapshotMode: 'initial_only', logCompactionThreshold: 1 };
+  const writer = { async writeBatch() {} };
+  const failure = new Error('snapshot checkpoint unavailable');
+  try {
+    await workerFor(fixture.path, backing, writer, options).run();
+    fixture.database.exec("INSERT INTO items VALUES (4, 'four')");
+    const { log_table: log } = fixture.database.prepare('SELECT log_table FROM _debezium_cdc_capture_state').get();
+    const retained = fixture.database.prepare('SELECT change_id FROM "' + log + '" ORDER BY change_id');
+    // Start another snapshot with a populated log and lose its final flush.
+    await backing.replaceOffsets([]);
+    const commitBatch = backing.commitBatch.bind(backing);
+    backing.commitBatch = async entries => {
+      if (entries.some(entry => entry.offset.snapshot === 'last')) throw failure;
+      await commitBatch(entries);
+    };
+    await assert.rejects(workerFor(fixture.path, periodic(), writer, options).run(), failure);
+    assert.equal((await backing.getOffset({ server: 'app' })).snapshot, 'true');
+    assert.deepEqual(retained.all().map(row => row.change_id), [1]);
+
+    backing.commitBatch = commitBatch;
+    fixture.database.exec('DELETE FROM items');
+    const markers = [];
+    await workerFor(fixture.path, periodic(), {
+      async writeBatch(records) {
+        for (const record of records) markers.push([operation(record), record.sourceOffset.snapshot]);
+      },
+    }, options).run();
+    assert.deepEqual(markers, [['schema', 'last']]);
+    assert.equal((await backing.getOffset({ server: 'app' })).change_id, 5n);
+    assert.deepEqual(retained.all(), []);
+  } finally {
+    await backing.close();
+    await fixture.close();
+  }
+});
+
+test('SQLite counts retained log rows across restarts and gaps in change ids', async () => {
+  const fixture = await databaseFixture();
+  const offsets = new StoredOffsetStore();
+  try {
+    await workerFor(fixture.path, offsets, { async writeBatch() {} }, { snapshotMode: 'initial_only' }).run();
+    const { log_table: log } = fixture.database.prepare('SELECT log_table FROM _debezium_cdc_capture_state').get();
+    const depth = fixture.database.prepare('SELECT COUNT(*) AS n FROM "' + log + '"');
+    const depths = [];
+    const capture = async (until) => {
+      const controller = new AbortController();
+      await workerFor(fixture.path, offsets, {
+        async writeBatch(records) {
+          for (const record of records) {
+            depths.push(depth.get().n);
+            if (record.key.get('id') === until) setImmediate(() => controller.abort());
+          }
+        },
+      }, { cdcLogBatchSize: 1, logCompactionThreshold: 3 }).run({
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+      });
+    };
+    fixture.database.exec("INSERT INTO items VALUES (4, 'four')");
+    await capture(4n);
+    fixture.database.prepare('UPDATE sqlite_sequence SET seq = ? WHERE name = ?').run(9007199254740992n, log);
+    fixture.database.exec("INSERT INTO items VALUES (5, 'five'), (6, 'six'), (7, 'seven')");
+    await capture(7n);
+    assert.deepEqual(depths, [1, 4, 4, 1]);
+    assert.equal(depth.get().n, 1);
+    assert.equal((await offsets.getOffset({ server: 'app' })).change_id, 9007199254740995n);
+  } finally {
+    await offsets.close();
+    await fixture.close();
+  }
+});
+
 test('independent SQLite captures keep their own logs and filters', async () => {
   const fixture = await databaseFixture();
   fixture.database.exec("CREATE TABLE other (id INTEGER PRIMARY KEY, name TEXT)");

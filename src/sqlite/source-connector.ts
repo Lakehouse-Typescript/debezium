@@ -119,6 +119,8 @@ class SqliteSourceTask implements SourceTask {
   private schemaVersion = -1;
   private lastEmittedChangeId = 0n;
   private lastCommittedChangeId: bigint | null = null;
+  private nextCompactionCheck = 0n;
+  private snapshotOpen = false;
   private sourceOffsets: SourceOffsetStore | undefined;
   private started = false;
   private finished = false;
@@ -203,7 +205,9 @@ class SqliteSourceTask implements SourceTask {
     const committed = this.queue.commitActiveBatch();
     if (committed !== null) {
       this.lastCommittedChangeId = committed;
-      await this.compactCommittedLog();
+      // A concurrent WAL write makes it impossible to upgrade the snapshot's
+      // read transaction to a writer. Retrying the DELETE would stall delivery.
+      if (!this.snapshotOpen) await this.compactCommittedLog('pending');
     }
   }
 
@@ -245,24 +249,22 @@ class SqliteSourceTask implements SourceTask {
     const database = this.requireDatabase();
     this.throwIfAborted(signal);
     database.exec('BEGIN');
-    let transactionOpen = true;
+    this.snapshotOpen = true;
     try {
       // This read establishes the WAL snapshot before any schema or row reads.
       const current = await retryBusy(() => this.latestChangeId(), signal);
       const changeId = replayFrom ?? current;
       const tables = this.readCapturedTables();
       const snapshotSchemaVersion = this.readSchemaVersion();
-      const rowCounts = tables.map((table) => this.countTableRows(table));
-      const totalRows = rowCounts.reduce((sum, count) => sum + count, 0n);
+      const hasRows = tables.some((table) =>
+        database.prepare('SELECT 1 FROM ' + sqliteQuoteIdentifier(table.name) + ' LIMIT 1').get() !== undefined);
       const timestamp = Date.now();
-      const schemaRecords = tables.map((table, index) => this.recordBuilder.schemaChange(
-        table,
-        'CREATE',
-        changeId,
-        totalRows === 0n && index === tables.length - 1 ? 'last' : 'true',
-        timestamp,
-        offsetFor(changeId, totalRows === 0n && index === tables.length - 1 ? 'last' : 'true'),
-      ));
+      const schemaRecords = tables.map((table, index) => {
+        const marker = !hasRows && index === tables.length - 1 ? 'last' : 'true';
+        return this.recordBuilder.schemaChange(
+          table, 'CREATE', changeId, marker, timestamp, offsetFor(changeId, marker),
+        );
+      });
       if (schemaRecords.length > 0) {
         await this.push(schemaRecords, signal);
         // Persist the starting position before any snapshot rows reach the sink.
@@ -313,7 +315,7 @@ class SqliteSourceTask implements SourceTask {
           offsetFor(changeId, 'last'),
         );
         if (finalRecords !== null) batch.push(...finalRecords);
-      } else if (totalRows > 0n && tables.length > 0) {
+      } else if (hasRows) {
         // Conversion can skip every row. Persist a completion marker so restart does not repeat the snapshot.
         const finalTable = tables[tables.length - 1]!;
         batch.push(this.recordBuilder.schemaChange(
@@ -328,15 +330,19 @@ class SqliteSourceTask implements SourceTask {
       if (batch.length > 0) await this.push(batch, signal);
       this.throwIfAborted(signal);
       database.exec('COMMIT');
-      transactionOpen = false;
+      this.snapshotOpen = false;
       // push waits for the sink and offset store. Force the completion
       // marker to disk before periodic commits can buffer streaming offsets.
-      if (totalRows !== 0n) await this.sourceOffsets?.flush?.();
+      if (hasRows) await this.sourceOffsets?.flush?.();
+      if (schemaRecords.length > 0) await this.compactCommittedLog('flushed');
       this.lastEmittedChangeId = changeId;
       this.schemaVersion = snapshotSchemaVersion;
       this.log('info', 'SQLite snapshot completed for ' + tables.length + ' captured tables');
     } catch (error) {
-      if (transactionOpen) rollback(database);
+      if (this.snapshotOpen) {
+        rollback(database);
+        this.snapshotOpen = false;
+      }
       throw error;
     }
   }
@@ -759,30 +765,30 @@ class SqliteSourceTask implements SourceTask {
     return requiredBigInt(statement.get()?.change_id, 'change_id');
   }
 
-  private countTableRows(table: SqliteTable): bigint {
-    const statement = this.requireDatabase().prepare(
-      'SELECT COUNT(*) AS row_count FROM ' + sqliteQuoteIdentifier(table.name),
-    );
-    statement.setReadBigInts(true);
-    return requiredBigInt(statement.get()?.row_count, 'row_count');
-  }
-
-  private async compactCommittedLog(): Promise<void> {
+  private async compactCommittedLog(checkpoint: 'pending' | 'flushed'): Promise<void> {
     const committed = this.lastCommittedChangeId;
     const signal = this.signal;
-    if (committed === null || signal === null) return;
+    if (committed === null || committed < this.nextCompactionCheck) return;
+    if (signal === null || this.sourceOffsets === undefined) return;
+    const threshold = BigInt(this.options.logCompactionThreshold);
     const count = this.requireDatabase().prepare(
       'SELECT COUNT(*) AS row_count FROM ' + sqliteQuoteIdentifier(this.logTable) + ' WHERE change_id <= ?',
     );
     count.setReadBigInts(true);
     const depth = requiredBigInt((await retryBusy(() => count.get(committed), signal))?.row_count, 'row_count');
-    if (depth < BigInt(this.options.logCompactionThreshold) || this.sourceOffsets === undefined) return;
+    // Each new id adds at most one log row. Gaps can bring the next check
+    // forward, so always verify the actual depth before deleting anything.
+    if (depth < threshold) {
+      this.nextCompactionCheck = committed + (threshold - depth);
+      return;
+    }
     // A periodic Engine may still have the acknowledged offset in memory.
     // Keep the log until its checkpoint has reached the backing store.
-    await this.sourceOffsets.flush?.();
+    if (checkpoint === 'pending') await this.sourceOffsets.flush?.();
     await retryBusy(() => this.requireDatabase().prepare(
       'DELETE FROM ' + sqliteQuoteIdentifier(this.logTable) + ' WHERE change_id <= ?',
     ).run(committed), signal);
+    this.nextCompactionCheck = committed + threshold;
   }
 
   private async push(records: readonly SourceRecord[], signal: AbortSignal): Promise<void> {
