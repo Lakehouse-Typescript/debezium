@@ -190,6 +190,17 @@ npm run typecheck
 npm test
 ```
 
+### Check PostgreSQL batch offsets
+
+A trailing empty transaction can advance the checkpoint while the last
+emitted record keeps its own offset. The local cases check both positions and
+validate the streaming batch limits.
+
+```sh
+npm run build
+node --test test/postgres-streaming-batch.test.mjs
+```
+
 ## License
 
 Apache-2.0
