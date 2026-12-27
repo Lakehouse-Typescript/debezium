@@ -18,3 +18,7 @@ export class RetriableConnectError extends Error {
     this.name = new.target.name;
   }
 }
+
+export function isDebeziumError(error: unknown): error is DebeziumError {
+  return error instanceof DebeziumError;
+}

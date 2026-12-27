@@ -15,3 +15,4 @@ export {
   DebeziumError,
   RetriableConnectError,
 } from './error-definitions.js';
+export { isDebeziumError } from './error-definitions.js';

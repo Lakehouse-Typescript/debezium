@@ -179,6 +179,12 @@ call `stop()` on scope exit.
 Declare a worker before its REST API so the listener stops accepting requests before the
 worker closes.
 
+## Narrow caught errors
+
+Import `isDebeziumError` from `debezium` or `debezium/errors`.
+`isDebeziumError(error)` narrows a caught value to `DebeziumError`. Subclasses
+match too, so a connector can handle these failures together.
+
 ## Development
 
 Build and check the package from a local checkout.

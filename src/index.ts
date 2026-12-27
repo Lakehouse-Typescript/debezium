@@ -697,3 +697,4 @@ export {
 export * from './transforms/index.js';
 export * from './elasticsearch/index.js';
 export * from './cockroachdb/index.js';
+export { isDebeziumError } from './error-definitions.js';
