@@ -1158,6 +1158,11 @@ export class ConnectWorker {
     return result as T;
   }
 
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   close(): Promise<void> {
     this.closeOperation ??= this.closeOnce();
     return this.closeOperation;

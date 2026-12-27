@@ -170,6 +170,15 @@ import { DebeziumEngine } from 'debezium/engine';
 import { PostgresSourceConnector } from 'debezium/postgres';
 ```
 
+## Resource cleanup
+
+Use `await using` with `ConnectWorker`, `ConnectRestApi` and `DebeziumServerApi` to call
+`close()` on scope exit. Use `await using` with `DebeziumEngine` and `DebeziumServer` to
+call `stop()` on scope exit.
+
+Declare a worker before its REST API so the listener stops accepting requests before the
+worker closes.
+
 ## Development
 
 Build and check the package from a local checkout.

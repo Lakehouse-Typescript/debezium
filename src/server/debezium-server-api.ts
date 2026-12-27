@@ -68,6 +68,11 @@ export class DebeziumServerApi<R = unknown> {
     });
   }
 
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   close(): Promise<void> {
     if (this.closeOperation !== null) return this.closeOperation;
     const server = this.server;

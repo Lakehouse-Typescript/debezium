@@ -173,6 +173,11 @@ export class DebeziumServer<R = SourceRecord> {
     return this.runOperation;
   }
 
+  /** Calls `stop()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
+  }
+
   async stop(): Promise<void> {
     if (this.currentState === 'stopped' || this.currentState === 'failed') {
       await this.runOperation;
