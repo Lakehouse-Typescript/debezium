@@ -28,7 +28,9 @@ for the clients used by each connector and sink.
 
 ### SQLite
 
-Save this as `sqlite-capture.mjs` to capture changes from a local database.
+Use a new directory for the first run. Save this as `sqlite-capture.mjs`
+and keep `app.db` and `capture-offsets.json` together for the restart below.
+The database holds the orders and the offset file tracks capture progress.
 
 ```js
 import { DatabaseSync } from 'node:sqlite';
@@ -70,6 +72,8 @@ node -e "const db = new (require('node:sqlite').DatabaseSync)('./app.db'); db.ex
 ```
 
 Look for `c` (create), `u` (update), `d` (delete), and a tombstone. A tombstone carries the deleted key and a null value so compacted topics can remove the key.
+
+### Verify a restart
 
 Press Ctrl+C. The engine closes the offset store during shutdown. Run `node sqlite-capture.mjs` again in the same directory, then run this in the second terminal:
 
