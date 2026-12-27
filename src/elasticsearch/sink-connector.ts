@@ -113,14 +113,15 @@ class ElasticsearchSinkTask implements SinkTask {
   }
 
   async put(records: readonly SinkRecord[]): Promise<void> {
-    this.requireWriter();
+    const writer = this.requireWriter();
     if (this.failure !== undefined) throw this.failure;
-    this.pending.push(...records);
     try {
-      while (this.pending.length >= this.options.batchSize) {
-        const batch = this.pending.slice(0, this.options.batchSize);
-        await this.writer!.writeBatch(batch);
-        this.pending.splice(0, batch.length);
+      for (const record of records) {
+        this.pending.push(record);
+        if (this.pending.length === this.options.batchSize) {
+          await writer.writeBatch(this.pending);
+          this.pending.length = 0;
+        }
       }
     } catch (error) {
       this.failure = error;

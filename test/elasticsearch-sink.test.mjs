@@ -214,3 +214,22 @@ test('Debezium Server rejects IDs from Kafka offsets, which it does not have', a
   await assert.rejects(sink.start(), /primary\.key\.mode=kafka/);
   await sink.close();
 });
+
+test('bulk requests span puts and flush only the final partial batch', async () => {
+  const fake = fakeElasticsearch();
+  const connector = new ElasticsearchSinkConnector({ createClient: () => fake.client });
+  connector.start({ 'connection.url': 'http://localhost:9200', 'batch.size': '2' }, {});
+  const task = connector.taskFactory().create();
+  await task.start({}, {});
+  try {
+    await task.put([row(1, { n: 1 })]);
+    assert.equal(fake.requests(), 0);
+    await task.put([2, 3, 4, 5].map(n => row(n, { n })));
+    assert.equal(fake.requests(), 2);
+    await task.flush([]);
+    assert.equal(fake.requests(), 3);
+    assert.deepEqual([...fake.documents.values()].map(doc => doc.n), [1, 2, 3, 4, 5]);
+  } finally {
+    await task.stop();
+  }
+});

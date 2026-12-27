@@ -155,7 +155,7 @@ class JdbcSinkTask implements SinkTask {
 
   async put(records: readonly SinkRecord[]): Promise<void> {
     this.requireRunning();
-    this.uncommitted.push(...records);
+    for (const record of records) this.uncommitted.push(record);
     await this.withRetries(async () => {
       while (this.uncommitted.length - this.written >= this.options.batchSize) await this.writeBatch(this.options.batchSize);
     });

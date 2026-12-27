@@ -109,6 +109,11 @@ PGHOST=localhost PGUSER=debezium PGPASSWORD=replace-me \
 
 The runner writes records to `./debezium-events.ndjson` and saves progress in `./debezium-offset.json`. Configure custom paths in `debezium.json` or pass `--output` and `--checkpoint`.
 
+For an Elasticsearch sink, `batch.size` controls how many records trigger
+a bulk request. With a size of 500, a delivery of 1,200 distinct inserts
+fills two batches and leaves 200 for the next delivery or flush. Flush
+before committing the corresponding source offsets.
+
 ## Source connectors
 
 | Database | Change source | Guide |

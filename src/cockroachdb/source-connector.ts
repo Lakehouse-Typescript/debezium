@@ -818,7 +818,7 @@ class CockroachDbSourceTask implements SourceTask {
 
   private push(records: readonly SourceRecord[]): void {
     this.pushedRecords += records.length;
-    this.queue.push(...records);
+    for (const record of records) this.queue.push(record);
   }
 
   private isScanRow(
