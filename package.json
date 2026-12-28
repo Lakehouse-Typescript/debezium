@@ -161,6 +161,7 @@
     "@types/pg": "^8.23.1",
     "@vlasky/zongji": "^0.9.0",
     "amqplib": "^2.4.4",
+    "iceberg-typescript": ">=0.8.0",
     "infinispan": "^0.16.5",
     "jks-js": "^1.1.7",
     "mongodb": "^7.10.0",
@@ -231,6 +232,9 @@
     "amqplib": {
       "optional": true
     },
+    "iceberg-typescript": {
+      "optional": true
+    },
     "infinispan": {
       "optional": true
     },
@@ -286,6 +290,7 @@
     "@types/pg": "^8.23.1",
     "@vlasky/zongji": "^0.9.0",
     "amqplib": "^2.4.4",
+    "iceberg-typescript": ">=0.8.0",
     "infinispan": "^0.16.5",
     "jks-js": "^1.1.7",
     "mongodb": "^7.10.0",

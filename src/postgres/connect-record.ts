@@ -20,7 +20,7 @@ import {
 } from './record-schema-metadata.js';
 import { DEBEZIUM_VERSION } from '../core/version.js';
 import { decimalSchema, variableScaleDecimalSchema } from '../connect/decimal.js';
-import { isUnchangedToastColumn } from './pgoutput.js';
+import { copyUnchangedToastColumns, isUnchangedToastColumn } from './pgoutput.js';
 import { unavailableConnectValue, zeroConnectValue } from './placeholder-values.js';
 import { SchemaChangeRecordBuilder } from '../connect/schema-change.js';
 import { ColumnMappers } from '../relational/column-mappers.js';
@@ -594,6 +594,8 @@ function makeStruct(
     }
     result.put(field.name, value);
   }
+  // Sinks can distinguish an omitted TOAST value from a literal placeholder.
+  copyUnchangedToastColumns(row, result);
   return result;
 }
 

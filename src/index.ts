@@ -604,6 +604,7 @@ export {
   type RabbitMqStreamServerRecord,
   type RabbitMqStreamSinkOptions,
 } from './server/rabbitmq-stream-sink.js';
+export { IcebergServerSink, type IcebergServerRecord, type IcebergServerSinkOptions } from './server/iceberg-sink.js';
 export { JdbcServerSink, type JdbcServerRecord } from './server/jdbc-sink.js';
 export {
   InfinispanServerSink,

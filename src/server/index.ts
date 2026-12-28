@@ -65,6 +65,7 @@ export {
   type RabbitMqStreamServerRecord,
   type RabbitMqStreamSinkOptions,
 } from './rabbitmq-stream-sink.js';
+export { IcebergServerSink, type IcebergServerRecord, type IcebergServerSinkOptions } from './iceberg-sink.js';
 export { JdbcServerSink, type JdbcServerRecord } from './jdbc-sink.js';
 export {
   InfinispanServerSink,

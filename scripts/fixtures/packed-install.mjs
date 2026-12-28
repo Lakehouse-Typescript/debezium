@@ -19,6 +19,10 @@ for (const entry of Object.keys(manifest.exports)) {
 const { MemorySourceOffsetStore, SourceWorker } = await import('debezium');
 const { SqliteSourceConnector } = await import('debezium/sqlite');
 const { DebeziumEngine } = await import('debezium/engine');
+const { IcebergServerSink } = await import('debezium/server');
+const sink = new IcebergServerSink({ location: './orders', topic: 'app.orders', keys: ['id'] });
+await assert.rejects(sink.start(), /Install iceberg-typescript to use this connector/);
+await sink.close();
 const { SqlServerConnection } = await import('debezium/sqlserver');
 assert.equal(typeof DebeziumEngine.builder, 'function');
 assert.throws(() => new SqlServerConnection('app', {}), /Install mssql to use this connector/u);

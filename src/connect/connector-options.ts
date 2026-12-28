@@ -86,6 +86,7 @@ export function parseTlsFiles(parsed: Configuration): TlsFiles {
 /** Options read by the worker, converters, transforms, or column mappers rather than by the connector definition. */
 const SHARED_OPTIONS = new Set([
   'name', 'connector.class', 'tasks.max', 'transforms', 'predicates', 'config.action.reload', 'exactly.once.support',
+  'debezium.sink.type', 'debezium.sink.iceberg.location', 'debezium.sink.iceberg.topic', 'debezium.sink.iceberg.keys',
   'offsets.storage.topic', 'errors.tolerance', 'column.propagate.source.type', 'datatype.propagate.source.type',
 ]);
 const SHARED_OPTION_PREFIXES = [

@@ -10,6 +10,7 @@ import { RedisServerSink } from './redis-sink.js';
 import { NatsJetStreamServerSink } from './nats-jetstream-sink.js';
 import { RabbitMqServerSink } from './rabbitmq-sink.js';
 import { RabbitMqStreamServerSink } from './rabbitmq-stream-sink.js';
+import { IcebergServerSink } from './iceberg-sink.js';
 import { JdbcServerSink } from './jdbc-sink.js';
 import { InfinispanServerSink } from './infinispan-sink.js';
 import { EventHubsServerSink } from './eventhubs-sink.js';
@@ -89,6 +90,10 @@ export class DebeziumServerSinkRegistry {
 
 export function createBuiltInDebeziumServerSinkRegistry(): DebeziumServerSinkRegistry {
   return new DebeziumServerSinkRegistry()
+    .register({
+      name: 'iceberg',
+      create: (config) => IcebergServerSink.fromConfig(config),
+    })
     .register({
       name: 'jdbc',
       create: (config) => JdbcServerSink.fromConfig(config),

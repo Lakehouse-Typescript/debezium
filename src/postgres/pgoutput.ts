@@ -65,7 +65,7 @@ const MULTIRANGE_RANGE_TYPE_OIDS = new Map<number, number>([
   [4535, 3912],
   [4536, 3926],
 ]);
-const unchangedToastColumns = new WeakMap<Record<string, unknown>, ReadonlySet<string>>();
+const unchangedToastColumns = new WeakMap<object, ReadonlySet<string>>();
 const textParsersByRelation = new WeakMap<
   Pgoutput.MessageRelation,
   ReadonlyMap<string, (value: string) => unknown>
@@ -342,12 +342,12 @@ function fillUnavailableToastValues(
   }
 }
 
-export function isUnchangedToastColumn(row: Record<string, unknown>, column: string): boolean {
+export function isUnchangedToastColumn(row: object, column: string): boolean {
   return unchangedToastColumns.get(row)?.has(column) ?? false;
 }
 
 /** Carries the unchanged-TOAST marks over to a copy of the row, such as one with filtered columns. */
-export function copyUnchangedToastColumns(source: Record<string, unknown>, target: Record<string, unknown>): void {
+export function copyUnchangedToastColumns(source: object, target: object): void {
   const columns = unchangedToastColumns.get(source);
   if (columns !== undefined) unchangedToastColumns.set(target, columns);
 }

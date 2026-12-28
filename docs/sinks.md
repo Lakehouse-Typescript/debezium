@@ -69,7 +69,68 @@ Configure `connection.cloud.id` instead of `connection.url` for Elastic Cloud. B
 
 ## Debezium Server sinks
 
-`DebeziumServer` selects a sink with `debezium.sink.type`. Built-in choices include Kafka, JDBC, HTTP, Kinesis, SQS, SNS, Pub/Sub, Pulsar, Qdrant, Redis, NATS JetStream, RabbitMQ, RabbitMQ Streams, Infinispan, and Azure Event Hubs. Applications can register additional sinks.
+`DebeziumServer` selects a sink with `debezium.sink.type`. Built-in choices include Kafka, Iceberg, JDBC, HTTP, Kinesis, SQS, SNS, Pub/Sub, Pulsar, Qdrant, Redis, NATS JetStream, RabbitMQ, RabbitMQ Streams, Infinispan, and Azure Event Hubs. Applications can register additional sinks.
+
+### Iceberg
+
+Replicate one PostgreSQL or SQLite topic into a local Iceberg table. Install the
+optional package with `npm install iceberg-typescript`. Create the destination
+once with columns matching the source row images.
+
+```js
+import { defineSchema, optional, required } from 'iceberg-typescript';
+import { LocalTable } from 'iceberg-typescript/table';
+
+await LocalTable.create('./warehouse/orders', defineSchema([
+  required('id', 'long'), optional('name', 'string'),
+]));
+```
+
+In the capture application, supply the source connector and the destination
+settings. This example uses a SQLite database with an `orders` table containing
+an integer primary key `id` and a text column `name`.
+
+```js
+import { DebeziumServer, FileSourceOffsetStore, SqliteSourceConnector } from 'debezium';
+
+const offsets = await FileSourceOffsetStore.open('./orders-offsets.json');
+const server = DebeziumServer.builder({
+  connector: new SqliteSourceConnector({ databaseFilePath: './app.db', topicPrefix: 'app' }),
+  offsets,
+  config: {
+    'debezium.sink.type': 'iceberg',
+    'debezium.sink.iceberg.location': './warehouse/orders',
+    'debezium.sink.iceberg.topic': 'app.orders',
+    'debezium.sink.iceberg.keys': 'id',
+  },
+}).build();
+process.once('SIGINT', () => { void server.stop(); });
+try {
+  await server.run();
+} finally {
+  await offsets.close();
+}
+```
+
+Use one ordered source partition and one writer per destination. Set the topic
+to the exact source table topic. Only that topic supplies rows, and the server
+acknowledges the entire input batch after success. Use a comma-separated list
+of non-null primitive columns matching the source primary key. Supply complete
+after images for every target column. The built-in PostgreSQL connector marks
+unchanged TOAST values so an update keeps the previous value. Delete events
+use the record key, and the sink skips the following tombstone.
+
+Each batch keeps the latest change for each key. The merge and its PostgreSQL
+commit LSN or SQLite change ID share a single table metadata commit. A retry
+skips older positions and reconciles equal positions by key, so records sharing
+one position can arrive in several batches. Keep the source offset file for
+restarts. Use a fresh destination and offset store when changing source
+identity, keys, or starting a fresh snapshot.
+
+For a local PostgreSQL example with logical replication, build the project
+and run `pg_virtualenv -t -o wal_level=logical node scripts/verify-iceberg-postgres.mjs`.
+The [example](../scripts/verify-iceberg-postgres.mjs) checks a snapshot, an
+update, a delete and a 64-bit insert against a temporary Iceberg table.
 
 ### Kafka
 

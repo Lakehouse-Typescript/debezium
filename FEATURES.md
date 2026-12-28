@@ -15,6 +15,7 @@
 ## Choose a runtime
 
 - Embed the engine in an application or run connectors through a Connect-style worker.
+- [Replicate a PostgreSQL or SQLite table into Iceberg](docs/sinks.md#iceberg) with keyed updates and replay protection.
 - Configure a standalone server to deliver events to a sink and retain source offsets.
 
 [Source connectors](README.md#source-connectors) · [Engine guide](docs/engine.md) · [Sink guide](docs/sinks.md)
