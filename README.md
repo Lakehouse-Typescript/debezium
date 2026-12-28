@@ -2,11 +2,11 @@
 
 Stream database changes as Debezium-compatible change data capture (CDC) events. Embed the engine in a TypeScript application, manage connectors with a Connect worker or send records directly to a sink. This project is independent of upstream Debezium.
 
-[`debezium` on npm](https://www.npmjs.com/package/debezium) · [Features](https://github.com/Lakehouse-Typescript/debezium/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs)
+Node.js 22.15+ · [`debezium` on npm](https://www.npmjs.com/package/debezium) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/debezium/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-Use Node.js 22.15+ and a fresh directory. The default package includes SQLite and the embedded engine.
+Start in a fresh directory. The default package includes SQLite and the embedded engine.
 
 ```sh
 npm install debezium
@@ -58,5 +58,3 @@ Run `node sqlite-capture.mjs`. The first run prints schema events and an `r` sna
 See the [connector guide](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md#source-connectors) for PostgreSQL, MySQL, MariaDB, SQL Server, MongoDB, Oracle and CockroachDB. Each connector delivers records at least once. Apply updates by key to handle replay after a restart.
 
 [Setup and examples](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md) · [Engine](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/engine.md) · [Sinks](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/sinks.md) · [Development](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/development.md)
-
-[Apache 2.0](LICENSE)
