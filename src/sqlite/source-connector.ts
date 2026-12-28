@@ -164,7 +164,7 @@ class SqliteSourceTask implements SourceTask {
       if (offsetExists && this.lastCommittedChangeId === null) {
         throw new ConnectDataError('The saved SQLite offset does not contain a valid change_id');
       }
-      await this.initializeCaptureLog(offsetExists && this.options.snapshotMode !== 'always', this.signal);
+      await this.initializeCaptureLog(offsetExists && this.options.snapshotMode !== 'always' ? previousOffset : null, this.signal);
       this.lastEmittedChangeId = this.lastCommittedChangeId ?? 0n;
       this.runOperation = this.run(previousOffset, this.signal).then(
         () => this.finish(),
@@ -202,13 +202,12 @@ class SqliteSourceTask implements SourceTask {
   }
 
   async commit(): Promise<void> {
-    const committed = this.queue.commitActiveBatch();
-    if (committed !== null) {
+    await this.queue.commitActiveBatch(async (committed) => {
       this.lastCommittedChangeId = committed;
       // A concurrent WAL write makes it impossible to upgrade the snapshot's
       // read transaction to a writer. Retrying the DELETE would stall delivery.
       if (!this.snapshotOpen) await this.compactCommittedLog('pending');
-    }
+    });
   }
 
   async stop(): Promise<void> {
@@ -254,6 +253,7 @@ class SqliteSourceTask implements SourceTask {
       // This read establishes the WAL snapshot before any schema or row reads.
       const current = await retryBusy(() => this.latestChangeId(), signal);
       const changeId = replayFrom ?? current;
+      const changeToken = this.tokenAt(changeId);
       const tables = this.readCapturedTables();
       const snapshotSchemaVersion = this.readSchemaVersion();
       const hasRows = tables.some((table) =>
@@ -262,7 +262,7 @@ class SqliteSourceTask implements SourceTask {
       const schemaRecords = tables.map((table, index) => {
         const marker = !hasRows && index === tables.length - 1 ? 'last' : 'true';
         return this.recordBuilder.schemaChange(
-          table, 'CREATE', changeId, marker, timestamp, offsetFor(changeId, marker),
+          table, 'CREATE', changeId, marker, timestamp, offsetFor(changeId, marker, changeToken),
         );
       });
       if (schemaRecords.length > 0) {
@@ -279,9 +279,7 @@ class SqliteSourceTask implements SourceTask {
       } | null = null;
       for (let tableIndex = 0; tableIndex < tables.length; tableIndex++) {
         const table = tables[tableIndex]!;
-        const iterator = database.prepare('SELECT * FROM ' + sqliteQuoteIdentifier(table.name));
-        iterator.setReadBigInts(true);
-        for (const rawRow of iterator.iterate()) {
+        for (const rawRow of snapshotRows(database, table)) {
           this.throwIfAborted(signal);
           const sourceRecords = this.recordBuilder.change(
             table,
@@ -291,7 +289,7 @@ class SqliteSourceTask implements SourceTask {
             changeId,
             'true',
             timestamp,
-            offsetFor(changeId, 'true'),
+            offsetFor(changeId, 'true', changeToken),
           );
           if (sourceRecords !== null) {
             if (lastValidRow !== null) batch.push(...lastValidRow.records);
@@ -312,7 +310,7 @@ class SqliteSourceTask implements SourceTask {
           changeId,
           'last',
           timestamp,
-          offsetFor(changeId, 'last'),
+          offsetFor(changeId, 'last', changeToken),
         );
         if (finalRecords !== null) batch.push(...finalRecords);
       } else if (hasRows) {
@@ -324,7 +322,7 @@ class SqliteSourceTask implements SourceTask {
           changeId,
           'last',
           timestamp,
-          offsetFor(changeId, 'last'),
+          offsetFor(changeId, 'last', changeToken),
         ));
       }
       if (batch.length > 0) await this.push(batch, signal);
@@ -350,7 +348,7 @@ class SqliteSourceTask implements SourceTask {
   private async runStreaming(signal: AbortSignal): Promise<void> {
     const database = this.requireDatabase();
     const rows = database.prepare(
-      'SELECT l.change_id, l.table_name, l.operation, l.old_row_data, l.new_row_data, l.committed_at, ' +
+      'SELECT l.change_id, l.change_token, l.table_name, l.operation, l.old_row_data, l.new_row_data, l.committed_at, ' +
       'l.schema_id, s.signature AS schema_signature FROM ' + sqliteQuoteIdentifier(this.logTable) + ' l ' +
       'LEFT JOIN ' + sqliteQuoteIdentifier(SCHEMA_TABLE) + ' s ON s.schema_id = l.schema_id ' +
       'WHERE l.change_id > ? ORDER BY l.change_id LIMIT ?',
@@ -385,7 +383,7 @@ class SqliteSourceTask implements SourceTask {
           requiredString(change.schema_signature, 'schema_signature'),
         );
         const timestamp = sqliteTimestamp(change.committed_at);
-        const offset = offsetFor(changeId, 'false');
+        const offset = offsetFor(changeId, 'false', requiredString(change.change_token, 'change_token'));
         if (operation === 'C' || operation === 'A') {
           this.recordBuilder.invalidateTable(table.name);
           batch.push(this.recordBuilder.schemaChange(table, operation === 'C' ? 'CREATE' : 'ALTER',
@@ -482,14 +480,20 @@ class SqliteSourceTask implements SourceTask {
     return Object.freeze(tables);
   }
 
-  private async initializeCaptureLog(resuming: boolean, signal: AbortSignal): Promise<void> {
+  private async initializeCaptureLog(previous: SourceOffset | null, signal: AbortSignal): Promise<void> {
     const database = this.requireDatabase();
     await retryBusy(() => database.exec('BEGIN IMMEDIATE'), signal);
     try {
       database.exec(
         'CREATE TABLE IF NOT EXISTS ' + sqliteQuoteIdentifier(CAPTURE_STATE_TABLE) +
-        ' (capture_key TEXT PRIMARY KEY, log_table TEXT NOT NULL UNIQUE, schema_signature TEXT)',
+        ' (capture_key TEXT PRIMARY KEY, log_table TEXT NOT NULL UNIQUE, schema_signature TEXT, ' +
+        'compacted_id INTEGER NOT NULL DEFAULT 0, compacted_token TEXT)',
       );
+      const stateTable = sqliteQuoteIdentifier(CAPTURE_STATE_TABLE);
+      if (!database.prepare('PRAGMA table_info(' + stateTable + ')').all().some((c) => c.name === 'compacted_id')) {
+        database.exec('ALTER TABLE ' + stateTable + ' ADD COLUMN compacted_id INTEGER NOT NULL DEFAULT 0');
+        database.exec('ALTER TABLE ' + stateTable + ' ADD COLUMN compacted_token TEXT');
+      }
       const state = database.prepare(
         'SELECT log_table FROM ' + sqliteQuoteIdentifier(CAPTURE_STATE_TABLE) + ' WHERE capture_key = ?',
       ).get(this.captureKey);
@@ -503,7 +507,7 @@ class SqliteSourceTask implements SourceTask {
         this.logTable = state.log_table as string;
         if (!tableExists(this.logTable)) throw new ConnectDataError('SQLite capture log is missing');
       } else {
-        if (resuming) {
+        if (previous) {
           if (!this.options.adoptLegacyLog || !tableExists(INTERNAL_LOG_TABLE)) {
             throw new ConnectDataError(
               'SQLite capture state is missing. Use snapshotMode=always for a fresh snapshot, ' +
@@ -529,11 +533,34 @@ class SqliteSourceTask implements SourceTask {
       if (!columns.some((column) => column.name === 'schema_id')) {
         database.exec('ALTER TABLE ' + sqliteQuoteIdentifier(this.logTable) + ' ADD COLUMN schema_id TEXT');
       }
+      const log = sqliteQuoteIdentifier(this.logTable);
+      const tokenColumn = columns.find((column) => column.name === 'change_token');
+      if (!tokenColumn?.notnull) {
+        // SQLite requires constant defaults when adding a column to a populated
+        // table. Upgraded logs use a trigger in place of the random default.
+        if (!tokenColumn) database.exec('ALTER TABLE ' + log + ' ADD COLUMN change_token TEXT');
+        const trigger = this.logTable + '_assign_token';
+        const installed = database.prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ? AND tbl_name = ?",
+        ).get(trigger, this.logTable);
+        if (!installed) {
+          database.exec('UPDATE ' + log + ' SET change_token = hex(randomblob(16)) WHERE change_token IS NULL');
+          database.exec('CREATE TRIGGER ' + sqliteQuoteIdentifier(trigger) +
+            ' AFTER INSERT ON ' + log + ' WHEN NEW.change_token IS NULL BEGIN UPDATE ' + log +
+            ' SET change_token = hex(randomblob(16)) WHERE change_id = NEW.change_id; END');
+        }
+      }
+      // Older logs removed committed prefixes. A gap before the oldest
+      // surviving row is only safe to replay from its immediate predecessor.
+      database.prepare('UPDATE ' + stateTable + ' SET compacted_token = hex(randomblob(16)), ' +
+        'compacted_id = COALESCE((SELECT MIN(change_id) - 1 FROM ' + log + '), ' +
+        '(SELECT seq FROM sqlite_sequence WHERE name = ?), 0) ' +
+        'WHERE capture_key = ? AND compacted_token IS NULL').run(this.logTable, this.captureKey);
       database.exec('CREATE INDEX IF NOT EXISTS ' + sqliteQuoteIdentifier(this.logTable + '_legacy_schema') +
         ' ON ' + sqliteQuoteIdentifier(this.logTable) + ' (table_name) WHERE schema_id IS NULL');
       database.exec('CREATE INDEX IF NOT EXISTS ' + sqliteQuoteIdentifier(this.logTable + '_pending_create') +
         ' ON ' + sqliteQuoteIdentifier(this.logTable) + " (table_name) WHERE operation='pending-create'");
-      if (resuming) this.requireLogReachesCheckpoint();
+      if (previous) this.requireLogReachesCheckpoint(previous);
       database.exec('COMMIT');
     } catch (error) {
       rollback(database);
@@ -541,8 +568,26 @@ class SqliteSourceTask implements SourceTask {
     }
   }
 
-  /** Change ids only ever grow, so a checkpoint ahead of the log belongs to a newer copy of the database. */
-  private requireLogReachesCheckpoint(): void {
+  private tokenAt(changeId: bigint): string {
+    const database = this.requireDatabase();
+    const boundary = database.prepare('SELECT compacted_id, compacted_token FROM ' +
+      sqliteQuoteIdentifier(CAPTURE_STATE_TABLE) + ' WHERE capture_key = ?');
+    boundary.setReadBigInts(true);
+    const saved = boundary.get(this.captureKey);
+    const minimum = requiredBigInt(saved?.compacted_id, 'compacted_id');
+    if (changeId < minimum) {
+      throw new ConnectDataError('The SQLite capture log was compacted past the saved offset. ' +
+        'Restore the matching offsets or use snapshotMode=always to establish a new snapshot');
+    }
+    if (changeId === minimum) return requiredString(saved?.compacted_token, 'compacted_token');
+    const row = database.prepare('SELECT change_token FROM ' + sqliteQuoteIdentifier(this.logTable) +
+      ' WHERE change_id = ?').get(changeId);
+    if (!row) throw new ConnectDataError('SQLite capture history is missing at the saved offset. ' +
+      'Restore the matching database or use snapshotMode=always to establish a new snapshot');
+    return requiredString(row.change_token, 'change_token');
+  }
+
+  private requireLogReachesCheckpoint(previous: SourceOffset): void {
     const statement = this.requireDatabase().prepare('SELECT seq FROM sqlite_sequence WHERE name = ?');
     statement.setReadBigInts(true);
     const highest = requiredBigInt(statement.get(this.logTable)?.seq ?? 0n, 'change_id');
@@ -551,6 +596,15 @@ class SqliteSourceTask implements SourceTask {
         `The saved SQLite offset ${this.lastCommittedChangeId} is ahead of the capture log, which ends at ${highest}. ` +
         'The database was probably restored from a backup. Use snapshotMode=always to establish a new snapshot',
       );
+    }
+    if (this.lastCommittedChangeId === null) return;
+    // A restored copy can allocate the same id to another write, even if a
+    // later row has the same payload. The token belongs to the original insert.
+    const token = this.tokenAt(this.lastCommittedChangeId);
+    if (previous.change_token === undefined && this.logTable === INTERNAL_LOG_TABLE && this.options.adoptLegacyLog) return;
+    if (token !== previous.change_token) {
+      throw new ConnectDataError('The saved offset cannot verify this SQLite capture history. ' +
+        'Restore the matching database and offsets or use snapshotMode=always to establish a new snapshot');
     }
   }
 
@@ -562,7 +616,7 @@ class SqliteSourceTask implements SourceTask {
       'operation TEXT NOT NULL, ' +
       'old_row_data TEXT, ' +
       'new_row_data TEXT, ' +
-      'committed_at INTEGER NOT NULL, schema_id TEXT)',
+      'committed_at INTEGER NOT NULL, schema_id TEXT, change_token TEXT NOT NULL DEFAULT (hex(randomblob(16))))',
     );
     this.requireDatabase().prepare('SELECT json_object(?, ?) AS json').get('ok', 1);
   }
@@ -761,10 +815,11 @@ class SqliteSourceTask implements SourceTask {
 
   private latestChangeId(): bigint {
     const statement = this.requireDatabase().prepare(
-      'SELECT COALESCE(MAX(change_id), 0) AS change_id FROM ' + sqliteQuoteIdentifier(this.logTable),
+      'SELECT COALESCE((SELECT MAX(change_id) FROM ' + sqliteQuoteIdentifier(this.logTable) +
+      '), compacted_id) AS change_id FROM ' + sqliteQuoteIdentifier(CAPTURE_STATE_TABLE) + ' WHERE capture_key = ?',
     );
     statement.setReadBigInts(true);
-    return requiredBigInt(statement.get()?.change_id, 'change_id');
+    return requiredBigInt(statement.get(this.captureKey)?.change_id, 'change_id');
   }
 
   private async compactCommittedLog(checkpoint: 'pending' | 'flushed'): Promise<void> {
@@ -787,9 +842,22 @@ class SqliteSourceTask implements SourceTask {
     // A periodic Engine may still have the acknowledged offset in memory.
     // Keep the log until its checkpoint has reached the backing store.
     if (checkpoint === 'pending') await this.sourceOffsets.flush?.();
-    await retryBusy(() => this.requireDatabase().prepare(
-      'DELETE FROM ' + sqliteQuoteIdentifier(this.logTable) + ' WHERE change_id <= ?',
-    ).run(committed), signal);
+    await retryBusy(() => {
+      const database = this.requireDatabase();
+      database.exec('BEGIN IMMEDIATE');
+      try {
+        // Retain the last acknowledged identity in the same transaction as
+        // the deletion. A restart can still verify it after an empty snapshot.
+        const token = this.tokenAt(committed);
+        database.prepare('UPDATE ' + sqliteQuoteIdentifier(CAPTURE_STATE_TABLE) +
+          ' SET compacted_id = ?, compacted_token = ? WHERE capture_key = ?').run(committed, token, this.captureKey);
+        database.prepare('DELETE FROM ' + sqliteQuoteIdentifier(this.logTable) + ' WHERE change_id <= ?').run(committed);
+        database.exec('COMMIT');
+      } catch (error) {
+        rollback(database);
+        throw error;
+      }
+    }, signal);
     this.nextCompactionCheck = committed + threshold;
   }
 
@@ -896,7 +964,7 @@ class SqliteRecordQueue {
     batch.processed.add(record);
   }
 
-  commitActiveBatch(): bigint | null {
+  async commitActiveBatch(beforeRelease: (changeId: bigint) => Promise<void>): Promise<void> {
     const batch = this.active;
     if (batch === null) throw new ConnectDataError('SQLite source task has no active record batch to commit');
     if (batch.processed.size !== batch.records.length) {
@@ -904,11 +972,14 @@ class SqliteRecordQueue {
         'SQLite source task committed ' + batch.processed.size + ' of ' + batch.records.length + ' records',
       );
     }
-    this.active = null;
     const lastRecord = batch.records[batch.records.length - 1];
+    const changeId = lastRecord === undefined ? null : offsetChangeId(lastRecord.sourceOffset);
+    // Releasing the producer lets schema reconciliation start a transaction
+    // on the same connection. Finish compaction before waking it.
+    if (changeId !== null) await beforeRelease(changeId);
+    this.active = null;
     this.settle(batch, null);
     this.wakeWriters();
-    return lastRecord === undefined ? null : offsetChangeId(lastRecord.sourceOffset);
   }
 
   finish(): void {
@@ -1037,6 +1108,27 @@ function capturedTablesFromSignature(signature: string): readonly SqliteTable[] 
   });
 }
 
+function* snapshotRows(database: DatabaseSync, table: SqliteTable): Generator<Readonly<Record<string, unknown>>> {
+  // Some node:sqlite releases truncate TEXT at NUL. Quote text in SQLite
+  // on those builds and keep INTEGER, REAL and BLOB in their native types.
+  const quoteText = database.prepare('SELECT char(0) AS nul').get()?.nul !== '\0';
+  const projection = quoteText ? table.columns.map(({ name }) => {
+    const id = sqliteQuoteIdentifier(name);
+    return "CASE typeof(" + id + ") WHEN 'text' THEN json_quote(" + id + ') ELSE ' + id + ' END AS ' + id;
+  }).join(', ') : '*';
+  const statement = database.prepare('SELECT ' + projection + ' FROM ' + sqliteQuoteIdentifier(table.name));
+  statement.setReadBigInts(true);
+  for (const row of statement.iterate()) {
+    if (quoteText) {
+      for (const { name } of table.columns) {
+        const value = row[name];
+        if (typeof value === 'string') row[name] = JSON.parse(value);
+      }
+    }
+    yield row;
+  }
+}
+
 function jsonObjectExpression(alias: 'OLD' | 'NEW' | 'snapshot', columns: readonly string[]): string {
   if (columns.length === 0) return 'json_object()';
   const chunks: string[][] = [];
@@ -1102,8 +1194,8 @@ function matchesTable(options: NormalizedSqliteConnectorOptions, table: string):
   return true;
 }
 
-function offsetFor(changeId: bigint, snapshot: string): SourceOffset {
-  return Object.freeze({ change_id: changeId, snapshot });
+function offsetFor(changeId: bigint, snapshot: string, changeToken: string): SourceOffset {
+  return Object.freeze({ change_id: changeId, snapshot, change_token: changeToken });
 }
 
 function offsetChangeId(offset: SourceOffset | null | undefined): bigint | null {

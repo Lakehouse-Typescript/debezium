@@ -100,9 +100,19 @@ them and sends a new snapshot of the table.
 
 An update that changes the primary key arrives as a delete of the old key and a
 create of the new one, linked by `__debezium.newkey` and `__debezium.oldkey`
-headers. The connector refuses to start when its offset is ahead of the capture
-log, which means the database was restored from a backup. Set
-`snapshotMode: 'always'` for one run to start over.
+headers.
+
+Keep the full SQLite offset together with the corresponding database backup.
+The connector checks both the numeric `change_id` and its `change_token` on
+restart, so a restored copy that reuses an ID for another write is detected.
+Compaction keeps the last committed ID and token together with the remaining
+log. You can replay from that boundary or any retained change.
+
+When upgrading a per-capture offset that predates `change_token`, run once
+with `snapshotMode: 'always'` and then return to your normal setting. For a
+history mismatch, restore a matching database and offset pair or take a fresh
+snapshot. A snapshot sends current rows as upserts. Rebuild or reconcile the
+destination to clear keys that disappeared from the source.
 
 ## SQL Server source connector
 
