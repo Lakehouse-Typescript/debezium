@@ -250,19 +250,25 @@ class MongoDbSinkTask implements SinkTask {
 
   async put(records: readonly SinkRecord[]): Promise<void> {
     const client = this.requireClient();
-    let accepted = this.pending.length;
+    const accepted = this.pending.length;
     for (const record of records) this.pending.push(record);
+    const { batchSize } = this.options;
+    let written = 0;
     try {
-      while (this.pending.length >= this.options.batchSize) {
-        const batch = this.pending.slice(0, this.options.batchSize);
+      while (this.pending.length - written >= batchSize) {
+        const batch = this.pending.slice(written, written + batchSize);
         await this.writeBatch(client, batch);
-        this.pending.splice(0, batch.length);
-        accepted = Math.max(0, accepted - batch.length);
+        written += batch.length;
       }
     } catch (error) {
       // The worker delivers the records of this call again, but not those that an earlier call accepted.
-      this.pending.length = accepted;
+      this.pending.length = Math.max(0, accepted - written);
       throw error;
+    }
+    // Move the unfinished tail once instead of shifting the poll after every write.
+    if (written > 0) {
+      this.pending.copyWithin(0, written);
+      this.pending.length -= written;
     }
   }
 

@@ -122,6 +122,50 @@ test('MongoDB writes keyed documents and treats flat op fields as data', async (
   }
 });
 
+test('MongoDB keeps only the unwritten tail across multi-batch puts and retries', async () => {
+  const writes = [];
+  let failAt = 0;
+  const collection = {
+    async bulkWrite(operations) {
+      if (writes.length === failAt) throw new Error('write failed');
+      writes.push(operations.map(({ replaceOne }) => replaceOne.filter._id.id));
+    },
+  };
+  const client = { async connect() {}, async close() {}, db: () => ({ collection: () => collection }) };
+  const connector = new MongoDbSinkConnector({ createClient: () => client });
+  connector.start({
+    'mongodb.connection.string': 'mongodb://localhost', 'sink.database': 'app',
+    'primary.key.mode': 'record_key', 'batch.size': '3',
+  }, {});
+  const task = connector.taskFactory().create();
+  await task.start({}, {});
+  const schema = Schema.struct([{ name: 'id', schema: Schema.INT32_SCHEMA }]);
+  const record = (id) => new SinkRecord({
+    topic: 'app.items', kafkaPartition: 0, kafkaOffset: BigInt(id),
+    keySchema: schema, key: new Struct(schema).put('id', id),
+    valueSchema: schema, value: new Struct(schema).put('id', id),
+  });
+  try {
+    await task.put([record(1)]);
+    const poll = [2, 3, 4, 5, 6, 7].map(record);
+    await assert.rejects(task.put(poll), /write failed/);
+    failAt = 1;
+    await assert.rejects(task.put(poll), /write failed/);
+    assert.deepEqual(writes, [[1, 2, 3]]);
+    failAt = -1;
+    await task.flush([]);
+    assert.deepEqual(writes, [[1, 2, 3]]);
+    await task.put(poll);
+    await task.put([8, 9, 10, 11, 12, 13, 14].map(record));
+    assert.deepEqual(writes, [[1, 2, 3], [2, 3, 4], [5, 6, 7], [8, 9, 10], [11, 12, 13]]);
+    await task.flush([]);
+    assert.deepEqual(writes.at(-1), [14]);
+  } finally {
+    await task.stop();
+    connector.stop();
+  }
+});
+
 test('JDBC only truncates for an envelope operation', () => {
   const options = normalizeJdbcSinkOptions({
     'connection.url': 'postgresql://localhost/app', 'truncate.enabled': 'true',
