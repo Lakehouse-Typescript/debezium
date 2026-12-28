@@ -46,6 +46,8 @@ A changefeed only contains the previous row when it runs with the `diff` option.
 
 The SQLite connector uses Node's built-in node:sqlite API. It enables WAL mode and installs AFTER INSERT, AFTER UPDATE, and AFTER DELETE triggers on captured tables. Each capture writes changes to its own log in the application transaction. An initial snapshot uses a consistent read transaction, then the connector streams rows by their increasing change_id.
 
+Capture follows ordinary tables in the main database, including `WITHOUT ROWID` tables. SQLite manages virtual tables and their shadow tables separately. For databases with full-text indexes, use a Node.js build with the matching SQLite module enabled so SQLite can identify the index storage.
+
 Once the log contains `logCompactionThreshold` acknowledged rows (10,000 by default), the connector flushes the checkpoint and deletes rows through that position. During a snapshot, cleanup waits until the read transaction ends. Changes written after the snapshot boundary stay in the log for streaming.
 
 In default initial mode, SQLite flushes the acknowledged snapshot boundary before sending rows and again on completion. If delivery stops partway through, it takes a fresh snapshot and replays the log from the original boundary. This preserves deletes and key changes during downtime. Consumers may see duplicate events and should apply changes in order by key.

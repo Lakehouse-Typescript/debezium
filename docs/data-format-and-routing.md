@@ -25,8 +25,10 @@ import { JsonConverter } from 'debezium/connect';
 const converter = new JsonConverter({ schemasEnable: false });
 const bytes = converter.fromConnectData('inventory', null, { id: 42, name: 'tea' });
 const { schema, value } = converter.toConnectData('inventory', bytes);
-// schema is null and value is { id: 42, name: 'tea' }
+// schema is null and value is { id: 42n, name: 'tea' }
 ```
+
+Plain JSON integers decode as `bigint` to preserve 64-bit IDs. `JsonConverter` and `parseConnectJson` validate UTF-8 before parsing. Malformed bytes raise `ConnectDataError`, so consumers can handle the original record with its key intact.
 
 A `null` value with a `null` schema produces a Kafka tombstone. Consumers that need field types can use the default schema-enabled converter.
 

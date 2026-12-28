@@ -435,16 +435,18 @@ class SqliteSourceTask implements SourceTask {
 
   private readCapturedTables(): readonly SqliteTable[] {
     const database = this.requireDatabase();
+    // Keep the original snapshot order. Use the PRAGMA directly so a user
+    // table named pragma_table_list cannot hide SQLite's table classification.
+    const ordinary = new Set(database.prepare('PRAGMA main.table_list').all()
+      .filter((row) => row.type === 'table').map((row) => row.name));
     const rows = database.prepare(
-      "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' " +
-      "AND name NOT GLOB '_debezium_*' AND sql IS NOT NULL ORDER BY name",
+      "SELECT name FROM sqlite_master WHERE type = 'table' " +
+      "AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_debezium_*' ORDER BY name",
     ).all();
     const tables: SqliteTable[] = [];
     for (const row of rows) {
       const name = row.name;
-      if (typeof name !== 'string' || !matchesTable(this.options, name)) continue;
-      const createSql = typeof row.sql === 'string' ? row.sql.trimStart().toUpperCase() : '';
-      if (createSql.startsWith('CREATE VIRTUAL TABLE')) continue;
+      if (typeof name !== 'string' || !ordinary.has(name) || !matchesTable(this.options, name)) continue;
       const columns = database.prepare('PRAGMA table_xinfo(' + sqliteQuoteIdentifier(name) + ')').all()
         .map((column): SqliteColumn => {
           const columnName = column.name;

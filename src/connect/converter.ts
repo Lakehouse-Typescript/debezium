@@ -144,12 +144,7 @@ export class JsonConverter implements Converter, HeaderConverter {
     if (value === null || (value.length === 0 && !this.schemasEnable)) {
       return Object.freeze({ schema: null, value: null });
     }
-    let json: JsonValue;
-    try {
-      json = new JsonParser(Buffer.from(value).toString('utf8')).parse();
-    } catch (error) {
-      throw new ConnectDataError('Input is not valid JSON', { cause: error });
-    }
+    const json = readConnectJson(value);
 
     let schema: Schema | null;
     let payload: JsonValue;
@@ -681,12 +676,18 @@ export function connectJsonInteger(value: unknown): number | null {
   return typeof number === 'number' && Number.isSafeInteger(number) && number >= 0 ? number : null;
 }
 
-export function parseConnectJson(value: Uint8Array): unknown {
+const jsonDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function readConnectJson(value: Uint8Array): JsonValue {
   try {
-    return new JsonParser(Buffer.from(value).toString('utf8')).parse();
+    return new JsonParser(jsonDecoder.decode(value)).parse();
   } catch (error) {
     throw new ConnectDataError('Input is not valid JSON', { cause: error });
   }
+}
+
+export function parseConnectJson(value: Uint8Array): unknown {
+  return readConnectJson(value);
 }
 
 export function stringifyConnectJson(value: unknown): string {

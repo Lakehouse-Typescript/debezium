@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { JsonConverter, Schema, SchemaBuilder, Struct, stringifyConnectJson } from '../dist/index.js';
+import { ConnectDataError, JsonConverter, Schema, SchemaBuilder, Struct, parseConnectJson, stringifyConnectJson } from '../dist/index.js';
 
 // Every expected text below was produced by Kafka 4.1.1's org.apache.kafka.connect.json.JsonConverter.
 
@@ -14,6 +14,29 @@ function roundTrip(json, config = {}) {
 function payload(schema, value) {
   return new JsonConverter({ schemasEnable: false }).fromConnectData('t', schema, value).toString();
 }
+
+test('Connect JSON rejects malformed UTF-8 before decoding record or header identities', () => {
+  const plain = new JsonConverter({ schemasEnable: false });
+  const typed = new JsonConverter();
+  for (const bytes of [[0x80], [0xff], [0xc2], [0xed, 0xa0, 0x80]]) {
+    const key = Buffer.concat([Buffer.from('{"id":"'), Buffer.from(bytes), Buffer.from('"}')]);
+    const envelope = Buffer.concat([Buffer.from('{"schema":null,"payload":'), key, Buffer.from('}')]);
+    for (const read of [
+      () => plain.toConnectData('orders', key),
+      () => plain.toConnectHeader('orders', 'key', key),
+      () => typed.toConnectData('orders', envelope),
+      () => parseConnectJson(key),
+    ]) {
+      assert.throws(read, (error) => error instanceof ConnectDataError && error.cause instanceof TypeError);
+    }
+  }
+  const padded = Buffer.concat([Buffer.of(255), Buffer.from('{"id":"�東京😀"}'), Buffer.of(255)]);
+  const bytes = padded.subarray(1, -1);
+  assert.deepEqual(plain.toConnectData('orders', bytes).value, { id: '�東京😀' });
+  assert.equal(parseConnectJson(bytes).id, '�東京😀');
+  assert.throws(() => parseConnectJson(Buffer.from('\uFEFF{}')), ConnectDataError);
+  assert.throws(() => plain.toConnectData('orders', Buffer.from('{')), ConnectDataError);
+});
 
 test('schemas without parameters have no parameters member', () => {
   for (const text of [

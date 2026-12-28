@@ -170,6 +170,61 @@ async function capture(f, received, options, body) {
 const plain = (struct) => struct === null ? null : Object.fromEntries(struct.schema.fields.map(({ name }) => [name, struct.get(name)]));
 const rows = (records) => records.filter((record) => record.topic === 'app.items');
 
+test('SQLite discovers an ordinary table named pragma_table_list', async () => {
+  const f = await fixture();
+  try {
+    f.database.exec('CREATE TABLE pragma_table_list (id INTEGER PRIMARY KEY); INSERT INTO pragma_table_list VALUES (9)');
+    const received = [];
+    await f.worker({ async writeBatch(records) { received.push(...records.map(event)); } },
+      { snapshotMode: 'initial_only' }).run();
+    assert.deepEqual(received.filter(e => e.op === 'r').map(e => [e.topic, e.value.after.id]),
+      [['app.items', 1], ['app.pragma_table_list', 9]]);
+  } finally {
+    await f.close();
+  }
+});
+
+test('SQLite captures ordinary tables alongside FTS indexes across DDL and restart', { timeout: 10000 }, async (t) => {
+  const f = await fixture();
+  try {
+    if (!f.database.prepare("SELECT 1 FROM pragma_module_list WHERE name = 'fts5'").get()) {
+      return t.skip('This SQLite build omits FTS5');
+    }
+    f.database.exec(`
+      CREATE VIRTUAL TABLE search USING fts5(title);
+      INSERT INTO search VALUES ('indexed');
+      CREATE TABLE orders_data (id INTEGER PRIMARY KEY) WITHOUT ROWID;
+      INSERT INTO orders_data VALUES (7);
+    `);
+    const first = [];
+    await capture(f, first, { schemaChangeMode: 'fail' }, async (signal) => {
+      await until(() => first.some(record => record.topic === 'app.orders_data'), signal);
+      f.database.exec(`
+        CREATE VIRTUAL TABLE notes USING fts5(body);
+        INSERT INTO notes VALUES ('new');
+        UPDATE items SET name = 'updated' WHERE id = 1;
+      `);
+      await until(async () => (await f.offsets.getOffset({ server: 'app' }))?.change_id === 1n, signal);
+    });
+    assert.deepEqual(first.map(record => record.topic), ['app', 'app', 'app.items', 'app.orders_data', 'app.items']);
+    assert.equal(first.at(-1).value.get('after').get('name'), 'updated');
+    const captured = f.database.prepare(
+      "SELECT tbl_name AS name FROM sqlite_master WHERE type='trigger' AND name GLOB '__debezium_cdc_*' ORDER BY name",
+    ).all();
+    assert.deepEqual(captured.map(row => row.name), ['items', 'items', 'items', 'orders_data', 'orders_data', 'orders_data']);
+
+    f.database.exec("DROP TABLE search; INSERT INTO items VALUES (2, 'two')");
+    const resumed = [];
+    await capture(f, resumed, { schemaChangeMode: 'fail' }, async (signal) => {
+      await until(() => rows(resumed).length > 0, signal);
+    });
+    assert.deepEqual(resumed.map(record => [record.topic, record.value.get('op'), record.key.get('id')]),
+      [['app.items', 'c', 2n]]);
+  } finally {
+    await f.close();
+  }
+});
+
 test('SQLite key changes end the old row and start a new one', { timeout: 10000 }, async () => {
   const f = await fixture();
   const received = [];
