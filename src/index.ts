@@ -434,6 +434,11 @@ export {
 } from './transforms/insert-field.js';
 export { type FieldPath, type FieldSyntaxVersion } from './transforms/field-path.js';
 export {
+  relationalChangeConsumer,
+  type RelationalChange,
+  type RelationalChangeConsumerOptions,
+} from './engine/relational-change-consumer.js';
+export {
   DebeziumEngine,
   DebeziumEngineBuilder,
   Offsets,

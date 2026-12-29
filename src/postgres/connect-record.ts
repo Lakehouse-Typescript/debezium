@@ -2,6 +2,7 @@ import { Schema, SchemaBuilder, Struct } from '../connect/data.js';
 import { Circle, Geography, Geometry, Line, Point } from '../connect/geometry.js';
 import { Envelope } from '../connect/envelope.js';
 import { SourceRecord, type RecordHeader } from '../connect/record.js';
+import { markUnavailableColumn } from '../connect/unavailable-column.js';
 import { transactionBlockSchema, transactionSchemas } from '../connect/transaction.js';
 import type {
   ChangeRecord,
@@ -584,6 +585,7 @@ function makeStruct(
     const { metadata, convert, temporal } = columns[index]!;
     const field = schema.fields[index]!;
     const present = Object.hasOwn(row, field.name);
+    if (!present) markUnavailableColumn(result, field.name);
     let value = convert(present ? row[field.name] : null, field.schema, (input, outputSchema) =>
       isUnchangedToastColumn(row, field.name)
         ? unavailableConnectValue(outputSchema, options.unavailableValuePlaceholder, metadata.logicalType === 'hstore')

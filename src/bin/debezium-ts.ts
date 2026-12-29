@@ -186,7 +186,7 @@ function parseArguments(args: readonly string[]): CliArguments | null {
     if (arg === '--config') configPath = requireValue(value, arg, index);
     else if (arg === '--checkpoint') checkpointPath = requireValue(value, arg, index);
     else if (arg === '--output') outputPath = requireValue(value, arg, index);
-    else throw new Error(`Unknown argument ${String(arg)}`);
+    else throw new Error(`Unknown argument ${String(arg)}. Run ${cliName} --help for usage.`);
     if (arg === '--config' || arg === '--checkpoint' || arg === '--output') index += 1;
   }
   if (configPath === undefined) throw new Error('Pass --config with a JSON configuration file');
@@ -246,7 +246,18 @@ function assertKnownFields<K extends string>(
 
 function printUsage(): void {
   process.stdout.write(
-    `Usage: ${cliName} --config <file.json> [--checkpoint <file>] [--output <file>]\n\nOptions:\n  -h, --help  Show this help\n  --version   Print the version\n`,
+    `Usage: ${cliName} --config <file.json> [--checkpoint <file>] [--output <file>]
+
+Options:
+  --config <file>      Read the JSON connector configuration
+  --checkpoint <file>  Save capture progress for the next run
+  --output <file>      Write captured events to a file
+  -h, --help           Show this help
+  --version            Print the version
+
+Example:
+  ${cliName} --config connector.json --checkpoint offsets.json --output events.jsonl
+`,
   );
 }
 

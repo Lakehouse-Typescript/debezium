@@ -1,12 +1,12 @@
-# Debezium for TypeScript — Change data capture in Node.js
+# Debezium for TypeScript
 
-Stream database changes as Debezium-compatible change data capture (CDC) events. Embed the engine in a TypeScript application, manage connectors with a Connect worker or send records directly to a sink. This project is independent of upstream Debezium.
+Stream inserts, updates and deletes from a database as Debezium-compatible events in Node.js. Embed the engine in a TypeScript app, manage connectors with a Connect worker or send records directly to a sink. This project is independent of upstream Debezium.
 
 Node.js 22.15+ · [`debezium` on npm](https://www.npmjs.com/package/debezium) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/debezium/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-Start in a fresh directory. The default package includes SQLite and the embedded engine.
+Start in a fresh directory. The embedded engine and SQLite connector come in the same package.
 
 ```sh
 npm install debezium
@@ -14,9 +14,8 @@ npm install debezium
 
 ### SQLite
 
-Use a new directory for the first run. Save this as `sqlite-capture.mjs`
-and keep `app.db` and `capture-offsets.json` together for the restart below.
-The database holds the orders and the offset file tracks capture progress.
+Save this as `sqlite-capture.mjs`. It creates an `orders` table in `app.db`,
+inserts one order and starts watching the table for changes.
 
 ```js
 import { DatabaseSync } from 'node:sqlite';
@@ -51,10 +50,14 @@ try {
 }
 ```
 
-Run `node sqlite-capture.mjs`. The first run prints schema events and an `r` snapshot event for order 1. Keep the process running to [follow inserts, updates and deletes](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md#follow-live-sqlite-changes). Press Ctrl+C to close the engine and save progress.
+Run `node sqlite-capture.mjs`. You’ll see `app schema`, then `app.orders r`. The `r` is a snapshot read of the order that was already in the table.
+
+Leave the process running and [try an insert, update and delete](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md#follow-live-sqlite-changes) from a second terminal. You’ll see `c`, `u` and `d` as those changes arrive.
+
+Press `Ctrl+C` to save your place and stop the engine. Keep `app.db` and `capture-offsets.json` together, then rerun `node sqlite-capture.mjs` in the same directory to resume from the saved offset.
 
 ## Source connectors
 
-See the [connector guide](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md#source-connectors) for PostgreSQL, MySQL, MariaDB, SQL Server, MongoDB, Oracle and CockroachDB. Each connector delivers records at least once. Apply updates by key to handle replay after a restart.
+See the [connector guide](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md#source-connectors) for PostgreSQL, MySQL, MariaDB, SQL Server, MongoDB, Oracle and CockroachDB. Delivery is at least once, so a restart can replay a change. Apply updates by primary key to keep the result consistent.
 
 [Setup and examples](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md) · [Engine](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/engine.md) · [Sinks](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/sinks.md) · [Development](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/development.md)

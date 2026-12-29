@@ -1,4 +1,9 @@
 export {
+  relationalChangeConsumer,
+  type RelationalChange,
+  type RelationalChangeConsumerOptions,
+} from './relational-change-consumer.js';
+export {
   DebeziumEngine,
   DebeziumEngineBuilder,
   Offsets,

@@ -128,6 +128,28 @@ try {
 }
 ```
 
+## Deliver relational row changes
+
+Use `relationalChangeConsumer` with the default Connect format to send one table to a row-oriented destination. The consumer validates each batch before calling the writer. It acknowledges the original records after the writer resolves. Return a promise for the durable write so the Engine can replay a failed batch.
+
+```ts
+import { relationalChangeConsumer } from 'debezium/engine';
+import { Change, pipeline } from 'seatunnel-typescript';
+
+const consumer = relationalChangeConsumer({
+  topic: 'shop.orders',
+  columns: ['id', 'amount'],
+  async write(changes) {
+    const rows = changes.map(({ row, kind }) => new Change(row, kind));
+    await pipeline(rows).write(destination);
+  },
+});
+```
+
+Pass `consumer` to the Engine and configure `destination` as a SeaTunnel sink that accepts the selected fields. A snapshot or create produces `INSERT`, an update produces adjacent `UPDATE_BEFORE` and `UPDATE_AFTER` images, and a delete produces `DELETE`. Both halves of an update retain the same original `record`. Its source partition and offset can identify the change on replay.
+
+The consumer acknowledges other topics and tombstones together with the selected records. Use a dedicated engine for the selected topic. Request columns present in each image. For PostgreSQL, full replica identity supplies previous values for updates and deletes. A key projection also supports key-only images. Unavailable columns and unsupported operations stop the batch before delivery. The writer receives native values including bigint, byte arrays, nested rows and nulls.
+
 ## Run the Server with Kafka
 
 Use the standalone server with the KafkaJS sink to publish batches to Kafka:

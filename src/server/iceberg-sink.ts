@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { LocalTable } from 'iceberg-typescript/table';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError, Struct } from '../connect/data.js';
+import { plainConnectValue } from '../connect/plain-value.js';
 import { Operation } from '../connect/envelope.js';
 import { canonicalSourcePartition } from '../connect/offset-store.js';
 import type { SourceRecord } from '../connect/record.js';
@@ -27,16 +28,6 @@ export interface IcebergServerSinkOptions {
   readonly topic: string;
   /** Non-null primitive columns identifying rows in the destination. */
   readonly keys: readonly string[];
-}
-
-function plain(value: unknown): unknown {
-  if (value === null || typeof value !== 'object') return value;
-  if (value instanceof Uint8Array) return Uint8Array.from(value);
-  if (value instanceof Date) return new Date(value.getTime());
-  if (Array.isArray(value)) return value.map(plain);
-  if (value instanceof Map) return new Map(Array.from(value, ([key, item]) => [plain(key), plain(item)]));
-  const entries = value instanceof Struct ? value.entries() : Object.entries(value);
-  return Object.fromEntries(entries.map(([key, item]) => [key, plain(item)]));
 }
 
 function object(value: unknown, label: string): Row {
@@ -127,13 +118,13 @@ function captureChange(record: SourceRecord, keys: readonly string[]) {
   const liveRead = marker === 'incremental' || (record.sourceOffset.change_id !== undefined && marker === 'false');
   const next = op !== Operation.READ || liveRead ? sourcePosition(record) : undefined;
   const payload = capture(() => {
-    const identity = object(plain(record.key), 'source key');
+    const identity = object(plainConnectValue(record.key), 'source key');
     if (Object.keys(identity).length !== keys.length || keys.some(key => !Object.hasOwn(identity, key))) {
       throw new ConnectDataError('Iceberg keys must match the source primary key columns');
     }
     if (op === Operation.DELETE) return { identity, image: identity };
     const after = event.after;
-    const image = object(plain(after), 'after image');
+    const image = object(plainConnectValue(after), 'after image');
     if (after instanceof Struct) copyUnchangedToastColumns(after, image);
     return { identity, image };
   });
