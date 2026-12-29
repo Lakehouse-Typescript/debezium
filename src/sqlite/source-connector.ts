@@ -165,6 +165,8 @@ class SqliteSourceTask implements SourceTask {
         throw new ConnectDataError('The saved SQLite offset does not contain a valid change_id');
       }
       await this.initializeCaptureLog(offsetExists && this.options.snapshotMode !== 'always' ? previousOffset : null, this.signal);
+      // Each capture starts with an empty log. Until its first acknowledgement,
+      // no_data must read every retained change, including writes made while stopped.
       this.lastEmittedChangeId = this.lastCommittedChangeId ?? 0n;
       this.runOperation = this.run(previousOffset, this.signal).then(
         () => this.finish(),
@@ -221,8 +223,8 @@ class SqliteSourceTask implements SourceTask {
 
   private async run(previousOffset: SourceOffset | null, signal: AbortSignal): Promise<void> {
     const offsetExists = hasOffset(previousOffset);
-    await this.reconcileCaptureTriggers(offsetExists && this.options.snapshotMode !== 'always', false, signal);
-    this.schemaVersion = this.readSchemaVersion();
+    const capture = await this.reconcileCaptureTriggers(offsetExists && this.options.snapshotMode !== 'always', false, signal);
+    this.schemaVersion = capture.schemaVersion;
     const incompleteSnapshot = isIncompleteSnapshot(previousOffset);
     if (incompleteSnapshot && this.options.snapshotMode === 'no_data') {
       throw new ConnectDataError('The saved SQLite offset has an incomplete snapshot; enable snapshotMode to resume it');
@@ -238,8 +240,6 @@ class SqliteSourceTask implements SourceTask {
       if (this.options.snapshotMode === 'initial_only') return;
     } else if (this.options.snapshotMode === 'initial_only') {
       return;
-    } else if (!offsetExists) {
-      this.lastEmittedChangeId = this.latestChangeId();
     }
     await this.runStreaming(signal);
   }
@@ -413,8 +413,8 @@ class SqliteSourceTask implements SourceTask {
   private async refreshSchema(signal: AbortSignal): Promise<void> {
     if (await retryBusy(() => this.readSchemaVersion(), signal) === this.schemaVersion) return;
     this.throwIfAborted(signal);
-    const { tables } = await this.reconcileCaptureTriggers(false, true, signal);
-    this.schemaVersion = this.readSchemaVersion();
+    const { tables, schemaVersion } = await this.reconcileCaptureTriggers(false, true, signal);
+    this.schemaVersion = schemaVersion;
     this.log('info', 'SQLite schema reconciled for ' + tables.length + ' captured tables');
   }
 
@@ -622,15 +622,14 @@ class SqliteSourceTask implements SourceTask {
   }
 
   private async reconcileCaptureTriggers(
-    resuming: boolean,
+    hasCheckpoint: boolean,
     live: boolean,
     signal: AbortSignal,
-  ): Promise<{ readonly tables: readonly SqliteTable[]; readonly boundary: bigint }> {
+  ): Promise<{ readonly tables: readonly SqliteTable[]; readonly schemaVersion: number }> {
     const database = this.requireDatabase();
     await retryBusy(() => database.exec('BEGIN IMMEDIATE'), signal);
     let transactionOpen = true;
     try {
-      const boundary = this.latestChangeId();
       const tables = this.readCapturedTables();
       const signature = JSON.stringify({
         tables: tables.map(({ name, signature: tableSignature }) => [name, tableSignature]),
@@ -641,6 +640,9 @@ class SqliteSourceTask implements SourceTask {
         'SELECT schema_signature FROM ' + sqliteQuoteIdentifier(CAPTURE_STATE_TABLE) + ' WHERE capture_key = ?',
       ).get(this.captureKey);
       const storedSignature = typeof state?.schema_signature === 'string' ? state.schema_signature : null;
+      // The trigger transaction may have committed before the first offset.
+      // Reconcile changes to that schema before consuming its queued events.
+      const resuming = hasCheckpoint || (!live && this.options.snapshotMode === 'no_data' && storedSignature !== null);
       const legacy = storedSignature === null && this.logTable === INTERNAL_LOG_TABLE && this.options.adoptLegacyLog;
       if (resuming && storedSignature === null && !legacy) {
         throw new ConnectDataError('SQLite capture schema changed while stopped. Use snapshotMode=always to establish a new snapshot');
@@ -760,9 +762,11 @@ class SqliteSourceTask implements SourceTask {
       }
       // For unrelated DDL, or a row that disappeared, retain the old event.
       database.exec("UPDATE " + log + " SET operation='c' WHERE operation='pending-create'");
+      // A concurrent DDL commit after this transaction must trigger another reconciliation.
+      const schemaVersion = this.readSchemaVersion();
       database.exec('COMMIT');
       transactionOpen = false;
-      return Object.freeze({ tables, boundary });
+      return Object.freeze({ tables, schemaVersion });
     } catch (error) {
       if (transactionOpen) rollback(database);
       throw error;

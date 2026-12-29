@@ -170,6 +170,38 @@ async function capture(f, received, options, body) {
 const plain = (struct) => struct === null ? null : Object.fromEntries(struct.schema.fields.map(({ name }) => [name, struct.get(name)]));
 const rows = (records) => records.filter((record) => record.topic === 'app.items');
 
+test('SQLite no_data reconciles a schema change before the first saved offset', async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const options = { snapshotMode: 'no_data' };
+  const records = [];
+  await capture(f, records, options, async (signal) => {
+    await until(() => f.database.prepare(
+      "SELECT count(*) n FROM sqlite_master WHERE type='trigger' AND name GLOB '__debezium_cdc_*'",
+    ).get().n === 3, signal);
+  });
+  assert.deepEqual(records, []);
+  assert.equal(await f.offsets.getOffset({ server: 'app' }), null);
+  f.database.exec(`
+    INSERT INTO items VALUES (2, 'before');
+    ALTER TABLE items ADD COLUMN label TEXT DEFAULT 'default';
+    INSERT INTO items VALUES (3, 'after', 'new');
+  `);
+  await assert.rejects(f.worker({ async writeBatch() {} }, { ...options, schemaChangeMode: 'fail' }).run({
+    signal: AbortSignal.timeout(5000),
+  }), /schema changed while stopped/);
+  await capture(f, records, options, async (signal) => {
+    await until(() => rows(records).length === 4, signal);
+  });
+  assert.deepEqual(records.map(record => event(record).op), ['c', 'schema', 'r', 'r', 'r']);
+  assert.deepEqual(rows(records).map(record => event(record).value.after), [
+    { id: 2, name: 'before' },
+    { id: 1, name: 'one', label: 'default' },
+    { id: 2, name: 'before', label: 'default' },
+    { id: 3, name: 'after', label: 'new' },
+  ]);
+});
+
 test('SQLite discovers an ordinary table named pragma_table_list', async () => {
   const f = await fixture();
   try {

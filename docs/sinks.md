@@ -120,12 +120,31 @@ after images for every target column. The built-in PostgreSQL connector marks
 unchanged TOAST values so an update keeps the previous value. Delete events
 use the record key, and the sink skips the following tombstone.
 
+When you call `writeBatch`, the sink copies the source identity, position,
+operation, key and after image before waiting for earlier writes. You can
+reuse row objects and byte buffers as soon as the call returns a promise.
+After the commit, the acknowledgement callback receives the original records
+in submission order.
+
 Each batch keeps the latest change for each key. The merge and its PostgreSQL
 commit LSN or SQLite change ID share a single table metadata commit. A retry
 skips older positions and reconciles equal positions by key, so records sharing
 one position can arrive in several batches. Keep the source offset file for
 restarts. Use a fresh destination and offset store when changing source
 identity, keys, or starting a fresh snapshot.
+
+Use a destination with a table UUID. Each commit records the UUID and the
+current snapshot with the source position. A restart verifies that main still
+points to that snapshot or a chain of file replacements such as compaction.
+Keep that history through the next sink write. The running sink also checks
+that it still owns the checkpoint. After a rollback, restore the matching
+snapshot and offsets together before restarting. Older checkpoints gain these
+checks on the next write.
+
+The SQLite connector supplies a change token with each live change ID. Records
+from one primary key update share the token, so the delete and insert can
+arrive in separate batches. Replays at the saved ID verify the token before
+the sink acknowledges the batch.
 
 For a local PostgreSQL example with logical replication, build the project
 and run `pg_virtualenv -t -o wal_level=logical node scripts/verify-iceberg-postgres.mjs`.

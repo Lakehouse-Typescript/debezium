@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { SourceWorker, SqliteSourceConnector, stringifyJson } from '../dist/index.js';
+import { FileSourceOffsetStore, SourceWorker, SqliteSourceConnector, stringifyJson } from '../dist/index.js';
 import { EngineOffsetCommitStore } from '../dist/engine/offset-commit-policy.js';
 import { StoredOffsetStore } from '../scripts/fixtures/stored-offsets.mjs';
 
@@ -47,6 +47,102 @@ function operation(record) {
   if (record.value === null) return 'tombstone';
   return record.valueSchema?.field('op') === undefined ? 'schema' : record.value.get('op');
 }
+
+async function waitForCapture(database, signal, captures = 1) {
+  const triggers = database.prepare(
+    "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='trigger' AND tbl_name='items' AND name GLOB '__debezium_cdc_*'",
+  );
+  while (triggers.get().n < 3 * captures) await delay(5, undefined, { signal });
+}
+
+test('SQLite no_data replays a failed first delivery across file store restarts', async (t) => {
+  const { database, path, close } = await databaseFixture();
+  const partition = { server: 'app' };
+  const options = { snapshotMode: 'no_data', logCompactionThreshold: 1 };
+  const failure = new Error('delivery failed');
+  const signal = AbortSignal.timeout(5000);
+  let offsets = await FileSourceOffsetStore.open(path + '.offsets');
+  t.after(async () => { await offsets.close(); await close(); });
+  const attempts = [];
+  const failed = workerFor(path, offsets, {
+    async writeBatch(records) {
+      attempts.push(...records.map(record => record.key.get('id')));
+      throw failure;
+    },
+  }, options).run({ signal });
+  const rejected = assert.rejects(failed, failure);
+  await waitForCapture(database, signal);
+  database.exec("INSERT INTO items VALUES (4, 'four')");
+  await rejected;
+  assert.deepEqual(attempts, [4n]);
+  assert.equal(await offsets.getOffset(partition), null);
+  await offsets.close();
+
+  database.exec("INSERT INTO items VALUES (5, 'five')");
+  const { log_table: log } = database.prepare('SELECT log_table FROM _debezium_cdc_capture_state').get();
+  const retained = database.prepare('SELECT change_id FROM "' + log + '" ORDER BY change_id');
+  assert.deepEqual(retained.all().map(row => row.change_id), [1, 2]);
+  const delivered = [];
+  async function resume(until) {
+    offsets = await FileSourceOffsetStore.open(path + '.offsets');
+    const controller = new AbortController();
+    const running = workerFor(path, offsets, {
+      async writeBatch(records) {
+        for (const record of records) delivered.push([operation(record), record.key.get('id')]);
+      },
+    }, options).run({ signal: AbortSignal.any([signal, controller.signal]) });
+    void running.catch(error => controller.abort(error));
+    try {
+      while (!controller.signal.aborted && retained.get()) await delay(5, undefined, { signal });
+    } finally {
+      controller.abort();
+      await running;
+    }
+    assert.equal((await offsets.getOffset(partition)).change_id, until);
+    await offsets.close();
+  }
+  await resume(2n);
+  assert.deepEqual(delivered, [['c', 4n], ['c', 5n]]);
+  database.exec("INSERT INTO items VALUES (6, 'six')");
+  await resume(3n);
+  assert.deepEqual(delivered, [['c', 4n], ['c', 5n], ['c', 6n]]);
+});
+
+test('SQLite no_data starts a new capture independently and resumes a retained log with an empty offset', async (t) => {
+  const { database, path, close } = await databaseFixture();
+  const offsets = new StoredOffsetStore();
+  t.after(async () => { await offsets.close(); await close(); });
+  const signal = AbortSignal.timeout(5000);
+  async function read(captureId, last, insert, captures = 1) {
+    const controller = new AbortController();
+    const seen = [];
+    const running = workerFor(path, offsets, {
+      async writeBatch(records) {
+        for (const record of records) {
+          seen.push(record.key.get('id'));
+          if (record.key.get('id') === last) setImmediate(() => controller.abort());
+        }
+      },
+    }, { snapshotMode: 'no_data', captureId, logCompactionThreshold: 1 })
+      .run({ signal: AbortSignal.any([signal, controller.signal]) });
+    void running.catch(error => controller.abort(error));
+    if (insert) {
+      await waitForCapture(database, signal, captures);
+      database.exec(insert);
+    }
+    await running;
+    return seen;
+  }
+  assert.deepEqual(await read('original', 4n, "INSERT INTO items VALUES (4, 'four')"), [4n]);
+  database.exec("INSERT INTO items VALUES (5, 'five')");
+  assert.deepEqual(await read('new', 6n, "INSERT INTO items VALUES (6, 'six')", 2), [6n]);
+  const partition = { server: 'app', capture: 'original' };
+  const stale = await offsets.getOffset(partition);
+  await offsets.commit(partition, {});
+  assert.deepEqual(await read('original', 6n), [5n, 6n]);
+  await offsets.commit(partition, stale);
+  await assert.rejects(read('original', 6n), /compacted.*snapshotMode=always/);
+});
 
 test('SQLite preserves temporal text and full REAL precision in snapshots and changes', async () => {
   const fixture = await databaseFixture();

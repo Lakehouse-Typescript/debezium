@@ -73,6 +73,17 @@ The SQLite task's `poll()` waits for a batch or cancellation. After a batch is r
 
 Each topic prefix identifies a capture by default. Set `captureId` to run independent captures with the same prefix, and keep that value with the corresponding offset store. A capture has one active owner at a time. Its log and triggers remain in the database while it is stopped so it can resume.
 
+With `snapshotMode: 'no_data'`, a new capture starts with the changes made
+after its triggers are installed. Use the same capture and offset store to
+retry a failed first delivery. An empty or missing offset replays the
+capture's retained log, including changes made while it was stopped. A fresh
+`captureId` starts an independent log for future changes.
+
+After compaction, replay covers the changes retained after the compacted
+boundary. Clearing offsets can replay previously delivered changes. For a
+saved offset older than that boundary, restore a matching database and
+offset pair or use `snapshotMode: 'always'` to capture the current rows.
+
 When upgrading a capture that used the shared `_debezium_cdc_log`, stop the old connector and set `adoptLegacyLog: true` for the capture that owns that log. Only one capture can adopt it. The Connect settings are `capture.id` and `adopt.legacy.log`.
 
 The default `schemaChangeMode: 'snapshot'` reconciles changed tables while
