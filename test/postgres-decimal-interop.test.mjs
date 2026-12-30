@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { AvroConverter } from '../dist/connect/avro-converter.js';
 import { JsonConverter } from '../dist/connect/converter.js';
 import { PostgresConnectRecordBuilder } from '../dist/postgres/connect-record.js';
 import { normalizePostgresOptions } from '../dist/postgres/config.js';
@@ -39,4 +40,45 @@ test('encodes PostgreSQL numeric and money with their declared Connect scales', 
     fixed: 'eA==', rounded: 'DA==', variable: { scale: 4, value: 'MAw=' }, money: 'BM4=',
   });
   assert.equal(record.value.after.rounded.scale, -3);
+});
+
+test('PostgreSQL Avro change records expose declared decimal and local timestamp precision', async (t) => {
+  const columns = [
+    { name: 'amount', nativeType: 1700, nativeTypeModifier: 4 + (8 << 16) + 2 },
+    { name: 'placed', nativeType: 1114, nativeTypeModifier: 6 },
+    { name: 'day', nativeType: 1082, nativeTypeModifier: -1 },
+  ];
+  const after = Object.fromEntries(columns.map(({ name, nativeType, nativeTypeModifier }, i) =>
+    [name, parsePostgresTextValue(nativeType, nativeTypeModifier,
+      ['-12.34', '1969-12-31 23:59:59.876544', '1969-12-31'][i], x => x)]));
+  const record = attachChangeRecordSchemaMetadata({
+    topic: 'test.public.orders', key: null,
+    value: {
+      before: null, after, op: 'c', ts_ms: 0,
+      source: { name: 'test', db: 'db', schema: 'public', table: 'orders', ts_ms: 0 },
+    },
+  }, { keyFields: [], valueFields: columns });
+  const options = normalizePostgresOptions({
+    connection: { database: 'db' }, slotName: 'slot', publicationName: 'pub', topicPrefix: 'test',
+  });
+  const built = new PostgresConnectRecordBuilder(options).build(record, {}, null, []);
+  let registered;
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    registered = JSON.parse(JSON.parse(options.body).schema);
+    return Response.json({ id: 1 });
+  });
+  const converter = new AvroConverter();
+  converter.configure({ 'schema.registry.url': 'http://registry.example' }, false);
+  const bytes = await converter.fromConnectDataAsync(record.topic, built.valueSchema, built.value);
+  const valueType = type => Array.isArray(type) ? type.find(branch => branch !== 'null') : type;
+  const fields = valueType(registered.fields.find(field => field.name === 'before').type).fields;
+  const [amount, stamp, day] = fields.map(field => valueType(field.type));
+  assert.deepEqual([amount.logicalType, amount.precision, amount.scale], ['decimal', 8, 2]);
+  assert.equal(stamp.logicalType, 'local-timestamp-micros');
+  assert.equal(day.logicalType, 'date');
+  const decoded = (await converter.toConnectDataAsync(record.topic, bytes)).value.get('after');
+  assert.deepEqual(decoded.get('amount'), Buffer.from('fb2e', 'hex'));
+  assert.equal(decoded.get('placed'), -123456n);
+  assert.equal(decoded.get('day'), -1);
+  converter.close();
 });

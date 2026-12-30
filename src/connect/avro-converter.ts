@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import type { Type as AvroType } from 'avsc';
 import { ConnectDataError, RetriableConnectError, Schema, Struct, type SchemaOptions } from './data.js';
+import { avroLogicalType, connectLogicalType } from './avro/logical.js';
 import { stringifyConnectJson, type Converter, type SchemaAndValue } from './converter.js';
 import type { RecordHeader } from './record.js';
 
@@ -39,15 +40,74 @@ const BIGINT_LONG_TYPE = types.LongType.__with({
 
 const MIN_INT64 = -(1n << 63n);
 const MAX_INT64 = (1n << 63n) - 1n;
-const DECIMAL_SCHEMA_NAME = 'org.apache.kafka.connect.data.Decimal';
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
+interface AvroCodec {
+  readonly avroSchema: AvroSchema;
+  readonly schemaText: string;
+  readonly avroType: AvroType;
+}
+
+interface AvroReader {
+  readonly avroType: AvroType;
+  readonly expanded: AvroSchema;
+  readonly schema: Schema;
+}
+
+function remember<K, V>(cache: Map<K, V>, key: K, value: V): V {
+  if (cache.size >= 128) {
+    cache.delete(cache.keys().next().value!);
+  }
+  cache.set(key, value);
+  return value;
+}
+
+// Schema containers are frozen, but a caller can still update a byte, array, map or struct default.
+function hasMutableDefault(schema: Schema): boolean {
+  return (schema.defaultValue !== null && typeof schema.defaultValue === 'object') ||
+    (schema.keySchema !== undefined && hasMutableDefault(schema.keySchema)) ||
+    (schema.valueSchema !== undefined && hasMutableDefault(schema.valueSchema)) ||
+    schema.fields.some(field => hasMutableDefault(field.schema));
+}
+
+class AvroCodecs {
+  private readonly writers = new WeakMap<Schema, AvroCodec>();
+  private readonly compiled = new Map<string, AvroCodec>();
+  private readonly readers = new Map<AvroSchema, AvroReader>();
+
+  writer(schema: Schema | null, value: unknown): AvroCodec {
+    const cached = schema && this.writers.get(schema);
+    if (cached) { return cached; }
+    const avroSchema = schema === null ? inferAvroSchema(value) : avroSchemaFromConnect(schema);
+    const schemaText = stringifyConnectJson(avroSchema);
+    const codec = this.compiled.get(schemaText) ?? remember(this.compiled, schemaText, {
+      avroSchema, schemaText, avroType: createAvroType(avroSchema),
+    });
+    if (schema && !hasMutableDefault(schema)) {
+      this.writers.set(schema, codec);
+    }
+    return codec;
+  }
+
+  reader(avroSchema: AvroSchema): AvroReader {
+    const cached = this.readers.get(avroSchema);
+    if (cached) { return cached; }
+    const avroType = createAvroType(avroSchema);
+    const expanded = expandAvroNames(avroSchema);
+    const schema = connectSchemaFromAvro(expanded);
+    const reader = { avroType, expanded, schema };
+    return hasMutableDefault(schema) ? reader : remember(this.readers, avroSchema, reader);
+  }
+}
 
 /** Serializes Connect data with Avro and Confluent-compatible Schema Registry framing. */
 export class AvroConverter implements Converter {
   private registry: ConfluentSchemaRegistryClient | undefined;
+  private codecs = new AvroCodecs();
   private isKey = false;
   private autoRegisterSchemas = true;
   private normalizeSchemas = false;
+  private legacyBytesFraming = false;
   private subjectNameStrategy: 'topic' | 'record' | 'topic-record' = 'topic';
   private closed = false;
 
@@ -57,6 +117,7 @@ export class AvroConverter implements Converter {
     this.isKey = isKey;
     this.autoRegisterSchemas = readBoolean(config['auto.register.schemas'], true, 'auto.register.schemas');
     this.normalizeSchemas = readBoolean(config['normalize.schemas'], false, 'normalize.schemas');
+    this.legacyBytesFraming = readBoolean(config['legacy.bytes.framing'], false, 'legacy.bytes.framing');
     this.subjectNameStrategy = subjectStrategy(config['subject.name.strategy']);
     this.registry = new ConfluentSchemaRegistryClient(config);
   }
@@ -74,16 +135,18 @@ export class AvroConverter implements Converter {
   ): Promise<Uint8Array | null> {
     if (this.closed) throw new ConnectDataError('Avro converter is closed');
     if (value === null) return null;
-    const avroSchema = schema === null ? inferAvroSchema(value) : avroSchemaFromConnect(schema);
-    const avroType = createAvroType(avroSchema);
+    const { avroSchema, schemaText, avroType } = this.codecs.writer(schema, value);
     const encodedValue = schema === null ? value : avroValueFromConnect(schema, value);
     let datum: Buffer;
     try {
-      datum = avroType.toBuffer(encodedValue);
+      if (!this.legacyBytesFraming && isRootBytes(avroSchema)) {
+        datum = schema === null ? Buffer.from(value as Uint8Array) : encodedValue as Buffer;
+      } else {
+        datum = avroType.toBuffer(encodedValue);
+      }
     } catch (error) {
       throw new ConnectDataError('Could not encode the Connect value as Avro', { cause: error });
     }
-    const schemaText = stringifyConnectJson(avroSchema);
     const subject = subjectFor(topic, schema, avroSchema, this.isKey, this.subjectNameStrategy);
     const schemaId = await this.requireRegistry().registerSchema(subject, schemaText, {
       autoRegister: this.autoRegisterSchemas,
@@ -109,12 +172,13 @@ export class AvroConverter implements Converter {
       throw new ConnectDataError(`Avro record on ${topic} does not have a Confluent schema ID prefix`);
     }
     const schemaId = bytes.readUInt32BE(1);
+    const legacyBytesFraming = this.legacyBytesFraming;
+    const codecs = this.codecs;
     const avroSchema = await this.requireRegistry().schemaById(schemaId);
-    const avroType = createAvroType(avroSchema);
     try {
-      const decoded = avroType.fromBuffer(bytes.subarray(5));
-      const expanded = expandAvroNames(avroSchema);
-      const schema = connectSchemaFromAvro(expanded);
+      const { avroType, expanded, schema } = codecs.reader(avroSchema);
+      const payload = bytes.subarray(5);
+      const decoded = !legacyBytesFraming && isRootBytes(avroSchema) ? payload : avroType.fromBuffer(payload);
       return Object.freeze({ schema, value: connectValueFromAvro(expanded, schema, decoded) });
     } catch (error) {
       if (error instanceof ConnectDataError) throw error;
@@ -125,6 +189,7 @@ export class AvroConverter implements Converter {
   close(): void {
     this.registry?.close();
     this.registry = undefined;
+    this.codecs = new AvroCodecs();
     this.closed = true;
   }
 
@@ -246,6 +311,11 @@ class ConfluentSchemaRegistryClient {
   }
 }
 
+// Only a root BYTES schema skips the Avro length. A union still carries its branch and datum.
+function isRootBytes(schema: AvroSchema): boolean {
+  return schema === 'bytes' || (isRecord(schema) && schema['type'] === 'bytes');
+}
+
 function avroSchemaFromConnect(
   schema: Schema,
   state = { nextName: 0, names: new Map<string, Schema>() },
@@ -255,10 +325,10 @@ function avroSchemaFromConnect(
     case 'int8':
     case 'int16':
     case 'int32':
-      base = annotate({ type: 'int' }, schema);
+      base = annotate({ type: 'int', ...avroLogicalType(schema) }, schema);
       break;
     case 'int64':
-      base = annotate({ type: 'long' }, schema);
+      base = annotate({ type: 'long', ...avroLogicalType(schema) }, schema);
       break;
     case 'float32':
       base = annotate({ type: 'float' }, schema);
@@ -272,16 +342,9 @@ function avroSchemaFromConnect(
     case 'string':
       base = annotate({ type: 'string' }, schema);
       break;
-    case 'bytes': {
-      const definition: AvroObject = { type: 'bytes' };
-      if (schema.name === DECIMAL_SCHEMA_NAME) {
-        definition['logicalType'] = 'decimal';
-        definition['scale'] = readIntegerParameter(schema.parameters['scale'], 0, 'Decimal scale');
-        definition['precision'] = readIntegerParameter(schema.parameters['precision'], 38, 'Decimal precision');
-      }
-      base = annotate(definition, schema);
+    case 'bytes':
+      base = annotate({ type: 'bytes', ...avroLogicalType(schema) }, schema);
       break;
-    }
     case 'array':
       base = annotate({ type: 'array', items: avroSchemaFromConnect(schema.valueSchema!, state) }, schema);
       break;
@@ -391,7 +454,7 @@ function expandAvroNames(schema: AvroSchema): AvroSchema {
       return expand(definition, namespace, active);
     }
     if (!isRecord(current)) return current;
-    if (current['type'] === 'record') {
+    if (current['type'] === 'record' || current['type'] === 'fixed') {
       const rawName = stringProperty(current, 'name');
       if (rawName === undefined) return current;
       const declaredNamespace = stringProperty(current, 'namespace') ?? namespace;
@@ -618,8 +681,9 @@ function connectValueFromAvro(avroSchema: AvroSchema, connectSchema: Schema, val
     const struct = new Struct(connectSchema);
     const fields = isRecord(avroSchema) && Array.isArray(avroSchema['fields']) ? avroSchema['fields'] : [];
     for (const field of connectSchema.fields) {
-      const encodedField = fields.find((candidate) => isRecord(candidate) && candidate['name'] === field.name);
-      if (!isRecord(encodedField)) continue;
+      // connectSchemaFromAvro builds these fields in writer order.
+      const encodedField = fields[field.index];
+      if (!isRecord(encodedField)) { throw new ConnectDataError('Missing Avro field ' + field.name); }
       const avroFieldSchema = encodedField['type'] as AvroSchema;
       struct.put(field.name, connectValueFromAvro(avroFieldSchema, field.schema, (value as AvroObject)[field.name]));
     }
@@ -632,8 +696,14 @@ function connectValueFromAvro(avroSchema: AvroSchema, connectSchema: Schema, val
 function primitiveSchema(type: string, definition: AvroObject, options: SchemaOptions = {}): Schema {
   const connectType = stringProperty(definition, 'connect.type');
   const typeMap: Readonly<Record<string, Schema['type']>> = {
-    int: 'int32', long: 'int64', float: 'float32', double: 'float64', boolean: 'boolean', string: 'string', bytes: 'bytes',
+    int: 'int32', long: 'int64', float: 'float32', double: 'float64', boolean: 'boolean', string: 'string',
+    bytes: 'bytes', fixed: 'bytes',
   };
+  if (definition['logicalType'] !== undefined &&
+    (definition['connect.name'] === undefined || connectType === undefined)) {
+    const logical = connectLogicalType(definition, options);
+    if (logical) { return logical; }
+  }
   if (connectType !== undefined && ['int8', 'int16', 'int32', 'int64', 'float32', 'float64', 'boolean', 'string', 'bytes'].includes(connectType)) {
     return Schema.primitive(connectType as Exclude<Schema['type'], 'array' | 'map' | 'struct'>, options);
   }
@@ -641,15 +711,6 @@ function primitiveSchema(type: string, definition: AvroObject, options: SchemaOp
   const connectSchemaType = typeMap[type];
   if (connectSchemaType === undefined || ['array', 'map', 'struct'].includes(connectSchemaType)) {
     throw new ConnectDataError(`Avro primitive type ${type} is not supported by Connect`);
-  }
-  if (definition['logicalType'] === 'decimal') {
-    const scale = integerProperty(definition['scale']) ?? 0;
-    const precision = integerProperty(definition['precision']);
-    return Schema.primitive('bytes', {
-      ...options,
-      name: options.name ?? DECIMAL_SCHEMA_NAME,
-      parameters: { ...(options.parameters ?? {}), scale: String(scale), ...(precision === undefined ? {} : { precision: String(precision) }) },
-    });
   }
   return Schema.primitive(connectSchemaType as Exclude<Schema['type'], 'array' | 'map' | 'struct'>, options);
 }
@@ -881,13 +942,6 @@ function readPositiveInteger(value: unknown, defaultValue: number, name: string)
   if (!Number.isSafeInteger(number) || number < 1 || number > 2_147_483_647) {
     throw new ConnectDataError(`${name} must be a positive integer`);
   }
-  return number;
-}
-
-function readIntegerParameter(value: string | undefined, defaultValue: number, name: string): number {
-  if (value === undefined) return defaultValue;
-  const number = Number(value);
-  if (!Number.isSafeInteger(number) || number < 0) throw new ConnectDataError(`${name} must be a non-negative integer`);
   return number;
 }
 

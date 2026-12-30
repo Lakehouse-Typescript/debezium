@@ -43,3 +43,29 @@ For Debezium running in Java Kafka Connect, install the Confluent converter
 plugins in the worker and use the same properties. See
 [Debezium Avro serialization](https://debezium.io/documentation/reference/stable/configuration/avro.html)
 and [Confluent converter configuration](https://docs.confluent.io/platform/current/schema-registry/connect.html).
+
+## Share Avro change records
+
+For an end-to-end example, run the [order history example](https://github.com/Lakehouse-Typescript/schema-registry-kafka/blob/main/docs/debezium.md).
+It reads two revisions of an order, a delete and a Kafka tombstone through one
+reader schema.
+
+The converter carries the source precision and scale of Connect decimals.
+It reads Avro decimals stored in either `bytes` or named `fixed` fields.
+For PostgreSQL `NUMERIC(2,4)`, the Avro precision expands to four while the
+Connect schema keeps the original two. A local Debezium timestamp retains
+its millisecond, microsecond or nanosecond unit. Kafka Connect timestamps
+use `timestamp-millis` for instants. MySQL `MicroTime` stays a signed integer
+so durations can span several days.
+
+A top-level `bytes` schema puts the bytes directly after the five-byte
+Confluent header. An empty payload represents zero bytes and Kafka `null`
+represents a tombstone. A byte field inside a record or a union uses Avro's
+usual length prefix.
+
+For a topic written by an earlier TypeScript converter with length-prefixed
+top-level bytes, configure that topic's reader with
+`value.converter.legacy.bytes.framing=true`. Use the matching `key.converter`
+prefix for byte keys. For a standalone `AvroConverter`, set
+`'legacy.bytes.framing': true` in `configure`. Keep one framing choice per
+topic because both forms can start with the same bytes.
