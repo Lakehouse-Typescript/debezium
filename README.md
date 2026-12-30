@@ -2,7 +2,7 @@
 
 Stream inserts, updates and deletes from a database as Debezium-compatible events in Node.js. Embed the engine in a TypeScript app, manage connectors with a Connect worker or send records directly to a sink. This project is independent of upstream Debezium.
 
-Node.js 22.15+ · [`debezium` on npm](https://www.npmjs.com/package/debezium) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/debezium/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`debezium` on npm](https://www.npmjs.com/package/debezium) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/debezium/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -59,5 +59,11 @@ Press `Ctrl+C` to save your place and stop the engine. Keep `app.db` and `captur
 ## Source connectors
 
 See the [connector guide](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md#source-connectors) for PostgreSQL, MySQL, MariaDB, SQL Server, MongoDB, Oracle and CockroachDB. Delivery is at least once, so a restart can replay a change. Apply updates by primary key to keep the result consistent.
+
+## Command line
+
+Use `npx debezium --help` for options and `npx debezium --version` to check the installed version.
+
+The CLI keeps connector settings, offsets and events in separate files. Use `--checkpoint` to resume a capture and `--output` to save JSON Lines. Follow an update through the [order sync](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/order-changes.md).
 
 [Setup and examples](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md) · [Engine](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/engine.md) · [Sinks](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/sinks.md) · [Development](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/development.md)
