@@ -122,7 +122,9 @@
     "logical-replication"
   ],
   "scripts": {
-    "lint": "npm run lint:errors",
+    "lint": "node scripts/lint.mjs && npm run lint:errors",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix",
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "clean": "node scripts/clean-dist.mjs",
     "build": "npm run clean && tsc -p tsconfig.json && node scripts/mark-bin-executable.mjs",
@@ -299,6 +301,7 @@
     "mssql": "^12.8.4",
     "mysql2": "^3.26.6",
     "oracledb": "^26.1.0",
+    "oxlint": ">=1.95.0",
     "pg": "^8.23.1",
     "pg-logical-replication": "^2.6.0",
     "rabbitmq-stream-js-client": "^1.1.0",
