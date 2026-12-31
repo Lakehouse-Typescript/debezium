@@ -2,9 +2,11 @@ import { optionalDependency } from '../core/optional-dependency.js';
 import type { PublishBatchCommand, PublishBatchCommandOutput, PublishBatchRequestEntry } from '@aws-sdk/client-sns';
 
 import type { ConnectorConfig } from '../connect/connector.js';
+import { stringifyConnectJson } from '../connect/converter.js';
 import { ConnectDataError } from '../connect/data.js';
 import { SourceRecord } from '../connect/record.js';
 import { EngineChangeEvent, engineFormatSelectionFromConfig, type EngineFormatSelection, type EngineSerializationFormat } from '../engine/record-format.js';
+import { publishAwsBatches } from './aws-publish.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
 
 const optionalAwsSdkClientSns = optionalDependency<typeof import('@aws-sdk/client-sns')>('@aws-sdk/client-sns');
@@ -24,6 +26,7 @@ export interface SnsServerSinkOptions {
   readonly credentialsProfile?: string;
   readonly endpoint?: string;
   readonly maxRetries?: number;
+  readonly retryIntervalMs?: number;
   readonly messageGroupIdHeader?: string;
   readonly messageDeduplicationIdHeader?: string;
   readonly defaultMessageGroupId?: string;
@@ -33,17 +36,11 @@ export interface SnsServerSinkOptions {
   readonly client?: SnsServerClient;
 }
 
-interface SnsPendingMessage {
-  readonly record: SnsServerRecord;
-  readonly entry: PublishBatchRequestEntry;
-}
-
 const DEFAULT_MAX_RETRIES = 5;
 const DEFAULT_RETRY_INTERVAL_MS = 1_000;
 const DEFAULT_MESSAGE_GROUP_ID_HEADER = 'aggregateId';
 const DEFAULT_MESSAGE_GROUP_ID = 'default';
 const MAX_BATCH_SIZE = 10;
-const MAX_MESSAGE_SIZE_BYTES = 256 * 1024;
 const MAX_BATCH_SIZE_BYTES = 256 * 1024;
 
 export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
@@ -51,6 +48,7 @@ export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
   private readonly topicArn: string | undefined;
   private readonly topicArnPrefix: string | undefined;
   private readonly maxRetries: number;
+  private readonly retryIntervalMs: number;
   private readonly messageGroupIdHeader: string;
   private readonly messageDeduplicationIdHeader: string | undefined;
   private readonly defaultMessageGroupId: string;
@@ -68,6 +66,7 @@ export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
     const credentialsProfile = configString(config[prefix + 'credentials.profile'], prefix + 'credentials.profile');
     const endpoint = configString(config[prefix + 'endpoint'], prefix + 'endpoint');
     const maxRetries = configInteger(config[prefix + 'default.retries'], DEFAULT_MAX_RETRIES, prefix + 'default.retries');
+    const retryIntervalMs = configInteger(config[prefix + 'retry.interval.ms'], DEFAULT_RETRY_INTERVAL_MS, prefix + 'retry.interval.ms');
     const messageGroupIdHeader = configString(
       config[prefix + 'message.group.id.header'] ?? config[prefix + 'fifo.message.group.id.header'],
       prefix + 'message.group.id.header',
@@ -86,6 +85,7 @@ export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
       ...(credentialsProfile === undefined ? {} : { credentialsProfile }),
       ...(endpoint === undefined ? {} : { endpoint }),
       maxRetries,
+      retryIntervalMs,
       messageGroupIdHeader,
       ...(messageDeduplicationIdHeader === undefined ? {} : { messageDeduplicationIdHeader }),
       defaultMessageGroupId,
@@ -99,6 +99,7 @@ export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
     this.topicArn = options.topicArn;
     this.topicArnPrefix = options.topicArnPrefix;
     this.maxRetries = nonNegativeInteger(options.maxRetries ?? DEFAULT_MAX_RETRIES, 'maxRetries');
+    this.retryIntervalMs = nonNegativeInteger(options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS, 'retryIntervalMs');
     this.messageGroupIdHeader = options.messageGroupIdHeader ?? DEFAULT_MESSAGE_GROUP_ID_HEADER;
     this.messageDeduplicationIdHeader = options.messageDeduplicationIdHeader;
     this.defaultMessageGroupId = options.defaultMessageGroupId ?? DEFAULT_MESSAGE_GROUP_ID;
@@ -133,11 +134,6 @@ export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
     for (const record of records) {
       const destination = destinationOf(record);
       const topicArn = this.resolveTopicArn(destination);
-      // SNS rejects empty messages.
-      if (messageBody(record, sourceRecordOf(record)).length === 0) {
-        acknowledgeRecord?.(record);
-        continue;
-      }
       const group = grouped.get(topicArn);
       if (group === undefined) grouped.set(topicArn, [record]);
       else group.push(record);
@@ -145,22 +141,27 @@ export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
 
     for (const [topicArn, destinationRecords] of grouped) {
       const isFifo = topicArn.endsWith('.fifo');
-      let offset = 0;
-      while (offset < destinationRecords.length) {
-        const batch: SnsPendingMessage[] = [];
-        let batchSizeBytes = 0;
-        while (offset < destinationRecords.length && batch.length < MAX_BATCH_SIZE) {
-          const record = destinationRecords[offset]!;
-          const entry = this.buildEntry(record, String(batch.length), isFifo);
-          const messageSize = entrySize(entry);
-          if (batch.length > 0 && batchSizeBytes + messageSize > MAX_BATCH_SIZE_BYTES) break;
-          batch.push({ record, entry });
-          batchSizeBytes += messageSize;
-          offset++;
-        }
-        await this.sendBatchWithRetry(batch, topicArn);
-        for (const { record } of batch) acknowledgeRecord?.(record);
-      }
+      await publishAwsBatches(destinationRecords, {
+        destination: `SNS topic '${topicArn}'`,
+        maxEntries: MAX_BATCH_SIZE,
+        maxBytes: MAX_BATCH_SIZE_BYTES,
+        maxRetries: this.maxRetries,
+        retryIntervalMs: this.retryIntervalMs,
+        prepare: (record, index) => {
+          const message = messageBody(record, sourceRecordOf(record));
+          if (message.length === 0) {
+            // SNS rejects empty messages.
+            return null;
+          }
+          const entry = this.buildEntry(record, String(index), message, isFifo);
+          return { entry, bytes: entrySize(entry), orderingKey: isFifo ? entry.MessageGroupId : undefined };
+        },
+        send: (entries) => this.client.send(new optionalAwsSdkClientSns.PublishBatchCommand({
+          TopicArn: topicArn,
+          PublishBatchRequestEntries: entries,
+        })),
+        failedEntries: failedSnsMessages,
+      }, acknowledgeRecord);
     }
   }
 
@@ -182,18 +183,14 @@ export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
     return this.topicArn ?? mapped;
   }
 
-  private buildEntry(record: SnsServerRecord, id: string, isFifo: boolean): PublishBatchRequestEntry {
-    const sourceRecord = sourceRecordOf(record);
-    const message = messageBody(record, sourceRecord);
-    const messageSize = Buffer.byteLength(message, 'utf8');
-    if (messageSize > MAX_MESSAGE_SIZE_BYTES) {
-      throw new ConnectDataError(`SNS message size (${messageSize} bytes) exceeds the 256 KiB limit for destination ${destinationOf(record)}`);
-    }
-
+  private buildEntry(record: SnsServerRecord, id: string, message: string, isFifo: boolean): PublishBatchRequestEntry {
     const headers = rawHeaders(record);
     const messageAttributes = Object.fromEntries([...headers].map(([key, value]) => [key, { DataType: 'String', StringValue: value }]));
-    const key = sourceRecord.key;
-    const messageGroupId = headers.get(this.messageGroupIdHeader) ?? (key === null ? this.defaultMessageGroupId : asString(key));
+    const key = sourceRecordOf(record).key;
+    let messageGroupId: string | undefined;
+    if (isFifo || this.messageGroupIdEnabled) {
+      messageGroupId = headers.get(this.messageGroupIdHeader) ?? (key === null ? this.defaultMessageGroupId : asString(key));
+    }
     const deduplicationId = this.messageDeduplicationIdHeader === undefined
       ? undefined
       : headers.get(this.messageDeduplicationIdHeader);
@@ -202,40 +199,38 @@ export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
       Id: id,
       Message: message,
       ...(Object.keys(messageAttributes).length === 0 ? {} : { MessageAttributes: messageAttributes }),
-      ...(isFifo || this.messageGroupIdEnabled ? { MessageGroupId: messageGroupId } : {}),
+      ...(messageGroupId === undefined ? {} : { MessageGroupId: messageGroupId }),
       ...(isFifo && deduplicationId !== undefined ? { MessageDeduplicationId: deduplicationId } : {}),
     };
   }
+}
 
-  private async sendBatchWithRetry(batch: readonly SnsPendingMessage[], topicArn: string): Promise<void> {
-    let attempts = 0;
-    let pending = [...batch];
-    while (pending.length > 0) {
-      if (attempts >= this.maxRetries) {
-        throw new ConnectDataError(`Exceeded maximum of ${this.maxRetries} attempts to publish SNS batch to ${topicArn}`);
-      }
-      try {
-        const response = await this.client.send(new optionalAwsSdkClientSns.PublishBatchCommand({
-          TopicArn: topicArn,
-          PublishBatchRequestEntries: pending.map(({ entry }) => entry),
-        }));
-        const failedIds = new Set((response.Failed ?? []).flatMap((failure) => failure.Id === undefined ? [] : [failure.Id]));
-        if (failedIds.size === 0) {
-          pending = [];
-          continue;
-        }
-        pending = pending.filter(({ entry }) => entry.Id !== undefined && failedIds.has(entry.Id));
-        attempts++;
-        if (pending.length > 0 && attempts < this.maxRetries) await delay(DEFAULT_RETRY_INTERVAL_MS);
-      } catch (error) {
-        attempts++;
-        if (attempts >= this.maxRetries) {
-          throw new ConnectDataError(`Exceeded maximum of ${this.maxRetries} attempts to publish SNS batch to ${topicArn}`, { cause: error });
-        }
-        await delay(DEFAULT_RETRY_INTERVAL_MS);
-      }
+function failedSnsMessages(
+  pending: readonly PublishBatchRequestEntry[],
+  response: PublishBatchCommandOutput,
+): PublishBatchRequestEntry[] {
+  const { Successful = [], Failed = [] } = response ?? {};
+  if (!Array.isArray(Successful) || !Array.isArray(Failed) || Successful.length + Failed.length !== pending.length) {
+    throw new ConnectDataError(`Incomplete SNS response, expected ${pending.length} receipts`);
+  }
+  // SNS may return successes and failures in any order. Each request ID must occur exactly once.
+  const expected = new Set(pending.map((entry) => entry.Id));
+  const failed = new Set<string>();
+  for (const item of Successful) {
+    if (!expected.delete(item?.Id) || typeof item.MessageId !== 'string' || !item.MessageId) {
+      throw new ConnectDataError('Invalid or duplicate SNS success receipt');
     }
   }
+  for (const item of Failed) {
+    if (typeof item?.Id !== 'string' || !expected.delete(item.Id) || typeof item.Code !== 'string' || !item.Code || typeof item.SenderFault !== 'boolean') {
+      throw new ConnectDataError('Invalid or duplicate SNS failure receipt');
+    }
+    if (item.SenderFault) {
+      throw new ConnectDataError(`SNS rejected entry ${item.Id} with ${item.Code}`);
+    }
+    failed.add(item.Id);
+  }
+  return pending.filter((entry) => entry.Id !== undefined && failed.has(entry.Id));
 }
 
 function sourceRecordOf(record: SnsServerRecord): SourceRecord {
@@ -279,7 +274,7 @@ function asString(value: unknown): string {
   if (value === null) return 'null';
   if (typeof value === 'object') {
     try {
-      return JSON.stringify(value) ?? '';
+      return stringifyConnectJson(value);
     } catch (error) {
       throw new ConnectDataError('SNS value could not be serialized as text', { cause: error });
     }
@@ -312,8 +307,4 @@ function configBoolean(value: unknown, defaultValue: boolean, name: string): boo
 function nonNegativeInteger(value: number, name: string): number {
   if (!Number.isSafeInteger(value) || value < 0) throw new ConnectDataError(`${name} must be a non-negative safe integer`);
   return value;
-}
-
-function delay(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }

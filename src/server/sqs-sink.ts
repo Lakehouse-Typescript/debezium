@@ -4,6 +4,7 @@ import type { SendMessageCommand } from '@aws-sdk/client-sqs';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
 import { SourceRecord } from '../connect/record.js';
+import { isRejectedAwsRequest } from './aws-publish.js';
 import { EngineChangeEvent, engineFormatSelectionFromConfig, type EngineFormatSelection, type EngineSerializationFormat } from '../engine/record-format.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
 
@@ -123,7 +124,9 @@ export class SqsServerSink implements DebeziumServerSink<SqsServerRecord> {
         }));
         return;
       } catch (error) {
-        if (isRejectedRequest(error)) throw error;
+        if (isRejectedAwsRequest(error)) {
+          throw error;
+        }
         lastFailure = error;
         if (attempt < this.maxAttempts) await delay(this.retryIntervalMs);
       }
@@ -148,17 +151,6 @@ function messageBody(record: SqsServerRecord): string {
     }
   }
   return String(value);
-}
-
-/** The AWS SDK adds `$metadata` to every error, including connection failures. */
-function isRejectedRequest(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
-  const { name = '', $metadata, $retryable } = error as {
-    name?: string; $metadata?: { httpStatusCode?: number }; $retryable?: object;
-  };
-  const status = $metadata?.httpStatusCode ?? 0;
-  return status >= 400 && status < 500 && status !== 408 && status !== 429 &&
-    $retryable === undefined && !/throttl|overlimit/i.test(name);
 }
 
 function configString(value: unknown, name: string, required = false): string | undefined {

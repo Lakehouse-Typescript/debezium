@@ -1,10 +1,11 @@
 import { optionalDependency } from '../core/optional-dependency.js';
-import type { KinesisClient } from '@aws-sdk/client-kinesis';
+import type { KinesisClient, PutRecordsCommandOutput, PutRecordsRequestEntry } from '@aws-sdk/client-kinesis';
 
 import { ConnectDataError } from '../connect/data.js';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { EngineChangeEvent, engineFormatSelectionFromConfig, type EngineFormatSelection, type EngineSerializationFormat } from '../engine/record-format.js';
-import { SourceRecord } from '../connect/record.js';
+import type { SourceRecord } from '../connect/record.js';
+import { publishAwsBatches } from './aws-publish.js';
 import type { DebeziumServerBatchAcknowledger, DebeziumServerSink } from './debezium-server.js';
 
 const optionalAwsSdkClientKinesis = optionalDependency<typeof import('@aws-sdk/client-kinesis')>('@aws-sdk/client-kinesis');
@@ -18,15 +19,11 @@ export interface KinesisServerSinkOptions {
   readonly credentialsProfile?: string;
   readonly batchSize?: number;
   readonly maxRetries?: number;
+  readonly retryIntervalMs?: number;
   readonly nullKey?: string;
   readonly format?: EngineSerializationFormat;
   readonly streamNameMapper?: (destination: string) => string;
   readonly client?: KinesisClient;
-}
-
-interface KinesisPendingRecord {
-  readonly record: KinesisServerRecord;
-  readonly entry: { readonly PartitionKey: string; readonly Data: Uint8Array };
 }
 
 const MAX_BATCH_SIZE = 500;
@@ -39,6 +36,7 @@ export class KinesisServerSink implements DebeziumServerSink<KinesisServerRecord
   private readonly client: KinesisClient;
   private readonly batchSize: number;
   private readonly maxRetries: number;
+  private readonly retryIntervalMs: number;
   private readonly nullKey: string;
   private readonly format: EngineSerializationFormat;
   private readonly streamNameMapper: (destination: string) => string;
@@ -52,6 +50,7 @@ export class KinesisServerSink implements DebeziumServerSink<KinesisServerRecord
     const credentialsProfile = configString(config[prefix + 'credentials.profile'], prefix + 'credentials.profile');
     const batchSize = configInteger(config[prefix + 'batch.size'], DEFAULT_BATCH_SIZE, prefix + 'batch.size');
     const maxRetries = configInteger(config[prefix + 'default.retries'], DEFAULT_RETRIES, prefix + 'default.retries', true);
+    const retryIntervalMs = configInteger(config[prefix + 'retry.interval.ms'], DEFAULT_RETRY_INTERVAL_MS, prefix + 'retry.interval.ms', true);
     const nullKey = configString(config[prefix + 'null.key'], prefix + 'null.key') ?? 'default';
     const format = engineFormatSelectionFromConfig(config)?.value ?? 'json';
     return new KinesisServerSink({
@@ -60,6 +59,7 @@ export class KinesisServerSink implements DebeziumServerSink<KinesisServerRecord
       ...(credentialsProfile === undefined ? {} : { credentialsProfile }),
       batchSize,
       maxRetries,
+      retryIntervalMs,
       nullKey,
       format,
     });
@@ -70,6 +70,7 @@ export class KinesisServerSink implements DebeziumServerSink<KinesisServerRecord
     this.batchSize = positiveInteger(options.batchSize ?? DEFAULT_BATCH_SIZE, 'batchSize');
     if (this.batchSize > MAX_BATCH_SIZE) throw new ConnectDataError(`Kinesis batchSize must not exceed ${MAX_BATCH_SIZE}`);
     this.maxRetries = nonNegativeInteger(options.maxRetries ?? DEFAULT_RETRIES, 'maxRetries');
+    this.retryIntervalMs = nonNegativeInteger(options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS, 'retryIntervalMs');
     this.nullKey = options.nullKey ?? 'default';
     this.format = options.format ?? 'json';
     this.streamNameMapper = options.streamNameMapper ?? ((destination) => destination);
@@ -97,35 +98,47 @@ export class KinesisServerSink implements DebeziumServerSink<KinesisServerRecord
     if (this.closed) throw new ConnectDataError('Kinesis server sink is closed');
     if (!this.started) throw new ConnectDataError('Kinesis server sink has not started');
     const grouped = new Map<string, KinesisServerRecord[]>();
+    const streams = new Map<string, string>();
     for (const record of records) {
       const destination = destinationOf(record);
-      const group = grouped.get(destination);
-      if (group === undefined) grouped.set(destination, [record]);
-      else group.push(record);
+      let stream = streams.get(destination);
+      if (stream === undefined) {
+        stream = this.streamNameMapper(destination);
+        if (stream.length === 0) {
+          throw new ConnectDataError('Kinesis stream name mapper returned an empty stream name');
+        }
+        streams.set(destination, stream);
+      }
+      const group = grouped.get(stream);
+      if (group === undefined) {
+        grouped.set(stream, [record]);
+      } else {
+        group.push(record);
+      }
     }
 
-    for (const [destination, group] of grouped) {
-      const streamName = this.streamNameMapper(destination);
-      if (streamName.length === 0) throw new ConnectDataError('Kinesis stream name mapper returned an empty stream name');
-      const pending = group.map((record) => ({
-        record,
-        entry: { PartitionKey: partitionKey(record, this.nullKey), Data: recordData(record) },
-      }));
-      let offset = 0;
-      while (offset < pending.length) {
-        let end = offset;
-        let requestBytes = 0;
-        while (end < pending.length && end - offset < this.batchSize) {
-          const { entry } = pending[end]!;
-          requestBytes += entry.Data.byteLength + Buffer.byteLength(entry.PartitionKey, 'utf8');
-          if (end > offset && requestBytes > MAX_REQUEST_BYTES) break;
-          end++;
-        }
-        const batch = pending.slice(offset, end);
-        await this.sendBatch(streamName, batch);
-        for (const { record } of batch) acknowledgeRecord?.(record);
-        offset = end;
-      }
+    for (const [streamName, group] of grouped) {
+      await publishAwsBatches(group, {
+        destination: `Kinesis stream '${streamName}'`,
+        maxEntries: this.batchSize,
+        maxBytes: MAX_REQUEST_BYTES,
+        maxRetries: this.maxRetries,
+        retryIntervalMs: this.retryIntervalMs,
+        prepare: (record) => {
+          const key = partitionKey(record, this.nullKey);
+          const data = recordData(record);
+          return {
+            entry: { PartitionKey: key, Data: data },
+            bytes: data.byteLength + Buffer.byteLength(key, 'utf8'),
+            orderingKey: key,
+          };
+        },
+        send: (entries) => this.client.send(new optionalAwsSdkClientKinesis.PutRecordsCommand({
+          StreamName: streamName,
+          Records: entries,
+        })),
+        failedEntries: failedKinesisRecords,
+      }, acknowledgeRecord);
     }
   }
 
@@ -138,41 +151,34 @@ export class KinesisServerSink implements DebeziumServerSink<KinesisServerRecord
     this.started = false;
     this.client.destroy();
   }
+}
 
-  private async sendBatch(streamName: string, batch: readonly KinesisPendingRecord[]): Promise<void> {
-    let pending = [...batch];
-    let attempts = 0;
-    while (pending.length > 0) {
-      if (attempts >= this.maxRetries) {
-        throw new ConnectDataError(`Exceeded ${this.maxRetries} Kinesis publish attempts for stream '${streamName}'`);
-      }
-      try {
-        const response = await this.client.send(new optionalAwsSdkClientKinesis.PutRecordsCommand({
-          StreamName: streamName,
-          Records: pending.map(({ entry }) => entry),
-        }));
-        attempts++;
-        const results = response.Records ?? [];
-        const failed = pending.filter((_, index) => results[index]?.ErrorCode !== undefined);
-        if (failed.length === 0 && (response.FailedRecordCount ?? 0) === 0) {
-          pending = [];
-          break;
-        }
-        if (failed.length === 0) {
-          throw new ConnectDataError(`Kinesis returned ${response.FailedRecordCount} failed records without per-record errors`);
-        }
-        pending = failed;
-        if (attempts < this.maxRetries) await delay(DEFAULT_RETRY_INTERVAL_MS);
-      } catch (error) {
-        if (error instanceof ConnectDataError && error.message.includes('without per-record errors')) throw error;
-        attempts++;
-        if (attempts >= this.maxRetries) {
-          throw new ConnectDataError(`Exceeded ${this.maxRetries} Kinesis publish attempts for stream '${streamName}'`, { cause: error });
-        }
-        await delay(DEFAULT_RETRY_INTERVAL_MS);
-      }
-    }
+function failedKinesisRecords(
+  pending: readonly PutRecordsRequestEntry[],
+  response: PutRecordsCommandOutput,
+): PutRecordsRequestEntry[] {
+  const results = response?.Records;
+  if (!Array.isArray(results) || results.length !== pending.length) {
+    throw new ConnectDataError(`Incomplete Kinesis response, expected ${pending.length} receipts`);
   }
+  const failed = pending.filter((_, index) => {
+    const result = results[index];
+    if (result?.ErrorCode !== undefined) {
+      if (typeof result.ErrorCode !== 'string' || !result.ErrorCode || result.SequenceNumber !== undefined || result.ShardId !== undefined) {
+        throw new ConnectDataError(`Invalid Kinesis failure receipt at index ${index}`);
+      }
+      return true;
+    }
+    if (typeof result?.SequenceNumber !== 'string' || !result.SequenceNumber ||
+        typeof result.ShardId !== 'string' || !result.ShardId || result.ErrorMessage !== undefined) {
+      throw new ConnectDataError(`Invalid Kinesis success receipt at index ${index}`);
+    }
+    return false;
+  });
+  if (response.FailedRecordCount !== undefined && response.FailedRecordCount !== failed.length) {
+    throw new ConnectDataError('Kinesis response failure count does not match the record receipts');
+  }
+  return failed;
 }
 
 function destinationOf(record: KinesisServerRecord): string {
@@ -185,12 +191,8 @@ function destinationOf(record: KinesisServerRecord): string {
   return destination;
 }
 
-function recordKey(record: KinesisServerRecord): unknown {
-  return record instanceof EngineChangeEvent ? record.key : record.key;
-}
-
 function recordData(record: KinesisServerRecord): Uint8Array {
-  const value = record instanceof EngineChangeEvent ? record.value : record.value;
+  const value = record.value;
   if (value === null || value === undefined) return Buffer.from('', 'utf8');
   if (typeof value === 'string') return Buffer.from(value, 'utf8');
   if (value instanceof Uint8Array) return Buffer.from(value);
@@ -198,7 +200,7 @@ function recordData(record: KinesisServerRecord): Uint8Array {
 }
 
 function partitionKey(record: KinesisServerRecord, nullKey: string): string {
-  const key = recordKey(record);
+  const key = record.key;
   if (key === null || key === undefined) return nullKey;
   if (typeof key === 'string') return key;
   if (key instanceof Uint8Array) return Buffer.from(key).toString('utf8');
@@ -227,8 +229,4 @@ function positiveInteger(value: number, name: string): number {
 function nonNegativeInteger(value: number, name: string): number {
   if (!Number.isSafeInteger(value) || value < 0) throw new ConnectDataError(`${name} must be a non-negative safe integer`);
   return value;
-}
-
-function delay(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }

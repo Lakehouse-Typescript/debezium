@@ -199,9 +199,46 @@ The Azure Event Hubs sink sends serialized values with source headers as applica
 
 The SQS sink sends serialized event values to one queue in source order. SQS requires a nonempty message body, so the sink acknowledges tombstones locally and skips delivery. Configure it with `debezium.sink.type: 'sqs'`, `debezium.sink.sqs.region`, and `debezium.sink.sqs.queue.url`. It also accepts `debezium.sink.sqs.endpoint` for local AWS-compatible services, `debezium.sink.sqs.credentials.profile` for a named AWS profile, and `debezium.sink.sqs.fifo.message.group.id` for FIFO queues (default `cdc-group`). The AWS SDK uses its Node.js credential provider chain when a profile is not set.
 
+### Amazon Kinesis
+
+Set `debezium.sink.type=kinesis` and `debezium.sink.kinesis.region`. By default,
+the topic names the stream and the serialized key selects the partition.
+Records without a key share `debezium.sink.kinesis.null.key` (default `default`).
+Each request holds up to `debezium.sink.kinesis.batch.size` records (default 500)
+and 10 MiB including partition keys.
+
+Within a batch the sink waits for a successful receipt before sending another
+change for the same stream and partition key. This prevents a failed update
+from being retried after a later delete. A frequently repeated key will need
+more requests. [PutRecords](https://docs.aws.amazon.com/kinesis/latest/APIReference/API_PutRecords.html)
+does not guarantee delivery order.
+
 ### Amazon SNS
 
-The SNS sink resolves a destination as a topic ARN, or composes it from `debezium.sink.sns.topic.arn.prefix` and the destination, with `debezium.sink.sns.topic.arn` as the default topic. It publishes batches of up to ten, forwards source headers as string message attributes, and retries failed batch entries. SNS requires a nonempty message body, so the sink acknowledges tombstones locally and skips delivery. FIFO topics read the message group from the configured header, then the record key, then `default`; an optional deduplication ID header is supported. Configure `debezium.sink.sns.region` and choose a topic mapping setting to enable SNS delivery.
+Set `debezium.sink.type=sns` and `debezium.sink.sns.region`. Use a topic ARN
+as the destination, prepend `debezium.sink.sns.topic.arn.prefix`, or supply
+`debezium.sink.sns.topic.arn` as a fallback. The sink sends up to ten messages
+per request, with a 256 KiB limit including header attributes. It acknowledges
+tombstones locally because SNS requires a nonempty body.
+
+For FIFO topics, the sink sends at most one message per group in each request.
+It reads the group from `debezium.sink.sns.message.group.id.header` (default
+`aggregateId`), then the record key, then `default`. Structured keys use the
+field values as JSON, including exact 64-bit integers. To supply a deduplication
+ID, set `debezium.sink.sns.fifo.message.dedup.id.header`.
+
+### Kinesis and SNS retries
+
+Under `debezium.sink.kinesis.` or `debezium.sink.sns.`, `default.retries`
+counts retries after the first send (default 5). Set it to 0 for one send.
+`retry.interval.ms` sets the delay between retries (default 1000). The
+corresponding TypeScript options are `maxRetries` and `retryIntervalMs`.
+The AWS SDK has its own retry settings.
+
+If a request partially succeeds, the sink resends only the failed entries.
+If the request fails without a response, the sink can resend all pending
+entries. A missing or inconsistent receipt stops the write before the sink
+acknowledges that request. A restart can replay records.
 
 ### Google Cloud Pub/Sub
 
