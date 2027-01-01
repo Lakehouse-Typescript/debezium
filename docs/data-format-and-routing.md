@@ -17,7 +17,7 @@ Registry-backed converters support asynchronous conversion. The KafkaJS adapters
 
 ## Plain JSON
 
-Use `schemasEnable: false` to exchange ordinary JSON without a Connect schema envelope.
+Use `schemasEnable: false` to exchange plain JSON and omit the Connect schema envelope.
 
 ```ts
 import { JsonConverter } from 'debezium/connect';

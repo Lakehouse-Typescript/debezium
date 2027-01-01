@@ -64,6 +64,6 @@ Reference provider values in connector settings with expressions such as `${file
 
 Source and sink workers support Kafka Connect's transformation error settings, including retries, error tolerance, logs, and dead-letter queues. Supply an error reporter to connect these reports to your logging and Kafka setup. The settings also cover errors in key, value, and header converters.
 
-A sink connector whose consumer group has no committed offsets starts at the beginning of its topics, as in Kafka Connect. Set `fromBeginning: false` on the record source to start with new records only.
+Before its consumer group commits offsets, a sink connector starts at the beginning of its topics, as in Kafka Connect. Set `fromBeginning: false` on the record source to start with new records only.
 
 See the [transformation guide](transformations.md) for transformation and predicate configuration.

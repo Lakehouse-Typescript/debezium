@@ -38,11 +38,11 @@ if (errors.length > 0) throw new Error(errors.map((error) => error.message).join
 
 `insert.mode` accepts `insert`, `upsert`, and `update`. `primary.key.mode` accepts `none`, `kafka`, `record_key`, `record_value`, and `record_header`; `primary.key.fields` selects specific key fields. `field.include.list` and `field.exclude.list` filter payload fields by name or `topic:field` selector. `delete.enabled` applies deletes and key-based tombstones, and `truncate.enabled` applies truncate events. Set `collection.table.format` to choose target names using `${topic}`, `${schema}`, and `${table}`. Additional target databases can register a `JdbcSinkClientProvider` with their dialect and client implementation.
 
-On PostgreSQL and MySQL targets, the sink reads the column types of each table and converts dates, times, timestamps, decimals, bits, JSON, geometry, and arrays to match them. Set `schema.evolution=basic` to create missing tables and add missing columns on these targets; the default is `none`. A timestamp with a time zone that goes into a column without one is written as local time in `use.time.zone`, which defaults to `UTC`.
+On PostgreSQL and MySQL targets, the sink reads the column types of each table and converts dates, times, timestamps, decimals, bits, JSON, geometry, and arrays to match them. Set `schema.evolution=basic` to create missing tables and add missing columns on these targets; the default is `none`. A timestamp with a time zone that goes into a timezone-free column is written as local time in `use.time.zone`, which defaults to `UTC`.
 
-MySQL connections use TLS when the server offers it. Add `?sslMode=required` to the connection URL to require TLS with a trusted certificate, `?sslMode=verify_identity` to check the host name too, or `?sslMode=disabled` to connect without TLS. Set `NODE_EXTRA_CA_CERTS` to trust a private certificate authority.
+MySQL connections use TLS when the server offers it. Add `?sslMode=required` to the connection URL to require TLS with a trusted certificate, `?sslMode=verify_identity` to check the host name too, or `?sslMode=disabled` to make a plaintext connection. Set `NODE_EXTRA_CA_CERTS` to trust a private certificate authority.
 
-`primary.key.mode=kafka` uses the topic, partition, and offset of each record, so it needs a Kafka source. Debezium Server records have no offset, and its JDBC and Elasticsearch sinks reject the setting.
+`primary.key.mode=kafka` uses the topic, partition, and offset of each record, so it needs a Kafka source. Debezium Server records omit the offset, so choose a different key mode for its JDBC and Elasticsearch sinks.
 
 ## Elasticsearch sink connector
 
@@ -65,7 +65,7 @@ const errors = connector.validate(sinkConfig);
 if (errors.length > 0) throw new Error(errors.map((error) => error.message).join('; '));
 ```
 
-Configure `connection.cloud.id` instead of `connection.url` for Elastic Cloud. Basic authentication, API keys, bearer tokens, and CA certificate verification are available under `connection.*`. `primary.key.mode` accepts `none`, `kafka`, `record_key`, `record_value`, and `record_header`; use `primary.key.fields` for composite IDs derived from values or headers. Value and header IDs require `document.id.non.key.ordering=last_write_wins` to make the cross-partition ordering choice explicit. `event.format` accepts `auto`, `debezium`, or `plain`; `tombstone.mode` accepts `auto`, `ignore`, `delete`, or `fail`. `write.method` accepts `upsert`, `index`, `create`, or `update`, with optional per-operation overrides. Dates, times, and timestamps are written as ISO 8601 text, decimals and integers keep all their digits, and requests that fail with a transient error are repeated up to `max.retries` times. A placeholder in `collection.name.format` without a value fails the record. Truncate handling is configured with `truncate.mode` and an explicit `truncate.allowed.resources` list for destructive modes. `DebeziumServer` can select the same sink with `debezium.sink.type=elasticsearch` and connector settings under `debezium.sink.elasticsearch.*`.
+For Elastic Cloud, set `connection.cloud.id` and omit `connection.url`. Basic authentication, API keys, bearer tokens, and CA certificate verification are available under `connection.*`. `primary.key.mode` accepts `none`, `kafka`, `record_key`, `record_value`, and `record_header`; use `primary.key.fields` for composite IDs derived from values or headers. Value and header IDs require `document.id.non.key.ordering=last_write_wins` to make the cross-partition ordering choice explicit. `event.format` accepts `auto`, `debezium`, or `plain`; `tombstone.mode` accepts `auto`, `ignore`, `delete`, or `fail`. `write.method` accepts `upsert`, `index`, `create`, or `update`, with optional per-operation overrides. Dates, times, and timestamps are written as ISO 8601 text, decimals and integers keep all their digits, and requests that fail with a transient error are repeated up to `max.retries` times. Each `collection.name.format` placeholder requires a value. The sink reports a record error for an unresolved placeholder. Truncate handling is configured with `truncate.mode` and an explicit `truncate.allowed.resources` list for destructive modes. `DebeziumServer` can select the same sink with `debezium.sink.type=elasticsearch` and connector settings under `debezium.sink.elasticsearch.*`.
 
 ## Debezium Server sinks
 
@@ -197,13 +197,13 @@ The Azure Event Hubs sink sends serialized values with source headers as applica
 
 ### Amazon SQS
 
-The SQS sink sends serialized event values to one queue in source order. SQS requires a nonempty message body, so the sink acknowledges tombstones locally and skips delivery. Configure it with `debezium.sink.type: 'sqs'`, `debezium.sink.sqs.region`, and `debezium.sink.sqs.queue.url`. It also accepts `debezium.sink.sqs.endpoint` for local AWS-compatible services, `debezium.sink.sqs.credentials.profile` for a named AWS profile, and `debezium.sink.sqs.fifo.message.group.id` for FIFO queues (default `cdc-group`). The AWS SDK uses its Node.js credential provider chain when a profile is not set.
+The SQS sink sends serialized event values to one queue in source order. SQS requires a nonempty message body, so the sink acknowledges tombstones locally and skips delivery. Configure it with `debezium.sink.type: 'sqs'`, `debezium.sink.sqs.region`, and `debezium.sink.sqs.queue.url`. It also accepts `debezium.sink.sqs.endpoint` for local AWS-compatible services, `debezium.sink.sqs.credentials.profile` for a named AWS profile, and `debezium.sink.sqs.fifo.message.group.id` for FIFO queues (default `cdc-group`). The AWS SDK uses its Node.js credential provider chain by default when you omit the profile.
 
 ### Amazon Kinesis
 
 Set `debezium.sink.type=kinesis` and `debezium.sink.kinesis.region`. By default,
 the topic names the stream and the serialized key selects the partition.
-Records without a key share `debezium.sink.kinesis.null.key` (default `default`).
+Keyless records share `debezium.sink.kinesis.null.key` (default `default`).
 Each request holds up to `debezium.sink.kinesis.batch.size` records (default 500)
 and 10 MiB including partition keys.
 
@@ -211,7 +211,7 @@ Within a batch the sink waits for a successful receipt before sending another
 change for the same stream and partition key. This prevents a failed update
 from being retried after a later delete. A frequently repeated key will need
 more requests. [PutRecords](https://docs.aws.amazon.com/kinesis/latest/APIReference/API_PutRecords.html)
-does not guarantee delivery order.
+can deliver entries in a different order from the request.
 
 ### Amazon SNS
 
@@ -236,7 +236,7 @@ corresponding TypeScript options are `maxRetries` and `retryIntervalMs`.
 The AWS SDK has its own retry settings.
 
 If a request partially succeeds, the sink resends only the failed entries.
-If the request fails without a response, the sink can resend all pending
+If the request ends before a response arrives, the sink can resend all pending
 entries. A missing or inconsistent receipt stops the write before the sink
 acknowledges that request. A restart can replay records.
 

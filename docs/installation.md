@@ -20,7 +20,7 @@ loads each client when the corresponding integration is used.
 | MongoDB | `mongodb` |
 | SQL Server | `mssql` |
 | Oracle | `oracledb` |
-| SQLite | No additional client |
+| SQLite | Built-in client |
 
 For TypeScript projects using PostgreSQL, SQL Server, or Oracle types, also
 install the matching `@types/pg`, `@types/mssql`, or `@types/oracledb` package

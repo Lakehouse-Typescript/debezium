@@ -49,5 +49,5 @@ against PostgreSQL 14 and 18 and MySQL 8.0 and 8.4. The SQL Server, Oracle,
 CockroachDB, MariaDB, and Elasticsearch tests use stand-ins for the server, so
 try changes to those connectors against a real one.
 
-`npm run test:clean-install` packs the package, installs it without optional
-clients in a temporary folder, and checks its imports and type declarations.
+`npm run test:clean-install` packs the package, installs it with just the required
+dependencies in a temporary folder, and checks its imports and type declarations.

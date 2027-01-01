@@ -35,7 +35,7 @@ The package also includes transformations for Neo4j, MySQL snapshot records, and
 
 `ActivateTracingSpan` uses OpenTelemetry context from record headers and adds span details to records. Configure it with the Java-compatible `tracing.*` settings. `OpenLineage` can publish run events over HTTP or to the console. Set `openlineage.integration.enabled` and `openlineage.integration.config.file.path` to configure its transport and job details.
 
-`TimezoneConverter` treats a timestamp without a time zone as local time in `converted.timezone` and changes it to the matching instant. Values with a time zone keep their instant and get the offset of the configured zone. `source.ts_ms`, `source.ts_us`, and `source.ts_ns` change only when `include.list` names them.
+`TimezoneConverter` treats a timezone-free timestamp as local time in `converted.timezone` and changes it to the matching instant. Values with a time zone keep their instant and get the offset of the configured zone. `source.ts_ms`, `source.ts_us`, and `source.ts_ns` change only when `include.list` names them.
 
 `EventRouter` can turn a JSON payload into a structured value with `table.expand.json.payload=true`.
 

@@ -4,7 +4,7 @@ Use the Engine when your application should receive records directly. Use the Se
 
 ## Run the embedded Engine
 
-Build an embedded engine from a registered connector name. Set `offset.storage.file.filename` and `name` in its configuration to keep offsets in a file between runs. The file has the format of Debezium for Java. `offset.storage` selects another store with the same properties as in the [Connect worker](connect-worker.md). Without these properties, offsets are kept in memory and every start begins again.
+Build an embedded engine from a registered connector name. Set `offset.storage.file.filename` and `name` in its configuration to keep offsets in a file between runs. The file has the format of Debezium for Java. `offset.storage` selects another store with the same properties as in the [Connect worker](connect-worker.md). By default, the engine keeps offsets in memory and starts fresh on each launch.
 
 You can also pass a `FileSourceOffsetStore`, `RedisSourceOffsetStore`, or another `SourceOffsetStore` with `withOffsetStore`. It has priority over the configuration, and you close it after the engine stops. `RedisSourceOffsetStore.fromConfig(config, connectorName)` reads Java-compatible `offset.storage.redis.*` properties and uses the `metadata:debezium:offsets` hash by default:
 
@@ -148,7 +148,7 @@ const consumer = relationalChangeConsumer({
 
 Pass `consumer` to the Engine and configure `destination` as a SeaTunnel sink that accepts the selected fields. A snapshot or create produces `INSERT`, an update produces adjacent `UPDATE_BEFORE` and `UPDATE_AFTER` images, and a delete produces `DELETE`. Both halves of an update retain the same original `record`. Its source partition and offset can identify the change on replay.
 
-The consumer acknowledges other topics and tombstones together with the selected records. Use a dedicated engine for the selected topic. Request columns present in each image. For PostgreSQL, full replica identity supplies previous values for updates and deletes. A key projection also supports key-only images. Unavailable columns and unsupported operations stop the batch before delivery. The writer receives native values including bigint, byte arrays, nested rows and nulls.
+The consumer acknowledges other topics and tombstones together with the selected records. Use a dedicated engine for the selected topic. Request columns present in each image. For PostgreSQL, full replica identity supplies previous values for updates and deletes. A key projection also supports key-only images. Before delivery, the engine stops the batch if a required column is absent or an operation falls outside the supported set. The writer receives native values including bigint, byte arrays, nested rows and nulls.
 
 ## Run the Server with Kafka
 
