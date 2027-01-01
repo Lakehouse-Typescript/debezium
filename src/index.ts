@@ -507,6 +507,7 @@ export {
   PostgresConnector,
   type PostgresConnectorRunOptions,
 } from './postgres/connector.js';
+export type { TemporalPrecisionMode } from './relational/temporal-precision.js';
 export { PostgresSourceConnector } from './postgres/source-connector.js';
 export {
   BinlogSourceConnector,
@@ -668,6 +669,10 @@ export {
   type NormalizedPostgresConnectorOptions,
   type PostgresConnectionOptions,
   type PostgresConnectorOptions,
+  type PostgresLsnFlushMode,
+  type PostgresLsnFlushTimeoutAction,
+  type PostgresOffsetMismatchStrategy,
+  type PostgresSkippedOperation,
   type PostgresPluginName,
   type HstoreHandlingMode,
   type BinaryHandlingMode,

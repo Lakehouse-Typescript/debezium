@@ -2,7 +2,7 @@
 
 Stream inserts, updates and deletes from a database as Debezium-compatible events in Node.js. Embed the engine in a TypeScript app, manage connectors with a Connect worker or send records directly to a sink. This project is independent of upstream Debezium.
 
-Node.js 22.15+ · [`debezium` on npm](https://www.npmjs.com/package/debezium) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/debezium/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`debezium` on npm](https://www.npmjs.com/package/debezium) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/debezium/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -67,3 +67,15 @@ Use `npx debezium --help` for options and `npx debezium --version` to check the 
 The CLI keeps connector settings, offsets and events in separate files. Use `--checkpoint` to resume a capture and `--output` to save JSON Lines. Follow an update through the [order sync](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/order-changes.md).
 
 [Setup and examples](https://github.com/Lakehouse-Typescript/debezium/blob/main/GUIDE.md) · [Engine](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/engine.md) · [Sinks](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/sinks.md) · [Development](https://github.com/Lakehouse-Typescript/debezium/blob/main/docs/development.md)
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `debezium` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/debezium" --version
+```
