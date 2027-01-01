@@ -1,5 +1,7 @@
 # Development
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Use Node.js 22.15 or later.
 
 ## Build and test

@@ -1,5 +1,7 @@
 # Record transformations
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Transformations let you change, filter, or route records as they move through a source worker, sink worker, Engine, or Server. The registry includes common Kafka Connect transformations and Debezium-specific transformations.
 
 ## Configure a transformation

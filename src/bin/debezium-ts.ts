@@ -253,7 +253,7 @@ Options:
   --checkpoint <file>  Save capture progress for the next run
   --output <file>      Write captured events to a file
   -h, --help           Show this help
-  --version            Print the version
+  --version            Print the installed version
 
 Example:
   ${cliName} --config connector.json --checkpoint offsets.json --output events.jsonl

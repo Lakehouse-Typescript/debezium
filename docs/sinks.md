@@ -1,5 +1,9 @@
 # Sink connectors
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[MongoDB sink connector](#mongodb-sink-connector) · [JDBC sink connector](#jdbc-sink-connector) · [Elasticsearch sink connector](#elasticsearch-sink-connector) · [Debezium Server sinks](#debezium-server-sinks)
+
 Sinks write captured records to another system. The Connect worker and Debezium Server acknowledge records after the destination accepts them, so source progress follows completed writes.
 
 ## MongoDB sink connector

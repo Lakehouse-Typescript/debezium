@@ -1,6 +1,8 @@
 # Debezium change capture, connectors and offsets
 
-[Quick start](README.md) · [Restart capture](#verify-a-restart) · [PostgreSQL](#postgresql) · [Connectors](#source-connectors) · [Runtimes](#choose-how-to-run-it) · [Development](#development)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
+
+[Restart capture](#verify-a-restart) · [PostgreSQL](#postgresql) · [Connectors](#source-connectors) · [Runtimes](#choose-how-to-run-it) · [Development](#development)
 
 ## Follow live SQLite changes
 

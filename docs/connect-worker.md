@@ -1,5 +1,7 @@
 # Kafka Connect-compatible worker
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Use the worker to run source and sink connectors as managed tasks. It provides a REST API for creating connectors and checking their status.
 
 ## Built-in connectors

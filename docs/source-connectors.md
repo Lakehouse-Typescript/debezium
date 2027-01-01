@@ -1,5 +1,7 @@
 # Source connectors
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Source connectors read database changes and produce Debezium-compatible records. The examples below show the available connectors and the setup each one needs.
 
 | Database | Change source | Minimum setup |

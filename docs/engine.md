@@ -1,5 +1,9 @@
 # Embedded Engine and Server
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[Run the embedded Engine](#run-the-embedded-engine) · [Deliver relational row changes](#deliver-relational-row-changes) · [Run the Server with Kafka](#run-the-server-with-kafka) · [Signals and health checks](#signals-and-health-checks)
+
 Use the Engine when your application should receive records directly. Use the Server when you want a managed source-to-sink pipeline.
 
 ## Run the embedded Engine

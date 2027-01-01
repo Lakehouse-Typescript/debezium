@@ -6,7 +6,7 @@ Node.js 22.15+ · [`debezium` on npm](https://www.npmjs.com/package/debezium) ·
 
 ## Quick start
 
-Start in a fresh directory. The embedded engine and SQLite connector come in the same package.
+Capture an order from SQLite and resume from a saved offset. Start in a fresh directory and install the embedded engine and SQLite connector together.
 
 ```sh
 npm install debezium
@@ -62,7 +62,7 @@ See the [connector guide](https://github.com/Lakehouse-Typescript/debezium/blob/
 
 ## Command line
 
-Use `npx debezium --help` for options and `npx debezium --version` to check the installed version.
+Run `npx debezium --help` to see available options. Run `npx debezium --version` to check the installed version.
 
 The CLI keeps connector settings, offsets and events in separate files. Use `--checkpoint` to resume a capture and `--output` to save JSON Lines. Follow an update through the [order sync](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/order-changes.md).
 
@@ -70,7 +70,18 @@ The CLI keeps connector settings, offsets and events in separate files. Use `--c
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `debezium` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `debezium`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `debezium` from that project.
 
 ```sh
 npm install

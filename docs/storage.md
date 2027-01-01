@@ -1,5 +1,7 @@
 # Checkpoints and schema history
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 A checkpoint saves how far a connector has read. Schema history saves table definitions at the same source position. Together, they let a connector restart and continue with the correct table structure.
 
 ## Choose an offset store

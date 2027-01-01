@@ -18,6 +18,7 @@
     "node": ">=22.15.0"
   },
   "files": [
+    "docs/*.md",
     "dist/",
     "README.md",
     "FEATURES.md",
@@ -122,6 +123,7 @@
     "logical-replication"
   ],
   "scripts": {
+    "cli": "node dist/bin/debezium-ts.js",
     "lint": "node scripts/lint.mjs && npm run lint:errors",
     "lint:folders": "node scripts/lint.mjs --folders",
     "lint:code": "oxlint . --disable-nested-config --format unix",

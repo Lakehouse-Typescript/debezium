@@ -1,5 +1,7 @@
 # Schema Registry converters
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The Avro, Protobuf, and JSON Schema converters can use
 [Schema Registry Kafka](https://www.npmjs.com/package/schema-registry-kafka).
 Start the registry with a Kafka broker available.

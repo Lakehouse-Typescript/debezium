@@ -1,5 +1,7 @@
 # Event formats and topic names
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Debezium records carry a key, a value, and optional headers. The value uses a Connect schema so consumers can understand each field and its type.
 
 ## Record operations and converters
