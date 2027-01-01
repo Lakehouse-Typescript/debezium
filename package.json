@@ -1,6 +1,6 @@
 {
   "name": "debezium",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Stream database changes as Debezium-compatible change data capture (CDC) events in TypeScript.",
   "repository": {
     "type": "git",
