@@ -1,4 +1,4 @@
-# Debezium for TypeScript
+# Debezium for TypeScript - Stream database changes as CDC events in Node.js
 
 Stream inserts, updates and deletes from a database as Debezium-compatible events in Node.js. Embed the engine in a TypeScript app, manage connectors with a Connect worker or send records directly to a sink. This project is independent of upstream Debezium.
 
