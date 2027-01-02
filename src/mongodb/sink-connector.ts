@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { MongoClient, AnyBulkWriteOperation, Document } from 'mongodb';
 import { ConfigDefinition, ConfigValidators, ConfigValidationError, type ConfigFieldError } from '../config/configuration.js';
@@ -219,6 +220,10 @@ export class MongoDbSinkConnector implements SinkConnector {
     this.stopped = true;
     this.normalized = null;
     this.startedConfig = null;
+  }
+
+  [Symbol.dispose](): void {
+    this.stop();
   }
 }
 

@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import type { ConnectorConfig, ConnectorContext } from '../connect/connector.js';
 import type { SourceRecord } from '../connect/record.js';
 import { SinkRecord } from '../connect/sink-record.js';
@@ -108,6 +109,10 @@ export class JdbcServerSink implements DebeziumServerSink<JdbcServerRecord> {
       errors.push(error);
     }
     if (errors.length > 0) throw new AggregateError(errors, 'Could not close JDBC Server sink resources');
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private async closeAfterFailure(cause: unknown): Promise<never> {

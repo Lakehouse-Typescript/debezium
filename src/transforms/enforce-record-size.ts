@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { createHash } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { ConnectDataError, Schema, Struct } from '../connect/data.js';
@@ -134,6 +135,10 @@ export class EnforceRecordSize<R extends ConnectRecord<R>> implements Transforma
     this.closed = true;
     this.storage?.close();
     this.storage = null;
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private applyClaimCheck(record: SourceRecord): R {

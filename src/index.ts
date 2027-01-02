@@ -4,6 +4,10 @@ export {
   DebeziumError,
   SinkError,
   SourceError,
+  isCheckpointError,
+  isConfigurationError,
+  isSinkError,
+  isSourceError,
 } from './core/errors.js';
 export {
   ConnectDataError,
@@ -18,6 +22,8 @@ export {
   type SchemaFieldDefinition,
   type SchemaOptions,
   type SchemaType,
+  isConnectConflictError,
+  isConnectNotFoundError,
 } from './connect/data.js';
 export { Geometry, Geography, Point, Circle, Line, convertGeometryFormat, type GeometryFormat } from './connect/geometry.js';
 export {
@@ -176,6 +182,7 @@ export {
   type ConfigValidator,
   type ConfigValue,
   type ConfigDefinitionOptions,
+  isConfigValidationError,
 } from './config/configuration.js';
 export { SourceRecord, type ConnectRecord, type RecordHeader, type SourceRecordOptions } from './connect/record.js';
 export {
@@ -482,6 +489,7 @@ export {
   type SourceRecordWriter,
   type SourceWorkerOptions,
   type SourceWorkerRunOptions,
+  isSourceRecordWriterError,
 } from './connect/source-worker.js';
 export { FileOffsetStore, MemoryOffsetStore, type Checkpoint, type OffsetStore, type SourceIdentity } from './core/offset-store.js';
 export { JsonLinesFileSink, type ChangeEventBatchMetadata, type ChangeEventSink, stringifyJson } from './core/sink.js';
@@ -708,4 +716,8 @@ export {
 export * from './transforms/index.js';
 export * from './elasticsearch/index.js';
 export * from './cockroachdb/index.js';
-export { isDebeziumError } from './error-definitions.js';
+export {
+  isDebeziumError,
+  isConnectDataError,
+  isRetriableConnectError,
+} from './error-definitions.js';

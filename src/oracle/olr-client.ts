@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { Buffer } from 'node:buffer';
 import { createConnection, type Socket } from 'node:net';
 import { SourceError } from '../core/errors.js';
@@ -161,6 +162,10 @@ export class OracleOlrClient {
         if (socket.destroyed) resolve();
       });
     }
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.disconnect();
   }
 
   private async sendRequest(

@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { create } from '@bufbuild/protobuf';
 import { optionalDependency } from '../core/optional-dependency.js';
 
@@ -266,6 +267,10 @@ export class QdrantServerSink implements DebeziumServerSink<QdrantServerRecord> 
     this.closed = true;
     this.started = false;
     await this.client.close?.();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 }
 

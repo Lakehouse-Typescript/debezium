@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { PublishBatchCommand, PublishBatchCommandOutput, PublishBatchRequestEntry } from '@aws-sdk/client-sns';
 
@@ -174,6 +175,10 @@ export class SnsServerSink implements DebeziumServerSink<SnsServerRecord> {
     this.closed = true;
     this.started = false;
     this.client.destroy();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private resolveTopicArn(destination: string): string {

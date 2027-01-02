@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { createRequire } from 'node:module';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
@@ -303,6 +304,10 @@ export class PulsarServerSink implements DebeziumServerSink<PulsarServerRecord> 
         'Could not close Pulsar producers and client',
       );
     }
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private getProducer(topic: string, stringValue: boolean): Promise<PulsarServerProducer> {

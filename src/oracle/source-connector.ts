@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { Buffer } from 'node:buffer';
 import { ConnectDataError } from '../connect/data.js';
 import { SourceError } from '../core/errors.js';
@@ -106,6 +107,10 @@ export class OracleSourceConnector implements SourceConnector {
 
   async stop(): Promise<void> {
     await this.task?.stop();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
   }
 }
 
@@ -387,7 +392,7 @@ class OracleSourceTask implements SourceTask {
         }
         if (signal.aborted || rows.length < this.options.snapshotFetchSize) break;
       }
-      if (signal.aborted) throw signal.reason ?? new Error('Oracle snapshot stopped');
+      if (signal.aborted) throw signal.reason;
     }
     if (pending !== null) {
       batch.push(this.recordBuilder!.build(pending.table, 'r', null, pending.row, position, null, 'last'));
@@ -1700,11 +1705,11 @@ class OracleRecordQueue {
     if (this.active !== null) throw new ConnectDataError('Oracle source task polled before committing its previous batch');
     while (this.pending.length === 0 && !this.finished && !this.closed) {
       if (this.failure !== null) throw this.failure;
-      if (signal.aborted) throw signal.reason ?? new Error('Oracle source task stopped');
+      if (signal.aborted) throw signal.reason;
       await this.waitForBatch(signal);
     }
     if (this.failure !== null) throw this.failure;
-    if (signal.aborted) throw signal.reason ?? new Error('Oracle source task stopped');
+    if (signal.aborted) throw signal.reason;
     const batch = this.pending.shift();
     if (batch === undefined) return null;
     this.active = batch;
@@ -1767,7 +1772,7 @@ class OracleRecordQueue {
         signal.removeEventListener('abort', onAbort);
       };
       const onWake = (): void => { finish(); resolve(); };
-      const onAbort = (): void => { finish(); reject(signal.reason ?? new Error('Oracle source task stopped')); };
+      const onAbort = (): void => { finish(); reject(signal.reason); };
       this.readers.add(onWake);
       signal.addEventListener('abort', onAbort, { once: true });
       if (this.pending.length > 0 || this.finished || this.closed || this.failure !== null) onWake();

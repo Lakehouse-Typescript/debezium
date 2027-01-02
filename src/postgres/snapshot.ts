@@ -796,7 +796,7 @@ export async function snapshotPublication(
 
     const writer = new SnapshotRecordWriter(sink);
     for (let index = 0; index < capturedTables.length; index++) {
-      if (signal?.aborted) throw signal.reason ?? new Error('Capture was stopped');
+      if (signal?.aborted) throw signal.reason;
       const table = capturedTables[index];
       if (table === undefined) continue;
       const publishedKeys = await loadTableKeyColumns(
@@ -1069,7 +1069,7 @@ async function snapshotTable(
   try {
     let factory: SnapshotRecordFactory | null = null;
     while (true) {
-      if (signal?.aborted) throw signal.reason ?? new Error('Capture was stopped');
+      if (signal?.aborted) throw signal.reason;
       const fetched = await client.query<unknown[]>({
         text: `FETCH FORWARD ${options.snapshotBatchSize} FROM ${quotedCursor}`,
         rowMode: 'array',
@@ -1170,7 +1170,7 @@ function abortClientOnSignal(client: Client, signal?: AbortSignal): AbortableCli
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw signal.reason ?? new Error('Capture was stopped');
+  if (signal?.aborted) throw signal.reason;
 }
 
 export async function loadPostgresTypeMappings(

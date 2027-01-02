@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { createHmac, randomUUID } from 'node:crypto';
 import { ConnectDataError } from '../connect/data.js';
 import type { EngineFormatSelection } from '../engine/record-format.js';
@@ -229,6 +230,10 @@ export class HttpServerSink implements DebeziumServerSink<HttpServerSinkRecord> 
     this.started = false;
     this.forgetTokens();
     this.standardWebhookSecret = undefined;
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private forgetTokens(): void {

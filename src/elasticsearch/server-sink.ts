@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import type { ConnectorConfig, ConnectorContext } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
 import type { SourceRecord } from '../connect/record.js';
@@ -111,6 +112,10 @@ export class ElasticsearchServerSink implements DebeziumServerSink<Elasticsearch
       errors.push(error);
     }
     if (errors.length > 0) throw new AggregateError(errors, 'Could not close Elasticsearch Server sink resources');
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private async closeAfterFailure(cause: unknown): Promise<never> {

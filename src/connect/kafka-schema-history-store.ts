@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { randomUUID } from 'node:crypto';
 import {
   Kafka,
@@ -122,6 +123,10 @@ export class KafkaJsSchemaHistoryStore implements SchemaHistoryStore {
       if (errors.length > 0) throw new AggregateError(errors, 'Could not close Kafka schema history resources');
     })();
     return this.closeOperation;
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private async initializeAndRecover(): Promise<readonly SchemaHistoryRecord[]> {

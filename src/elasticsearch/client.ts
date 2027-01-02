@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { ClientOptions } from '@elastic/elasticsearch';
 import { ConnectDataError } from '../connect/data.js';
@@ -102,6 +103,10 @@ export class ElasticsearchDocumentWriter {
 
   async close(): Promise<void> {
     await this.client.close();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private async ensureResource(name: string): Promise<void> {

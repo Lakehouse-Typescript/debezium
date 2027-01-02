@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConnectDataError } from '../connect/data.js';
 import type { ConnectorConfig, SourceConnector, SourceConnectorContext, SourceTask, SourceTaskContext } from '../connect/connector.js';
 import type { SourceOffset } from '../connect/connector.js';
@@ -96,6 +97,10 @@ export class PostgresSourceConnector implements SourceConnector {
 
   async stop(): Promise<void> {
     await this.postgres.close();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
   }
 }
 
@@ -221,10 +226,10 @@ class PostgresSourceRecordQueue implements ChangeEventSink<JsonObject> {
   async takeBatch(signal: AbortSignal): Promise<readonly SourceRecord[] | null> {
     if (this.active !== null) throw new ConnectDataError('PostgreSQL source task polled before committing its previous batch');
     while (this.pending.length === 0 && !this.finished && !this.closed) {
-      if (signal.aborted) throw signal.reason ?? new Error('Source task stopped');
+      if (signal.aborted) throw signal.reason;
       await this.waitForBatch(signal);
     }
-    if (signal.aborted) throw signal.reason ?? new Error('Source task stopped');
+    if (signal.aborted) throw signal.reason;
     const batch = this.pending.shift();
     if (batch === undefined) return null;
     this.active = batch;
@@ -312,7 +317,7 @@ class PostgresSourceRecordQueue implements ChangeEventSink<JsonObject> {
       };
       const onAbort = (): void => {
         finish();
-        reject(signal.reason ?? new Error('Source task stopped'));
+        reject(signal.reason);
       };
       this.readers.add(onWake);
       signal.addEventListener('abort', onAbort, { once: true });

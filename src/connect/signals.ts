@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConnectDataError } from './data.js';
 
 /** Signal sent to a running connector task through its in-process signal channel. */
@@ -296,6 +297,10 @@ export class InProcessSignalChannel {
     for (const waiter of this.waiters.splice(0)) this.resolveWaiter(waiter, null);
     for (const reader of [...this.readers]) reader.close();
     this.readers.clear();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   get isOpen(): boolean {

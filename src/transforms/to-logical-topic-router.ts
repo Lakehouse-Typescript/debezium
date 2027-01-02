@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition, type SchemaOptions } from '../connect/data.js';
 import { Envelope } from '../connect/envelope.js';
 import type { ConnectRecord } from '../connect/record.js';
@@ -122,6 +123,10 @@ export class ToLogicalTopicRouter<R extends ConnectRecord<R>> implements Transfo
   close(): void {
     this.topicCache.clear();
     this.keyValueCache.clear();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private determineNewTopic(oldTopic: string): string | null {

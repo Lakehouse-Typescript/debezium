@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { KafkaDelivery } from '../connect/kafka-delivery.js';
 import {
   Kafka,
@@ -227,6 +228,10 @@ export class KafkaJsServerSink implements DebeziumServerSink<KafkaJsServerRecord
     this.closed = true;
     this.closeOperation = this.closeResources();
     return this.closeOperation;
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private convertSourceRecord(record: SourceRecord): Message | Promise<Message | undefined> {

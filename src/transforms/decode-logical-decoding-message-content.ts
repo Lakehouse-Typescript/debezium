@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition } from '../connect/data.js';
 import { JsonConverter } from '../connect/converter.js';
 import type { ConnectRecord } from '../connect/record.js';
@@ -75,6 +76,10 @@ export class DecodeLogicalDecodingMessageContent<R extends ConnectRecord<R>> imp
 
   close(): void {
     this.json.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 }
 

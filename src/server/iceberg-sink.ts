@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { LocalTable } from 'iceberg-typescript/table';
@@ -211,6 +212,10 @@ export class IcebergServerSink implements DebeziumServerSink<IcebergServerRecord
     this.state = 'closed';
     // The caller of writeBatch receives any processing error.
     await this.pending.catch(() => {});
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private async apply(records: readonly ReturnType<typeof captureChange>[]) {

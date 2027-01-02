@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConnectDataError } from '../connect/data.js';
 import type {
   ConnectorConfig,
@@ -86,6 +87,10 @@ export class SqlServerSourceConnector implements SourceConnector {
 
   async stop(): Promise<void> {
     await this.task?.stop();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
   }
 }
 
@@ -350,14 +355,14 @@ class SqlServerSourceTask implements SourceTask {
             }
             if (signal.aborted) break;
           }
-          if (signal.aborted) throw signal.reason ?? new Error('SQL Server snapshot stopped');
+          if (signal.aborted) throw signal.reason;
         }
       }
       if (batch.length > 0) {
         await this.pushBatch(batch, signal);
         batch = [];
       }
-      if (signal.aborted) throw signal.reason ?? new Error('SQL Server snapshot stopped');
+      if (signal.aborted) throw signal.reason;
       await this.connection!.commitTransaction(transaction);
       committed = true;
       if (pending !== null) {
@@ -1230,11 +1235,11 @@ class SqlServerRecordQueue {
     if (this.active !== null) throw new ConnectDataError('SQL Server source task polled before committing its previous batch');
     while (this.pending.length === 0 && !this.finished && !this.closed) {
       if (this.failure !== null) throw this.failure;
-      if (signal.aborted) throw signal.reason ?? new Error('SQL Server source task stopped');
+      if (signal.aborted) throw signal.reason;
       await this.waitForBatch(signal);
     }
     if (this.failure !== null) throw this.failure;
-    if (signal.aborted) throw signal.reason ?? new Error('SQL Server source task stopped');
+    if (signal.aborted) throw signal.reason;
     const batch = this.pending.shift();
     if (batch === undefined) return null;
     this.active = batch;
@@ -1302,7 +1307,7 @@ class SqlServerRecordQueue {
       };
       const onAbort = (): void => {
         finish();
-        reject(signal.reason ?? new Error('SQL Server source task stopped'));
+        reject(signal.reason);
       };
       this.readers.add(onWake);
       signal.addEventListener('abort', onAbort, { once: true });

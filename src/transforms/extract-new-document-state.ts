@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import {
   BSONRegExp,
   BSONSymbol,
@@ -212,6 +213,10 @@ export class ExtractNewDocumentState<R extends ConnectRecord<R>> implements Tran
 
   close(): void {
     this.unwrap.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private convertKey(record: R): { readonly schema: Schema; readonly value: Struct; readonly id: unknown } | null {

@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
@@ -75,6 +76,10 @@ export class MemoryOffsetStore implements OffsetStore {
   }
 
   async close(): Promise<void> {}
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
 }
 
 export class FileOffsetStore implements OffsetStore {
@@ -159,6 +164,10 @@ export class FileOffsetStore implements OffsetStore {
     } catch (error) {
       throw new CheckpointError(`Could not release checkpoint lock ${this.lockPath}`, { cause: error });
     }
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private assertOpen(): void {

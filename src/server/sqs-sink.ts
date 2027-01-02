@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { SendMessageCommand } from '@aws-sdk/client-sqs';
 
@@ -111,6 +112,10 @@ export class SqsServerSink implements DebeziumServerSink<SqsServerRecord> {
     this.closed = true;
     this.started = false;
     this.client.destroy();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private async sendWithRetries(body: string): Promise<void> {

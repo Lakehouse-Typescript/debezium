@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { createHash } from 'node:crypto';
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -100,6 +101,10 @@ export class SqliteSourceConnector implements SourceConnector {
 
   async stop(): Promise<void> {
     await this.task?.stop();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
   }
 }
 
@@ -878,7 +883,7 @@ class SqliteSourceTask implements SourceTask {
   }
 
   private throwIfAborted(signal: AbortSignal): void {
-    if (signal.aborted) throw signal.reason ?? new Error('SQLite source task stopped');
+    if (signal.aborted) throw signal.reason;
   }
 
   private finish(): void {
@@ -946,11 +951,11 @@ class SqliteRecordQueue {
     if (this.active !== null) throw new ConnectDataError('SQLite source task polled before committing its previous batch');
     while (this.pending === null && !this.finished && !this.closed) {
       if (this.failure !== null) throw this.failure;
-      if (signal.aborted) throw signal.reason ?? new Error('SQLite source task stopped');
+      if (signal.aborted) throw signal.reason;
       await this.waitForReader(signal);
     }
     if (this.failure !== null) throw this.failure;
-    if (signal.aborted) throw signal.reason ?? new Error('SQLite source task stopped');
+    if (signal.aborted) throw signal.reason;
     const batch = this.pending;
     if (batch === null) return null;
     this.pending = null;
@@ -1042,7 +1047,7 @@ class SqliteRecordQueue {
       };
       const onAbort = (): void => {
         finish();
-        reject(signal.reason ?? new Error('SQLite source task stopped'));
+        reject(signal.reason);
       };
       set.add(onWake);
       signal.addEventListener('abort', onAbort, { once: true });
@@ -1251,7 +1256,7 @@ function rollback(database: DatabaseSync): void {
 async function retryBusy<Result>(operation: () => Result, signal: AbortSignal): Promise<Result> {
   let delay = 10;
   for (;;) {
-    if (signal.aborted) throw signal.reason ?? new Error('SQLite source task stopped');
+    if (signal.aborted) throw signal.reason;
     try {
       return operation();
     } catch (error) {
@@ -1264,15 +1269,15 @@ async function retryBusy<Result>(operation: () => Result, signal: AbortSignal): 
 }
 
 function wait(durationMs: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('SQLite source task stopped'));
+  if (signal.aborted) return Promise.reject(signal.reason);
   if (durationMs === 0) return new Promise<void>((resolve, reject) => {
     const onAbort = (): void => {
       signal.removeEventListener('abort', onAbort);
-      reject(signal.reason ?? new Error('SQLite source task stopped'));
+      reject(signal.reason);
     };
     setImmediate(() => {
       signal.removeEventListener('abort', onAbort);
-      if (signal.aborted) reject(signal.reason ?? new Error('SQLite source task stopped'));
+      if (signal.aborted) reject(signal.reason);
       else resolve();
     });
     signal.addEventListener('abort', onAbort, { once: true });
@@ -1285,7 +1290,7 @@ function wait(durationMs: number, signal: AbortSignal): Promise<void> {
     const onAbort = (): void => {
       clearTimeout(timer);
       signal.removeEventListener('abort', onAbort);
-      reject(signal.reason ?? new Error('SQLite source task stopped'));
+      reject(signal.reason);
     };
     signal.addEventListener('abort', onAbort, { once: true });
   });

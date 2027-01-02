@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { readFileSync } from 'node:fs';
 import { optionalDependency } from '../core/optional-dependency.js';
 
@@ -239,6 +240,10 @@ export class RedisServerSink implements DebeziumServerSink<RedisServerRecord> {
     this.closed = true;
     this.started = false;
     this.client.destroy();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private async writeChunk(

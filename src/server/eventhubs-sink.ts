@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { createHash } from 'node:crypto';
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { ConnectorConfig } from '../connect/connector.js';
@@ -176,6 +177,10 @@ export class EventHubsServerSink implements DebeziumServerSink<EventHubsServerRe
     const producer = this.producer;
     this.producer = undefined;
     if (producer !== undefined) await producer.close();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private routeFor(record: EventHubsServerRecord): { readonly key: string; readonly options: EventHubsBatchOptions } {

@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 
 import type { BindParameters, Connection, ConnectionAttributes, ExecuteOptions, Metadata } from 'oracledb';
@@ -127,6 +128,10 @@ export class OracleConnection {
     const connection = this.connection;
     this.connection = null;
     if (connection !== null) await connection.close({ drop: true });
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   /** Replaces a broken database session with a new one. */
@@ -582,7 +587,7 @@ export class OracleConnection {
   }
 
   private async runWithSignal<T>(signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
-    if (signal?.aborted) throw signal.reason ?? new Error('Oracle source task stopped');
+    if (signal?.aborted) throw signal.reason;
     const connection = this.requireConnection();
     const onAbort = (): void => { void connection.break().catch(() => undefined); };
     const timeoutMs = this.options.queryTimeoutMs;
@@ -604,7 +609,7 @@ export class OracleConnection {
       if (timedOut) throw timeoutError();
       return result;
     } catch (error) {
-      if (signal?.aborted) throw signal.reason ?? error;
+      if (signal?.aborted) throw signal.reason;
       if (timedOut) throw timeoutError(error);
       throw error;
     } finally {

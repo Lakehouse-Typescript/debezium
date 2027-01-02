@@ -427,3 +427,7 @@ function fieldErrorValue(field: ConfigFieldDefinition, value: unknown): unknown 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+
+export function isConfigValidationError(error: unknown): error is ConfigValidationError {
+  return error instanceof ConfigValidationError;
+}

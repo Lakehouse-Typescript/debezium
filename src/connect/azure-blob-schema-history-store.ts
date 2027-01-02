@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 
 import type { BlobServiceClient } from '@azure/storage-blob';
@@ -118,6 +119,10 @@ export class AzureBlobSchemaHistoryStore implements SchemaHistoryStore {
       await this.writes;
     })();
     return this.closeOperation;
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private async initialize(): Promise<readonly SchemaHistoryRecord[]> {

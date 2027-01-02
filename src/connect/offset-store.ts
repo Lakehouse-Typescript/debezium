@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
@@ -112,6 +113,10 @@ abstract class MapSourceOffsetStore implements SourceOffsetStore {
     });
     this.pending = operation.then(() => undefined, () => undefined);
     return operation;
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   close(): Promise<void> {

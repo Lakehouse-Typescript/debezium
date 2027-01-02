@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { BucketLocationConstraint, S3Client, S3ClientConfig } from '@aws-sdk/client-s3';
 import type { ConnectorConfig } from './connector.js';
@@ -128,6 +129,10 @@ export class S3SchemaHistoryStore implements SchemaHistoryStore {
       this.client.close();
     })();
     return this.closeOperation;
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private async initialize(): Promise<readonly SchemaHistoryRecord[]> {

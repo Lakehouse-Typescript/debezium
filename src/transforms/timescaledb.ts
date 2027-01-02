@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { Client, ClientConfig, QueryResultRow } from 'pg';
 import { ConnectDataError, Schema, Struct } from '../connect/data.js';
@@ -109,6 +110,10 @@ export class TimescaleDb<R extends ConnectRecord<R>> implements Transformation<R
     this.client = null;
     this.metadata = null;
     if (client !== null) await client.end();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private routeRecord(record: R, source: { readonly struct: Struct; readonly schema: string; readonly table: string }, metadata: TimescaleMetadata): R {

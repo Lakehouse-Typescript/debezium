@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { ConnectDataError, Schema } from '../connect/data.js';
@@ -80,6 +81,10 @@ export class OpenLineage<R extends ConnectRecord<R>> implements Transformation<R
     if (this.emissionFailure !== undefined) {
       console.error('Failed to emit an OpenLineage event', this.emissionFailure);
     }
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private isEnabled(): boolean {

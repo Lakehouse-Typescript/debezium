@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import type { ConnectorConfig } from './connector.js';
 import { ConnectDataError } from './data.js';
 import {
@@ -109,6 +110,10 @@ export class RedisSchemaHistoryStore implements SchemaHistoryStore {
       this.client.destroy();
     })();
     return this.closeOperation;
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private async initialize(): Promise<readonly SchemaHistoryRecord[]> {

@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition } from '../connect/data.js';
 import { Envelope, EnvelopeFieldName } from '../connect/envelope.js';
 import type { ConnectRecord } from '../connect/record.js';
@@ -87,6 +88,10 @@ export class MongoEventRouter<R extends ConnectRecord<R>> implements Transformat
 
   close(): void {
     this.router.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 }
 

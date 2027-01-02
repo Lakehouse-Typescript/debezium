@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import type { ConnectorConfig } from '../connect/connector.js';
 import {
   canonicalSourcePartition,
@@ -149,6 +150,10 @@ export class EngineOffsetCommitStore implements SourceOffsetStore {
       this.closed = true;
     });
     return this.closeOperation;
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {

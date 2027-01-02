@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { KinesisClient, PutRecordsCommandOutput, PutRecordsRequestEntry } from '@aws-sdk/client-kinesis';
 
@@ -150,6 +151,10 @@ export class KinesisServerSink implements DebeziumServerSink<KinesisServerRecord
     this.closed = true;
     this.started = false;
     this.client.destroy();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 }
 

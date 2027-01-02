@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { readFileSync } from 'node:fs';
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { ChannelModel, ConfirmChannel, Options, RecoveryOptions, RecoveringChannelModel, SocketOptions } from 'amqplib';
@@ -191,6 +192,10 @@ export class RabbitMqServerSink implements DebeziumServerSink<RabbitMqServerReco
     this.closed = true;
     this.started = false;
     await this.client.close();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private routingKeyFor(record: RabbitMqServerRecord, destination: string): string {

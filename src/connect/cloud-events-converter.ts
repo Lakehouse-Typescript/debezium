@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition, type SchemaOptions } from './data.js';
 import { Envelope, EnvelopeFieldName } from './envelope.js';
 import {
@@ -295,6 +296,10 @@ export class CloudEventsConverter implements Converter {
     avroConverter?.close();
     this.schemaRegistryUrls = [];
     this.apicurioRegistry = false;
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private eventId(source: Struct, headers: readonly RecordHeader[]): string {

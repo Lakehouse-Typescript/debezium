@@ -568,3 +568,11 @@ function sameValue(left: unknown, right: unknown): boolean {
   }
   return false;
 }
+
+export function isConnectConflictError(error: unknown): error is ConnectConflictError {
+  return error instanceof ConnectConflictError;
+}
+
+export function isConnectNotFoundError(error: unknown): error is ConnectNotFoundError {
+  return error instanceof ConnectNotFoundError;
+}

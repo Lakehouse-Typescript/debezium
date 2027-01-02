@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { randomUUID } from 'node:crypto';
 import {
   Kafka,
@@ -244,6 +245,10 @@ export class KafkaJsConnectConfigBackingStore {
     this.closed = true;
     this.closeOperation = this.closeResources();
     return this.closeOperation;
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private async initialize(): Promise<void> {

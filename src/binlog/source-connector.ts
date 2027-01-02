@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import type { AnyBinlogEvent, BinlogEventByTypeName, ColumnSchema } from '@vlasky/zongji';
 import type {
   ConnectorConfig,
@@ -124,6 +125,10 @@ export class BinlogSourceConnector implements SourceConnector {
 
   async stop(): Promise<void> {
     await this.task?.stop();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
   }
 }
 

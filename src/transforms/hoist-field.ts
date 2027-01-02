@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConnectDataError, Schema, Struct } from '../connect/data.js';
 import type { ConnectRecord } from '../connect/record.js';
 import type { Transformation } from '../connect/transforms.js';
@@ -56,6 +57,10 @@ export class HoistField<R extends ConnectRecord<R>> implements Transformation<R>
 
   close(): void {
     this.schemaCache = new WeakMap<Schema, Schema>();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 }
 

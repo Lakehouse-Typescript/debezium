@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { isDeepStrictEqual } from 'node:util';
 import type {
   ConnectorConfig,
@@ -234,7 +235,7 @@ export class SourceWorker {
         await this.onConnectorStopped?.();
       },
       async (context) => {
-        if (this.activeSignal.aborted) throw this.activeSignal.reason ?? new Error('Source worker stopped');
+        if (this.activeSignal.aborted) throw this.activeSignal.reason;
         await this.connector.start(this.connectorConfig, context);
         await this.onConnectorStarted?.();
       },
@@ -254,6 +255,10 @@ export class SourceWorker {
     } else {
       await this.runOperation.catch(() => undefined);
     }
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
   }
 
   pause(): void {
@@ -756,4 +761,8 @@ function pollIntervalConfig(value: string | undefined): number {
     throw new ConnectDataError('poll.interval.ms must be a non-negative long integer');
   }
   return Number(parsed > MAX_POLL_INTERVAL_MS ? MAX_POLL_INTERVAL_MS : parsed);
+}
+
+export function isSourceRecordWriterError(error: unknown): error is SourceRecordWriterError {
+  return error instanceof SourceRecordWriterError;
 }

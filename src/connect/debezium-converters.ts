@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConnectDataError, Schema } from './data.js';
 import {
   fromConnectDataAsync,
@@ -78,6 +79,10 @@ export class DebeziumByteArrayConverter implements Converter, HeaderConverter {
     const delegate = this.delegate;
     this.delegate = undefined;
     delegate?.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private delegateOrThrow(topic: string, schema: Schema | null, value: unknown, headers?: readonly RecordHeader[]): Uint8Array | null {

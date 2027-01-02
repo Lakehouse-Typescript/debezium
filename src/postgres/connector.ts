@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { LogicalReplicationService, ProtocolBuffersPlugin, Pgoutput } from 'pg-logical-replication';
 import type { Client, ClientConfig } from 'pg';
@@ -252,6 +253,10 @@ export class PostgresConnector {
     return this.closeOperation;
   }
 
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   private async initialize(signal: AbortSignal): Promise<Checkpoint> {
     let checkpoint = await this.offsetStore.load();
     let publicationPrepared = false;
@@ -288,9 +293,9 @@ export class PostgresConnector {
           checkpoint = await this.applyResumePosition(checkpoint, slotState);
         }
         this.checkpoint = checkpoint;
-        if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+        if (signal.aborted) throw signal.reason;
         await this.prepareCaptureConfiguration();
-        if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+        if (signal.aborted) throw signal.reason;
         this.log(
           'info',
           `Catching up PostgreSQL replication through the snapshot boundary before taking a ${snapshotData ? 'data and schema' : snapshotSchema ? 'schema' : 'data'} snapshot`,
@@ -313,7 +318,7 @@ export class PostgresConnector {
         if (slotState.state === 'available') {
           checkpoint = await this.applyResumePosition(checkpoint, slotState);
           this.log('info', `Resuming PostgreSQL capture from ${checkpoint.lsn}`);
-          if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+          if (signal.aborted) throw signal.reason;
           await this.prepareCaptureConfiguration();
           this.tableKeyColumns = await loadPublicationTableKeys(this.options);
           return await this.updateCheckpointIdentity(checkpoint);
@@ -324,10 +329,10 @@ export class PostgresConnector {
             ? 'PostgreSQL reports that the required WAL has been lost'
             : 'the replication slot has advanced beyond the saved checkpoint';
         this.log('warn', `The saved PostgreSQL position is unavailable because ${cause}; taking a fresh snapshot`);
-        if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+        if (signal.aborted) throw signal.reason;
         await this.prepareCaptureConfiguration();
         publicationPrepared = true;
-        if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+        if (signal.aborted) throw signal.reason;
         if (slotState.state === 'unavailable') await dropReplicationSlot(this.options);
         checkpoint = null;
       } else {
@@ -353,7 +358,7 @@ export class PostgresConnector {
             `Replication slot ${this.options.slotName} is missing; the saved checkpoint can no longer be resumed`,
           );
         }
-        if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+        if (signal.aborted) throw signal.reason;
         await this.prepareCaptureConfiguration();
         this.tableKeyColumns = await loadPublicationTableKeys(this.options);
         return await this.updateCheckpointIdentity(checkpoint);
@@ -366,10 +371,10 @@ export class PostgresConnector {
         const slotState = await replicationSlotResumeState(this.options, null);
         if (slotState.state !== 'missing') {
           this.log('info', `Replacing inactive PostgreSQL slot ${this.options.slotName} because no checkpoint is available`);
-          if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+          if (signal.aborted) throw signal.reason;
           if (!publicationPrepared) await this.prepareCaptureConfiguration();
           publicationPrepared = true;
-          if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+          if (signal.aborted) throw signal.reason;
           await dropReplicationSlot(this.options);
         }
       } else if (await replicationSlotMatchesConnector(this.options)) {
@@ -383,14 +388,14 @@ export class PostgresConnector {
           (snapshotData ? 'taking a new snapshot and streaming from there' : `streaming from the position of the slot, ${existingSlotLsn}`));
       }
     } else {
-      if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+      if (signal.aborted) throw signal.reason;
       await this.prepareCaptureConfiguration();
       publicationPrepared = true;
-      if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+      if (signal.aborted) throw signal.reason;
       await dropReplicationSlot(this.options);
     }
 
-    if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+    if (signal.aborted) throw signal.reason;
     if (!publicationPrepared) await this.prepareCaptureConfiguration();
     const captureTarget = this.options.pluginName === 'pgoutput'
       ? `publication ${this.options.publicationName}`
@@ -464,7 +469,7 @@ export class PostgresConnector {
       if (this.options.snapshotDelayMs > 0) {
         this.log('info', `Waiting ${this.options.snapshotDelayMs} ms before starting PostgreSQL snapshot`);
         await wait(this.options.snapshotDelayMs, signal);
-        if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+        if (signal.aborted) throw signal.reason;
       }
       const exportsSnapshot = this.options.snapshotIsolationMode === 'serializable' ||
         this.options.snapshotIsolationMode === 'repeatable-read';
@@ -518,13 +523,13 @@ export class PostgresConnector {
     if (this.options.snapshotDelayMs > 0) {
       this.log('info', `Waiting ${this.options.snapshotDelayMs} ms before starting PostgreSQL snapshot`);
       await wait(this.options.snapshotDelayMs, signal);
-      if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+      if (signal.aborted) throw signal.reason;
     }
     const transaction = await beginPostgresSnapshotTransaction(this.options, this.serverVersion, signal);
     let snapshotStarted = false;
     try {
       await this.stream(signal, transaction.stoppingLsn);
-      if (signal.aborted) throw signal.reason ?? new Error('Capture was stopped');
+      if (signal.aborted) throw signal.reason;
       const durableCheckpoint = this.checkpoint ?? checkpoint;
       const startingCheckpoint = { ...durableCheckpoint, snapshotCompleted: false };
       await this.offsetStore.save(startingCheckpoint);

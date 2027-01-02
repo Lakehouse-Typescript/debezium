@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConfigValidationError, type ConfigDefinition } from '../config/configuration.js';
 import { ConnectDataError } from '../connect/data.js';
 import type {
@@ -108,6 +109,10 @@ export class JdbcSinkConnector implements SinkConnector {
   stop(): void {
     this.stopped = true;
     this.started = null;
+  }
+
+  [Symbol.dispose](): void {
+    this.stop();
   }
 
   private providerFor(options: NormalizedJdbcSinkOptions): JdbcSinkClientProvider {

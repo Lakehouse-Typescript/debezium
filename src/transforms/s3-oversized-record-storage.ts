@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { S3Client, S3ClientConfig } from '@aws-sdk/client-s3';
 import { ConnectDataError } from '../connect/data.js';
@@ -63,6 +64,10 @@ export class S3OversizedRecordStorage {
     if (this.closed) return;
     this.closed = true;
     this.client.destroy();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 }
 

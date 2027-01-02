@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { createRequire } from 'node:module';
 import type { Type as AvroType } from 'avsc';
 import { ConnectDataError, RetriableConnectError, Schema, Struct, type SchemaOptions } from './data.js';
@@ -191,6 +192,10 @@ export class AvroConverter implements Converter {
     this.registry = undefined;
     this.codecs = new AvroCodecs();
     this.closed = true;
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private requireRegistry(): ConfluentSchemaRegistryClient {

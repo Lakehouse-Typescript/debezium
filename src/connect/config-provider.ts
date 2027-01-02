@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { ConnectDataError } from './data.js';
@@ -141,6 +142,10 @@ export class ConfigProviderTransformer {
     this.closed = true;
     this.closeOperation ??= this.closeProviders();
     return this.closeOperation;
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private async initialize(): Promise<ReadonlyMap<string, ConfigProvider>> {

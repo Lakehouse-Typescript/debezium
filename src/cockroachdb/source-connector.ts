@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { Buffer } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -133,6 +134,10 @@ export class CockroachDbSourceConnector implements SourceConnector {
 
   async stop(): Promise<void> {
     await this.task?.stop();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
   }
 }
 

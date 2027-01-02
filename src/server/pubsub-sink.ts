@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
@@ -244,6 +245,10 @@ export class PubSubServerSink implements DebeziumServerSink<PubSubServerRecord> 
       this.channelShutdownTimeoutMs,
       'Pub/Sub client shutdown timed out',
     );
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private getPublisher(topicName: string): PubSubServerPublisher {

@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { ConnectorConfig } from '../connect/connector.js';
 import { ConnectDataError } from '../connect/data.js';
@@ -125,6 +126,10 @@ export class InfinispanServerSink implements DebeziumServerSink<InfinispanServer
     const client = this.connectedClient;
     this.connectedClient = undefined;
     if (client !== undefined) await client.disconnect();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 }
 

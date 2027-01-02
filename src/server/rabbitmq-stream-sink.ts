@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import { readFileSync } from 'node:fs';
 import type { Client, ClientParams } from 'rabbitmq-stream-js-client';
@@ -314,6 +315,10 @@ export class RabbitMqStreamServerSink implements DebeziumServerSink<RabbitMqStre
     await this.client.close().catch((error: unknown) => errors.push(error));
     this.connected = false;
     if (errors.length > 0) throw new AggregateError(errors, 'Could not close RabbitMQ Stream resources');
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private async ensureConnected(): Promise<void> {

@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConnectDataError } from './data.js';
 import type { ConnectRecord } from './record.js';
 import type { RecordPredicate } from './predicates.js';
@@ -43,6 +44,10 @@ export class PredicateTransformation<R extends ConnectRecord<R>> implements Tran
     }
     if (errors.length > 0) throw new AggregateError(errors, 'Could not close predicate transformation stage');
   }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
 }
 
 export class TransformationChain<R extends ConnectRecord<R>> {
@@ -82,6 +87,10 @@ export class TransformationChain<R extends ConnectRecord<R>> {
     this.closed = true;
     this.closeOperation = this.closeOnce();
     return this.closeOperation;
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private async closeOnce(): Promise<void> {

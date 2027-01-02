@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { readFileSync } from 'node:fs';
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { NatsConnection, TlsOptions } from '@nats-io/nats-core';
@@ -184,6 +185,10 @@ export class NatsJetStreamServerSink implements DebeziumServerSink<NatsJetStream
     this.closed = true;
     this.started = false;
     await this.client.close();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private async writeBatchAsync(

@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConnectDataError, RetriableConnectError, Schema, Struct, type SchemaFieldDefinition, type SchemaOptions } from './data.js';
 import { JsonNumber, parseConnectJson, stringifyConnectJson } from './converter.js';
 import type { Converter, SchemaAndValue } from './converter.js';
@@ -141,6 +142,10 @@ export class JsonSchemaConverter implements Converter {
     this.registry?.close();
     this.registry = undefined;
     this.closed = true;
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private requireRegistry(): JsonSchemaRegistryClient {

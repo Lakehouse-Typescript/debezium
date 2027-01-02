@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { randomUUID } from 'node:crypto';
 import { mkdir, open } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -98,6 +99,10 @@ export class JsonLinesFileSink implements ChangeEventSink {
         cause: new AggregateError(errors),
       });
     }
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private assertOpen(): void {

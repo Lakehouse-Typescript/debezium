@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import type { ConnectorConfig, ConnectorContext } from './connector.js';
 import { ConnectDataError, RetriableConnectError } from './data.js';
 import { connectRetryBackoff, createConnectErrorHandlingSettings, type ConnectConversionStage } from './error-handling.js';
@@ -246,7 +247,7 @@ export class SinkWorker {
     await this.connectorLifecycle.restart(
       () => this.connector.stop(),
       async (context) => {
-        if (this.activeSignal.aborted) throw this.activeSignal.reason ?? new Error('Sink worker stopped');
+        if (this.activeSignal.aborted) throw this.activeSignal.reason;
         await this.connector.start(this.connectorConfig, context);
       },
     );
@@ -270,6 +271,10 @@ export class SinkWorker {
       }
     }
     if (errors.length > 0) throw new AggregateError(errors, 'Could not stop sink worker resources');
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
   }
 
   pause(): void {

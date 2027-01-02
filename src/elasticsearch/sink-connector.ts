@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { ClientOptions } from '@elastic/elasticsearch';
 import { ConfigValidationError } from '../config/configuration.js';
@@ -89,6 +90,10 @@ export class ElasticsearchSinkConnector implements SinkConnector {
   stop(): void {
     this.stopped = true;
     this.configured = null;
+  }
+
+  [Symbol.dispose](): void {
+    this.stop();
   }
 }
 

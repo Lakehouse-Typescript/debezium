@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type { BSONSerializeOptions, MongoClient, Timestamp, ChangeStream, Document, MongoClientOptions } from 'mongodb';
 import type {
@@ -211,6 +212,10 @@ export class MongoDbSourceConnector implements SourceConnector {
 
   async stop(): Promise<void> {
     await this.task?.stop();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
   }
 }
 

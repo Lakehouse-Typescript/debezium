@@ -22,3 +22,11 @@ export class RetriableConnectError extends Error {
 export function isDebeziumError(error: unknown): error is DebeziumError {
   return error instanceof DebeziumError;
 }
+
+export function isConnectDataError(error: unknown): error is ConnectDataError {
+  return error instanceof ConnectDataError;
+}
+
+export function isRetriableConnectError(error: unknown): error is RetriableConnectError {
+  return error instanceof RetriableConnectError;
+}

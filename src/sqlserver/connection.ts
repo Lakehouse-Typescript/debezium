@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { optionalDependency } from '../core/optional-dependency.js';
 import type sql from 'mssql';
 import type { ConnectionPool, IResult, Request, Transaction } from 'mssql';
@@ -115,8 +116,12 @@ export class SqlServerConnection {
     this.connected = false;
   }
 
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   async beginTransaction(isolation: SqlServerIsolation, signal: AbortSignal): Promise<Transaction> {
-    if (signal.aborted) throw signal.reason ?? new Error('SQL Server task stopped');
+    if (signal.aborted) throw signal.reason;
     const transaction = this.pool.transaction();
     await transaction.begin(optionalMssql.ISOLATION_LEVEL[isolationLevelKey[isolation]]);
     return transaction;
@@ -412,7 +417,7 @@ export class SqlServerConnection {
     exclusiveLock = false,
   ): AsyncGenerator<readonly Readonly<Record<string, unknown>>[], void, void> {
     if (!this.connected || this.closed) throw new ConnectDataError('SQL Server connection is not available');
-    if (signal.aborted) throw signal.reason ?? new Error('SQL Server task stopped');
+    if (signal.aborted) throw signal.reason;
     const selection = table.columns.map((column) => selectColumn(column, 'source_row')).join(', ');
     const lockHint = exclusiveLock ? ' WITH (TABLOCKX, HOLDLOCK)' : '';
     const request = transaction.request();
@@ -664,7 +669,7 @@ export class SqlServerConnection {
     signal?: AbortSignal,
   ): Promise<readonly T[]> {
     if (!this.connected || this.closed) throw new ConnectDataError('SQL Server connection is not available');
-    if (signal?.aborted) throw signal.reason ?? new Error('SQL Server task stopped');
+    if (signal?.aborted) throw signal.reason;
     const requestSource = transaction === undefined ? () => this.pool.request() : () => transaction.request();
     return runWithRequest(signal, requestSource, async (request) => {
       for (const input of inputs) request.input(input.name, input.value);
@@ -816,7 +821,7 @@ async function runWithRequest<T>(
   requestSource: () => Request,
   run: (request: Request) => Promise<T>,
 ): Promise<T> {
-  if (signal?.aborted) throw signal.reason ?? new Error('SQL Server task stopped');
+  if (signal?.aborted) throw signal.reason;
   const request = requestSource();
   const cancel = (): void => {
     request.cancel();

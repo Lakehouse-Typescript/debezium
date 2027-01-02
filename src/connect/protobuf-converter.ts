@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import * as protobuf from 'protobufjs';
 import { ConnectDataError, RetriableConnectError, Schema, Struct, type SchemaFieldDefinition, type SchemaOptions } from './data.js';
 import type { Converter, SchemaAndValue } from './converter.js';
@@ -164,6 +165,10 @@ export class ProtobufConverter implements Converter {
     this.registry?.close();
     this.registry = undefined;
     this.closed = true;
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private requireRegistry(): ProtobufSchemaRegistryClient {

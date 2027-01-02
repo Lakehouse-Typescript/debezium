@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition, type SchemaOptions } from '../connect/data.js';
 import { Envelope } from '../connect/envelope.js';
 import type { ConnectRecord } from '../connect/record.js';
@@ -98,6 +99,10 @@ export class FieldToEmbedding<R extends ConnectRecord<R>> implements Transformat
     const model = this.model;
     this.model = null;
     await model?.close?.();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 }
 

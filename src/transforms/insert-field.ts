@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { ConnectDataError, Schema, Struct, type SchemaFieldDefinition } from '../connect/data.js';
 import { SinkRecord } from '../connect/sink-record.js';
 import type { ConnectRecord } from '../connect/record.js';
@@ -111,6 +112,10 @@ export class InsertField<R extends ConnectRecord<R>> implements Transformation<R
 
   close(): void {
     this.schemaCache = new WeakMap<Schema, Schema>();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private metadataValue(record: R, insertion: Insertion): unknown | typeof SKIP_FIELD {
